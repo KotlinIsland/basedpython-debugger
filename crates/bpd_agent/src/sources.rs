@@ -192,17 +192,15 @@ pub(crate) fn locate(file: String, line: u32) -> Reported {
 /// another's would be two debuggers
 ///
 /// `None` when the frame's file is not generated python of this build, which is
-/// every ordinary python frame — the line is already a line of the file the
-/// frame reported
+/// every ordinary python frame, or is generated python whose `.by` was saved
+/// since — the line is already a line of the file the frame reported
 pub(crate) fn to_generated(file: &str, line: u32) -> Option<Result<u32, Unmapped>> {
     let mut state = state();
     let entry = entry_for(&mut state, file)?;
-    Some(
-        entry
-            .file
-            .source_unchanged()
-            .and_then(|()| entry.file.to_generated(line)),
-    )
+    // a frame whose `.by` was saved since is reported where it is, in the
+    // generated python, so a line named against it is a line of that file
+    entry.file.source_unchanged().ok()?;
+    Some(entry.file.to_generated(line))
 }
 
 /// the `.by` behind a generated file, and the digest that proves it is still it

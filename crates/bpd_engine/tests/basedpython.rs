@@ -332,6 +332,41 @@ fn a_generated_line_whose_by_was_saved_since_is_reported_as_python_and_says_why(
 }
 
 #[test]
+fn a_frame_whose_by_was_saved_since_is_moved_by_naming_a_line_of_the_python_it_is_reported_in() {
+    // the inbound half of the case above. the frame is told where it is in the
+    // generated python, so the line a client names against it is a line of that
+    // file — as it is for every frame reported as itself — and not a line of a
+    // `.by` the table no longer describes
+    let build = build();
+    let mut debuggee = launch_generated(&build);
+    let stopped = bpd_test::debuggee::line_of(GENERATED, "answer = add(2, 3)");
+    set(&mut debuggee, stopped, &build.generated);
+    run_to_stop(&mut debuggee);
+    std::fs::write(&build.source, format!("# an edit\n{SOURCE}")).expect("the user saves");
+
+    let frame = debuggee
+        .the_stack(None)
+        .expect("the stack was walked")
+        .frames
+        .first()
+        .expect("a held thread has a stack")
+        .id;
+    let ahead = bpd_test::debuggee::line_of(GENERATED, "Path(sys.argv[1])");
+    let jumped = debuggee
+        .set_next_statement(frame, ahead)
+        .expect("the frame was moved");
+    assert!(
+        matches!(jumped.outcome, bpd_core::Jump::Moved { .. }),
+        "{jumped:?}"
+    );
+    assert_eq!(
+        (Path::new(&jumped.at.file), jumped.at.line),
+        (build.generated.as_path(), ahead),
+        "the frame is at the line of the python it was named by"
+    );
+}
+
+#[test]
 fn a_by_line_the_transpiler_generated_nothing_for_moves_to_the_next_one_it_did() {
     // the blank line after `main`'s body, which the transpile keeps nothing of.
     // `by run` compiled no code onto it, so a breakpoint on it moves forward

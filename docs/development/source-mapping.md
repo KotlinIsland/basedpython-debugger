@@ -355,7 +355,8 @@ so the `.by` is read and hashed against its entry each time a line is mapped
 through it, by the agent, which reads the program's own filesystem at the moment
 it is asked. one that moved, or is gone, leaves the frame at its **generated**
 location with `Mapping::InGeneratedPython { reason: Unmapped::SourceChanged }`,
-and a line named back against such a frame is refused for the same reason. a
+and a line named back against such a frame is a line of the generated python it
+was reported in, as it is for any frame reported as itself. a
 location is made at a stop, so the read is paid where a person is waiting for an
 answer rather than on an event path
 
