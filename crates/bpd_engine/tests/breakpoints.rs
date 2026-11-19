@@ -1352,3 +1352,81 @@ fn a_running_debuggee_binds_a_breakpoint_without_being_stopped_first() {
 /// a program that is still running a moment after it is let go, with a line
 /// after the sleep for a breakpoint set meanwhile to catch
 const SLEEPER: &str = "import time\n\ntime.sleep(1)\nprint('awake')\n";
+
+/// a module that reloads the one beside it between two calls of its function
+const RELOADS: &str = r#"import importlib
+import pathlib
+
+import twice
+
+MARKS = pathlib.Path(__file__).with_name("marks")
+
+twice.f()
+MARKS.write_text("reloaded")
+importlib.reload(twice)
+twice.f()
+MARKS.write_text("done")
+"#;
+
+/// the module [`RELOADS`] reloads
+const TWICE: &str = "def f():\n    n = 1\n    return n\n";
+
+/// **a module imported again is new code under a file that is loaded.**
+/// `importlib.reload` compiles the file afresh and runs the new module, whose
+/// functions are code objects no binding has seen. the breakpoint was bound
+/// before, so it is reported set — and a binding that never reached the new
+/// tree is a breakpoint that is set, visible, and never fires in the code the
+/// program now calls
+#[test]
+fn a_breakpoint_binds_in_a_module_compiled_again_by_a_reload() {
+    let fixture = Fixture::new("reloads", RELOADS);
+    let marks = fixture.directory().join("marks");
+    let twice = fixture.sibling("twice", TWICE);
+    let line = line_of(TWICE, "n = 1");
+
+    let mut debuggee = launch(&fixture);
+    debuggee
+        .set_breakpoints(at(&twice, &[(1, line)]))
+        .expect("the breakpoint request was answered");
+
+    let (stop, _) = to_stop(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { line: at, .. } if *at == line),
+        "the first call stops: {stop:?}"
+    );
+    assert!(
+        !marks.exists(),
+        "the program had already reloaded when it was said to stop in the first call"
+    );
+
+    let (stop, rebound) = to_stop(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { line: at, .. } if *at == line),
+        "the call into the reloaded module stops too: {stop:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marks).expect("the program reloaded the module"),
+        "reloaded",
+        "the second stop is the call made after the reload"
+    );
+    let [moved] = rebound.as_slice() else {
+        panic!("the reload re-bound the breakpoint, and said so once: {rebound:?}")
+    };
+    let (bound_line, sites) = bound(moved);
+    assert_eq!(bound_line, line);
+    assert_eq!(
+        sites
+            .iter()
+            .map(|site| site.qualname.as_str())
+            .collect::<Vec<_>>(),
+        ["f", "f"],
+        "both modules' `f` hold the line: the one the program first imported, \
+         which anything still holding it can call, and the one the reload made"
+    );
+
+    finish(debuggee);
+    assert_eq!(
+        std::fs::read_to_string(&marks).expect("the program ran to the end"),
+        "done"
+    );
+}

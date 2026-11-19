@@ -423,7 +423,7 @@ fn on_py_start<'py>(
         return Ok(python.None().into_bound(python));
     }
 
-    let newly_loaded = code::register(code)?;
+    let registered = code::register(code)?;
 
     if !run::has_stopped_at_entry() && run::is_the_program(python, code)? {
         // the program's own code object is registered before the stop, so a
@@ -436,8 +436,11 @@ fn on_py_start<'py>(
         return Ok(may_forget_a_code_object(python));
     }
 
-    if let Some(loaded) = newly_loaded {
-        session::announce_rebinding(breakpoints::rebind(python, &loaded)?);
+    match registered {
+        code::Registered::First(file) | code::Registered::Again(file) => {
+            session::announce_rebinding(breakpoints::rebind(python, &file)?);
+        }
+        code::Registered::Known => {}
     }
 
     // `asyncio/tasks.py`'s module body is where `create_task` comes from, and

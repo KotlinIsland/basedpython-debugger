@@ -213,7 +213,8 @@ fn set(
     resolve_all(python)
 }
 
-/// re-resolve everything and report only what a newly loaded file changed
+/// re-resolve everything and report only what a newly loaded file, or code
+/// compiled again from one that was loaded, changed
 pub(crate) fn rebind(python: Python<'_>, loaded: &FileId) -> PyResult<Vec<Resolved>> {
     let relevant = read()
         .pending

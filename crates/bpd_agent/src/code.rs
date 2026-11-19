@@ -51,6 +51,34 @@ struct Registry {
     /// binding walks down from the roots, so the whole tree is only reachable
     /// when the module is one of them. see [`whole_file_seen`]
     whole: BTreeSet<FileId>,
+
+    /// for each file binding has walked, the address of every code object the
+    /// last walk reached
+    ///
+    /// what tells a root that is new code from one that is not. a function is
+    /// registered the first time it is called, and it was already reached
+    /// through its module; a module compiled **again** under a file that is
+    /// already loaded — `importlib.reload`, `runpy` over a file that was
+    /// imported, an `exec` of the file's text under its name — is a tree no walk
+    /// has seen, and the bindings were worked out without it. see
+    /// [`Registered::Again`]. an address is a sound key for the reason it is in
+    /// `retained`: every code object a walk reaches is held by a root
+    walked: BTreeMap<FileId, BTreeSet<usize>>,
+}
+
+/// what registering a code object found
+#[derive(Debug)]
+pub(crate) enum Registered {
+    /// the first code object seen under a filename naming a real file: the
+    /// moment a breakpoint's answer can change from "that module is not
+    /// loaded" to a binding
+    First(FileId),
+    /// a code object of a file binding has already walked, which that walk did
+    /// not reach: code compiled from the file again, whose lines the bindings
+    /// were worked out without
+    Again(FileId),
+    /// nothing a binding could change for
+    Known,
 }
 
 impl Registry {
@@ -61,6 +89,7 @@ impl Registry {
             by_id: BTreeMap::new(),
             retained: BTreeSet::new(),
             whole: BTreeSet::new(),
+            walked: BTreeMap::new(),
         }
     }
 }
@@ -79,12 +108,9 @@ fn write() -> std::sync::RwLockWriteGuard<'static, Registry> {
         .expect("the code registry lock is only held for map operations, which do not panic")
 }
 
-/// record a code object the interpreter is about to run
-///
-/// returns the file identity when this is the **first** sighting of a filename
-/// that names a real file, which is the only moment a breakpoint's answer can
-/// change from "that module is not loaded" to a binding
-pub(crate) fn register(code: &Bound<'_, PyAny>) -> PyResult<Option<FileId>> {
+/// record a code object the interpreter is about to run, and say whether a
+/// breakpoint's answer can have changed with it
+pub(crate) fn register(code: &Bound<'_, PyAny>) -> PyResult<Registered> {
     let attribute = code.getattr("co_filename")?;
     // borrowed, not copied: this runs once per code object in the program, and
     // the answer for a filename that is already known is a lookup and nothing
@@ -101,19 +127,27 @@ pub(crate) fn register(code: &Bound<'_, PyAny>) -> PyResult<Option<FileId>> {
 
     let mut registry = write();
     match registry.resolved.get(&*filename).cloned() {
-        Some(Err(_)) => return Ok(None),
+        Some(Err(_)) => return Ok(Registered::Known),
         Some(Ok(id)) => {
+            let mut registered = Registered::Known;
             if registry.retained.insert(address) {
                 registry
                     .roots
                     .get_mut(&*filename)
                     .expect("a filename that resolved was given a roots entry when it resolved")
                     .push(code.clone().unbind());
+                if registry
+                    .walked
+                    .get(&id)
+                    .is_some_and(|reached| !reached.contains(&address))
+                {
+                    registered = Registered::Again(id.clone());
+                }
             }
             if is_module {
                 registry.whole.insert(id);
             }
-            return Ok(None);
+            return Ok(registered);
         }
         None => {}
     }
@@ -134,9 +168,9 @@ pub(crate) fn register(code: &Bound<'_, PyAny>) -> PyResult<Option<FileId>> {
             if is_module {
                 registry.whole.insert(id.clone());
             }
-            Some(id.clone())
+            Registered::First(id.clone())
         }
-        Err(_) => None,
+        Err(_) => Registered::Known,
     };
     registry.resolved.insert(filename, identity);
     Ok(newly)
@@ -213,6 +247,7 @@ pub(crate) fn units_for(python: Python<'_>, wanted: &FileId) -> PyResult<Vec<Uni
         let code_type = root.get_type().into_any();
         descend(&root, &code_type, &mut seen, &mut found)?;
     }
+    write().walked.insert(wanted.clone(), seen);
 
     let mut units = Vec::with_capacity(found.len());
     for (filename, unit) in found {
@@ -281,6 +316,10 @@ pub(crate) fn adopt(
         .insert(filename.clone());
     registry.resolved.insert(filename, Ok(wanted.clone()));
     registry.whole.insert(wanted.clone());
+    // the addresses of the dropped tree are about to be free for the allocator
+    // to hand out again, so what was walked is forgotten with them. the
+    // re-binding that follows a replacement walks the tree put in
+    registry.walked.remove(wanted);
     drop(registry);
 
     // outside the lock, because dropping the last reference to a code object

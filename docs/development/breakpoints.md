@@ -195,6 +195,25 @@ is [django templates](django-templates.md), including the one place `Bound` is a
 different variant — there is no code object behind a template breakpoint, so
 `BoundInTemplate` carries the node classes rather than sites
 
+### a module compiled again
+
+a file that is already loaded can be compiled **again**: `importlib.reload`
+compiles the module afresh and runs it, and so do `runpy` over a module that
+was imported and an `exec` of a file's text under its name. the functions that
+come out are new code objects, and nothing in the registry was a walk of them —
+so a breakpoint whose binding was worked out before would stay reported set
+while the code the program now calls carries no `LINE` event on its line
+
+so the registry keeps, for each file a binding walked, every code object that
+walk reached. a root registered for a loaded file that the walk did not reach
+is a tree compiled from it again, and the breakpoints are resolved once more,
+told to the client like a module imported for the first time. a function
+registered the first time it is called was reached through its module, and
+costs a lookup. a breakpoint then holds the line in both trees: the code the
+program first imported is still callable by anything holding it, and a stop in
+it is a stop at its own line. `a_breakpoint_binds_in_a_module_compiled_again_by_a_reload`
+holds it to a program that reloads a module between two calls
+
 ## what changes when a breakpoint is added
 
 `sys.monitoring.restart_events()` re-enables every location that has been
