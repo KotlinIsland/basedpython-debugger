@@ -307,6 +307,23 @@ report every line of the build out of a table describing code nothing is running
 the whole breakpoint set is translated rather than the breakpoints of the files
 being replaced: a table that moved moves every breakpoint of the build
 
+### a program run in place
+
+`by run --in-place` stages nothing: the program's modules are the project's, a
+`.by`'s transpile is an object of the run cache, and the map in the run directory
+is never rewritten, because every python the program starts reads it. `by
+restage` refuses a run directory. so the transpile of an edited `.by` arrives
+**on the request**, as `by retranspile` printed it — `retranspiled` — and bpd
+checks it against disk as it checks the map, puts it in place of the entry the
+`.by` had, and goes on exactly as a remap does: the tables, the breakpoints, then
+the code, in one message. the answers are kept with the map, so reading it again
+takes them again. see [replacing code in place](in-place.md#replacing-code-in-place)
+
+transpiling still has not moved here. `by retranspile` is the command the
+program's own runner runs to see an edit, and whoever drives bpd runs it as a
+re-stage was run: by the time the request arrives the bytes are on disk, and what
+is compiled is the python `by` wrote
+
 ## what a replacement reports
 
 the same standard `Jumped` is held to: a user has to be able to see what is now

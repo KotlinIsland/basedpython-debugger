@@ -1341,6 +1341,44 @@ pub fn tools() -> Vec<Tool> {
                                         program that is not a basedpython build \
                                         — it has no map to read",
                     },
+                    "retranspiled": {
+                        "type": "array",
+                        "description": "for a program `by run --in-place` runs: \
+                                        what `by retranspile RUN_DIR FILE...` \
+                                        printed for each edited `.by`, one json \
+                                        object a line, as it printed them. in \
+                                        place there is no tree to stage an edit \
+                                        into and the run's `_by_sourcemap.py` is \
+                                        never rewritten, so the transpile a `.by` \
+                                        is replaced from comes with the request — \
+                                        `RUN_DIR` is the directory of the \
+                                        `_by_runner.py` the program was launched \
+                                        as. each is checked against disk before \
+                                        anything is compiled from it, and takes \
+                                        the place of the entry its `.by` had. \
+                                        name the `.by` files in `file` or `files`",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": { "type": "string" },
+                                "key": { "type": "string" },
+                                "byPath": { "type": "string" },
+                                "lines": { "type": "string" },
+                                "columns": { "type": "string" },
+                                "digests": {
+                                    "type": "object",
+                                    "properties": {
+                                        "by": { "type": "string" },
+                                        "py": { "type": "string" },
+                                    },
+                                    "required": ["by", "py"],
+                                    "additionalProperties": false,
+                                },
+                            },
+                            "required": ["source", "key", "byPath", "lines", "columns", "digests"],
+                            "additionalProperties": false,
+                        },
+                    },
                     "even_under_a_live_frame": {
                         "type": "boolean",
                         "description": "apply it even where a frame is running \

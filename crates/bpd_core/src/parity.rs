@@ -225,6 +225,18 @@ pub enum Facet {
     /// happen in one, which is why the flag is where it is
     Remap,
 
+    /// taking what `by retranspile` answered into the map as the code of a
+    /// program run in place is replaced — [`Request::ReplaceCode`]
+    ///
+    /// a field of one request, and the in-place half of [`Self::Remap`]: a
+    /// program `by run --in-place` runs has no tree for an edit to be staged
+    /// into, and the map in its run directory is never rewritten, so the
+    /// transpile of an edited `.by` arrives with the request. a front end
+    /// without it can replace the code of a staged build and of no program run
+    /// in place: a `.by` saved since its python was transpiled is refused as
+    /// not the source that python was transpiled from
+    Retranspiled,
+
     /// starting the program through a **launcher** whose frames are not the
     /// program's — `by run`'s `_by_runner.py`, started as the script
     ///
@@ -294,7 +306,7 @@ pub enum Facet {
 
 impl Facet {
     /// every facet, for a test that has to cover all of them
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::HitCondition,
         Self::ValueBounds,
         Self::Session,
@@ -308,6 +320,7 @@ impl Facet {
         Self::RecordingDepth,
         Self::ManyFilesAtOnce,
         Self::Remap,
+        Self::Retranspiled,
         Self::Launcher,
         Self::InheritedStdin,
         Self::Statements,
@@ -335,6 +348,9 @@ impl Facet {
             Self::RecordingDepth => "how much of each step a recording keeps",
             Self::ManyFilesAtOnce => "replacing several files at once, all or nothing",
             Self::Remap => "reading the build's source map again as its code is replaced",
+            Self::Retranspiled => {
+                "taking what `by retranspile` answered into the map as its code is replaced"
+            }
             Self::Launcher => {
                 "starting the program through a launcher whose frames are not its own"
             }
@@ -869,10 +885,11 @@ pub fn surface() -> Vec<Request> {
         // asked for under a live frame, because that is the half a front end
         // can drop with nothing failing: a replacement is made either way, and
         // only a front end that carries the flag can offer the trade at all
-        // two files, under a live frame, with the build mapped again: every
-        // one of those is a half a front end can drop with a replacement still
-        // being made, and only a front end that carries all three can replace a
-        // basedpython build that was staged again
+        // two files, under a live frame, with the build mapped again and what
+        // `by retranspile` answered: every one of those is a half a front end
+        // can drop with a replacement still being made, and only a front end
+        // that carries them all can replace a basedpython build that was
+        // staged again, or the modules of a program run in place
         Request::ReplaceCode {
             even_under_a_live_frame: true,
             files: vec![
@@ -880,6 +897,17 @@ pub fn surface() -> Vec<Request> {
                 std::path::PathBuf::from("b.py"),
             ],
             remap: true,
+            retranspiled: vec![crate::source_map::Retranspiled {
+                source: std::path::PathBuf::from("a.by"),
+                key: std::path::PathBuf::from("retranspiled/aa/bb.py"),
+                by_path: std::path::PathBuf::from("a.by"),
+                lines: "0".to_string(),
+                columns: String::new(),
+                digests: crate::source_map::RetranspiledDigests {
+                    by: "sha256:aa".to_string(),
+                    py: "sha256:bb".to_string(),
+                },
+            }],
         },
         Request::Query {
             stop: 1,

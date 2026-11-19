@@ -1706,6 +1706,7 @@ impl Session for FakeSession {
             Request::ReplaceCode {
                 files,
                 remap,
+                retranspiled,
                 even_under_a_live_frame,
             } if even_under_a_live_frame =>
             // the trade, taken. a front end that carried the flag and dropped
@@ -1732,7 +1733,7 @@ impl Session for FakeSession {
                         })
                         .collect(),
                     rebound: Vec::new(),
-                    remapped: remap.then(|| bpd_core::Remapped {
+                    remapped: (remap || !retranspiled.is_empty()).then(|| bpd_core::Remapped {
                         directory: std::path::PathBuf::from("/tmp/build"),
                         files: 2,
                         breakpoints: 1,

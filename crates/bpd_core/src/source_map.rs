@@ -315,9 +315,9 @@ impl std::fmt::Display for Mapping {
 /// a verified map from generated python back to the `.by` it came from
 ///
 /// there is no way to build one that has not been checked. [`SourceMap::load`]
-/// is the only constructor and it verifies before it returns, so a value of this
-/// type is itself the evidence that the pair of files it describes are still the
-/// pair it was built from
+/// and the two that read it again verify before they return, so a value of this
+/// type is itself the evidence that the pairs of files it describes were the
+/// pairs it was built from when it was read
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMap {
     /// the build directory this was read out of
@@ -337,6 +337,54 @@ pub struct SourceMap {
     /// each hand-written `.py` copied into the tree, by its canonical path
     /// there, with the project file the runner compiles it as
     carried: BTreeMap<PathBuf, PathBuf>,
+    /// whether the program runs in place, `by run --in-place`, as
+    /// [`PROJECT_FILENAME`]'s `IN_PLACE` says
+    in_place: bool,
+    /// what `by retranspile` answered for each module transpiled again since
+    /// the run directory was written, the latest for each `.by`, by its
+    /// canonical path — read again with the map, because the map on disk
+    /// never holds them. see [`Self::retranspiled`]
+    retranspiled: BTreeMap<PathBuf, Retranspiled>,
+}
+
+/// one `.by` module `by retranspile` transpiled again, as it answers it
+///
+/// a program `by run --in-place` runs transpiles a module whose `.by` was saved
+/// since the run again as it imports it, by running `by retranspile` itself,
+/// and adds what it answers to the tables it holds. the map in the run directory
+/// is never rewritten, so a debugger that is to compile a module as the program
+/// does is handed the same answer — by whoever ran `by retranspile` — and checks
+/// it as it checks the map: [`SourceMap::retranspiled`]
+///
+/// the names and the shape are `by`'s, so an answer is handed on as it came
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Retranspiled {
+    /// the file `by retranspile` was asked about, as it was named — relative
+    /// to wherever it was run, which bpd is not told. it is part of the answer
+    /// as printed, and nothing is located by it: [`Self::by_path`] is the `.by`
+    /// `by` resolved and transpiled
+    pub source: PathBuf,
+    /// where the transpile is: the entry's key in each of the map's tables
+    pub key: PathBuf,
+    /// the `.by`, as the map names it
+    pub by_path: PathBuf,
+    /// the line table, packed as `SOURCEMAP` packs it
+    pub lines: String,
+    /// the columns, packed as `COLUMNS` packs them
+    pub columns: String,
+    /// the entry of `DIGESTS`: the `.by` that was read and the python written
+    pub digests: RetranspiledDigests,
+}
+
+/// the digests of one [`Retranspiled`], algorithm prefix and all
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetranspiledDigests {
+    /// of the `.by` bytes `by` read
+    pub by: String,
+    /// of the python bytes it wrote
+    pub py: String,
 }
 
 /// why a location has no counterpart, which is never answered with a guess
@@ -581,6 +629,43 @@ pub enum MapError {
         /// every file that is no longer what the map describes
         changed: Vec<PathBuf>,
     },
+
+    /// what `by retranspile` answered was handed over for a program that does
+    /// not run in place
+    ///
+    /// a staged tree is given an edit by `by restage`, which writes the tree
+    /// and the map beside it, and the map is read again from there
+    #[error(
+        "the program runs out of the tree in `{}`, which `by run` staged, and \
+         what `by retranspile` answers is for a program `by run --in-place` \
+         runs. stage the edit into the tree with `by restage`, and read the map \
+         again",
+        directory.display()
+    )]
+    NotInPlace {
+        /// the build directory the map is in
+        directory: PathBuf,
+    },
+
+    /// what `by retranspile` answered is about a `.by` that is not one of the
+    /// run's modules
+    ///
+    /// the runner finds a `.by` module through the map, so a `.by` the map
+    /// does not name is one the program cannot import, however it was
+    /// transpiled
+    #[error(
+        "`{}` is not one of the modules of the run in `{}`, so the program \
+         imports none of it. a `.by` added since the program started is \
+         imported by the next run",
+        file.display(),
+        directory.display()
+    )]
+    NotOneOfTheModules {
+        /// the run directory the map is in
+        directory: PathBuf,
+        /// the `.by` the answer is about
+        file: PathBuf,
+    },
 }
 
 /// what a `write!` into a `String` cannot do, said once rather than at each of
@@ -615,9 +700,15 @@ fn stale(directory: &Path, changed: &[PathBuf]) -> String {
 impl SourceMap {
     /// read the map out of a build directory and check it against disk
     ///
-    /// the only constructor. it parses [`MAP_FILENAME`], recomputes both digests
-    /// of **every** entry from the files on disk, and refuses if any of them
-    /// has moved — so a `SourceMap` in hand is a map that was true a moment ago
+    /// the only way to a map, with [`Self::again`] and [`Self::retranspiled`],
+    /// which read it the same way. it parses [`MAP_FILENAME`], recomputes both
+    /// digests of **every** entry from the files on disk, and refuses if any of
+    /// them has moved — so a `SourceMap` in hand is a map that was true a
+    /// moment ago. the one exception is a program `by run --in-place` runs,
+    /// whose runner transpiles a module saved since again by itself: there a
+    /// `.by` that moved is that module's stale transpile rather than a stale
+    /// build, and the pair is kept to be checked again wherever a line is
+    /// mapped through it
     ///
     /// the paths inside are canonicalised, because a location arrives spelled
     /// however the interpreter or the user spelled it. the map's own keys are
@@ -625,6 +716,54 @@ impl SourceMap {
     /// symlinks to — the runner shim upstream calls `os.path.realpath` for the
     /// same reason
     pub fn load(directory: &Path) -> Result<Self, MapError> {
+        Self::read(directory, BTreeMap::new(), &[])
+    }
+
+    /// the map, read again out of the directory it was read from
+    ///
+    /// what a reload goes back to: a staged tree's map is rewritten by
+    /// `by restage`, and is read as it is now. a run's map in place is never
+    /// rewritten, and what `by retranspile` answered since — which the map
+    /// read now does not hold — is taken again, checked again against disk
+    ///
+    /// # errors
+    ///
+    /// every way [`Self::load`] refuses
+    pub fn again(&self) -> Result<Self, MapError> {
+        Self::read(&self.directory, self.retranspiled.clone(), &[])
+    }
+
+    /// the map with what `by retranspile` answered for each of `answers` in
+    /// place of the entry each `.by` had
+    ///
+    /// each answer is checked as an entry of the map is — both digests against
+    /// disk, and its tables by the map's own grammar — and the `.by` it is
+    /// about has to be one of the run's modules. an answer for a `.by` that
+    /// has moved on since it was transpiled is refused as stale, because it was
+    /// handed over to be compiled now. a later answer for a `.by` replaces an
+    /// earlier one
+    ///
+    /// # errors
+    ///
+    /// [`MapError::NotInPlace`] for a map of a staged tree, and every way an
+    /// answer can fail its check, as [`MapError`] names it
+    pub fn retranspiled(&self, answers: &[Retranspiled]) -> Result<Self, MapError> {
+        if !self.in_place {
+            return Err(MapError::NotInPlace {
+                directory: self.directory.clone(),
+            });
+        }
+        Self::read(&self.directory, self.retranspiled.clone(), answers)
+    }
+
+    /// read the map out of `directory`, with the answers `by retranspile` gave
+    /// earlier in `taken` and the ones just handed over in `fresh` in place of
+    /// the entries their `.by` had
+    fn read(
+        directory: &Path,
+        mut taken: BTreeMap<PathBuf, Retranspiled>,
+        fresh: &[Retranspiled],
+    ) -> Result<Self, MapError> {
         let path = directory.join(MAP_FILENAME);
         if !path.is_file() {
             return Err(MapError::NoMapFile {
@@ -650,52 +789,63 @@ impl SourceMap {
             .iter()
             .map(|file| canonical(file))
             .collect::<Result<Vec<_>, _>>()?;
+        let (carried, in_place) = project_in(directory)?;
+        let answered = !(taken.is_empty() && fresh.is_empty());
+        if answered && !in_place {
+            return Err(MapError::NotInPlace {
+                directory: directory.to_path_buf(),
+            });
+        }
 
         let mut pairs = BTreeMap::new();
         let mut changed = Vec::new();
         for entry in tables {
-            let Some(digests) = entry.digests else {
-                return Err(MapError::UndigestedEntry {
-                    path,
-                    generated: entry.generated,
+            let Some(pair) = checked(&path, entry, &mut changed, in_place)? else {
+                continue;
+            };
+            pairs.insert(pair.generated.clone(), pair);
+        }
+
+        // what `by retranspile` answered takes the place of the entry its `.by`
+        // has. one taken earlier is the program's transpile of that module as
+        // much as an entry of the map is, and is held to the same rule; one
+        // handed over now was handed over to be compiled now, and a `.by` that
+        // has moved on since is a stale answer rather than a module's last
+        // transpile
+        for answer in fresh {
+            taken.insert(canonical(&answer.by_path)?, answer.clone());
+        }
+        for (source, answer) in &taken {
+            let Some(replaced) = pairs
+                .iter()
+                .find(|(_, pair)| pair.source == *source)
+                .map(|(generated, _)| generated.clone())
+            else {
+                return Err(MapError::NotOneOfTheModules {
+                    directory: directory.to_path_buf(),
+                    file: answer.by_path.clone(),
                 });
             };
-            for (file, digest) in [
-                (&entry.generated, &digests.generated),
-                (&entry.source, &digests.source),
-            ] {
-                let Some(hex) = digest
-                    .strip_prefix(ALGORITHM)
-                    .and_then(|rest| rest.strip_prefix(':'))
-                else {
-                    return Err(MapError::UnknownDigest {
-                        path,
-                        digest: digest.clone(),
-                    });
-                };
-                let bytes = std::fs::read(file).map_err(|source| MapError::Uncheckable {
-                    path: file.clone(),
-                    source,
-                })?;
-                if digest_of(&bytes) != hex {
-                    changed.push(file.clone());
-                }
-            }
-
-            // canonicalising after the read, so a file that is not there is
-            // reported as unreadable rather than as an unresolvable path
-            let generated = canonical(&entry.generated)?;
-            let source = canonical(&entry.source)?;
-            pairs.insert(
-                generated.clone(),
-                MappedFile {
-                    generated,
-                    source,
-                    digest: digests.source,
-                    lines: entry.lines,
-                    columns: entry.columns,
+            let entry = literal::retranspiled(
+                answer.key.clone(),
+                answer.by_path.clone(),
+                &answer.lines,
+                &answer.columns,
+                literal::Digests {
+                    source: answer.digests.by.clone(),
+                    generated: answer.digests.py.clone(),
                 },
-            );
+            )
+            .map_err(|source| MapError::Malformed {
+                path: answer.key.clone(),
+                source,
+            })?;
+            let just_handed_over = fresh.iter().any(|one| one == answer);
+            let Some(pair) = checked(&answer.key, entry, &mut changed, !just_handed_over)? else {
+                continue;
+            };
+            pairs.remove(&replaced);
+            pairs.insert(pair.generated.clone(), pair);
         }
 
         if !changed.is_empty() {
@@ -710,8 +860,17 @@ impl SourceMap {
             pairs,
             launcher,
             by_code,
-            carried: carried_in(directory)?,
+            carried,
+            in_place,
+            retranspiled: taken,
         })
+    }
+
+    /// whether the program runs in place, `by run --in-place`, rather than out
+    /// of a tree `by run` staged it into
+    #[must_use]
+    pub const fn is_in_place(&self) -> bool {
+        self.in_place
     }
 
     /// the build directory this map was read out of
@@ -831,6 +990,89 @@ impl SourceMap {
     }
 }
 
+/// one entry, its digests recomputed from the files on disk
+///
+/// every file that is not what its digest says goes in `changed`, which the
+/// caller refuses the whole map for — save the one case `source_may_move`
+/// allows. in a program `by run --in-place` runs, a `.by` saved since it was
+/// transpiled is that module's stale transpile and not a stale build: the
+/// runner transpiles it again as the program imports it, and runs the old one,
+/// at the lines of its python, when it does not check. so the pair is kept, and
+/// whatever maps a line through it reads the `.by` again at that moment — see
+/// [`MappedFile::source_unchanged`]. the generated python is never allowed to
+/// move: a transpile in the run cache is named by its own bytes, and one that
+/// does not hold them is damaged
+fn checked(
+    path: &Path,
+    entry: literal::Entry,
+    changed: &mut Vec<PathBuf>,
+    source_may_move: bool,
+) -> Result<Option<MappedFile>, MapError> {
+    let Some(digests) = entry.digests else {
+        return Err(MapError::UndigestedEntry {
+            path: path.to_path_buf(),
+            generated: entry.generated,
+        });
+    };
+    let mut moved = false;
+    for (file, digest, may_move) in [
+        (&entry.generated, &digests.generated, false),
+        (&entry.source, &digests.source, source_may_move),
+    ] {
+        let Some(hex) = digest
+            .strip_prefix(ALGORITHM)
+            .and_then(|rest| rest.strip_prefix(':'))
+        else {
+            return Err(MapError::UnknownDigest {
+                path: path.to_path_buf(),
+                digest: digest.clone(),
+            });
+        };
+        let same = match std::fs::read(file) {
+            Ok(bytes) => digest_of(&bytes) == hex,
+            // a `.by` deleted since a program run in place transpiled it is the
+            // one case a file need not be readable: the module runs its last
+            // transpile, and nothing maps a line of it
+            Err(_) if may_move => false,
+            Err(source) => {
+                return Err(MapError::Uncheckable {
+                    path: file.clone(),
+                    source,
+                });
+            }
+        };
+        if !same && !may_move {
+            changed.push(file.clone());
+            moved = true;
+        }
+    }
+    if moved {
+        return Ok(None);
+    }
+
+    // canonicalising after the read, so a file that is not there is reported
+    // as unreadable rather than as an unresolvable path. a `.by` deleted from
+    // under a program run in place keeps the path the map spells it with
+    let generated = canonical(&entry.generated)?;
+    let source = crate::path::resolved(&entry.source).or_else(|error| {
+        if source_may_move {
+            Ok(entry.source.clone())
+        } else {
+            Err(MapError::Uncheckable {
+                path: entry.source.clone(),
+                source: error,
+            })
+        }
+    })?;
+    Ok(Some(MappedFile {
+        generated,
+        source,
+        digest: digests.source,
+        lines: entry.lines,
+        columns: entry.columns,
+    }))
+}
+
 /// the digest of some bytes, in the form [`MAP_FILENAME`] writes one
 ///
 /// public because the agent recomputes it: `bpd` checked the `.by` at launch,
@@ -843,25 +1085,28 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{ALGORITHM}:{}", digest_of(bytes))
 }
 
-/// what [`PROJECT_FILENAME`] says was carried into the tree, keyed by the
-/// canonical path of each copy
+/// what [`PROJECT_FILENAME`] says about how the program runs: what was carried
+/// into the tree, keyed by the canonical path of each copy, and whether it runs
+/// in place
 ///
 /// a tree with no project file, or one that names no `CARRIED`, carried
 /// nothing. a copy the tree no longer holds is left out rather than refused:
 /// nothing in the process can be named after it, so there is nothing for it to
 /// translate
-fn carried_in(directory: &Path) -> Result<BTreeMap<PathBuf, PathBuf>, MapError> {
+fn project_in(directory: &Path) -> Result<(BTreeMap<PathBuf, PathBuf>, bool), MapError> {
     let path = directory.join(PROJECT_FILENAME);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((BTreeMap::new(), false));
+        }
         Err(source) => return Err(MapError::Unreadable { path, source }),
     };
     let project = literal::project(&text).map_err(|source| MapError::Malformed {
         path: path.clone(),
         source,
     })?;
-    Ok(project
+    let carried = project
         .carried
         .into_iter()
         .filter_map(|(staged, source)| {
@@ -869,7 +1114,8 @@ fn carried_in(directory: &Path) -> Result<BTreeMap<PathBuf, PathBuf>, MapError> 
             let source = crate::path::resolved(&source).unwrap_or(source);
             Some((staged, source))
         })
-        .collect())
+        .collect();
+    Ok((carried, project.in_place))
 }
 
 /// a path as the filesystem really spells it, in the form an interpreter
@@ -1158,6 +1404,135 @@ mod tests {
         let said = error.to_string();
         assert!(said.contains("demo.by"), "{said}");
         assert!(said.contains("transpile again"), "{said}");
+    }
+
+    /// mark the build a run `by run --in-place` made, as its project file does
+    fn run_in_place(build: &Build) {
+        std::fs::write(
+            build.directory.path().join(PROJECT_FILENAME),
+            "ROOT = \"/p\"\nCARRIED = {}\nIN_PLACE = True\n",
+        )
+        .expect("the project file is written");
+    }
+
+    /// what `by retranspile` answers for the build's `.by`, as it is on disk
+    /// now, transpiled to `python` with `lines`
+    fn answer(build: &Build, python: &str, lines: &str) -> Retranspiled {
+        let key = build.directory.path().join("retranspiled.py");
+        std::fs::write(&key, python).expect("the transpile is written");
+        Retranspiled {
+            source: build.source.clone(),
+            key: key.clone(),
+            by_path: build.source.clone(),
+            lines: lines.to_owned(),
+            columns: String::new(),
+            digests: RetranspiledDigests {
+                by: digest(&read(&build.source)),
+                py: digest(&read(&key)),
+            },
+        }
+    }
+
+    #[test]
+    fn a_by_saved_since_a_run_in_place_transpiled_it_is_that_modules_stale_transpile() {
+        // the runner of a program run in place transpiles a module whose `.by`
+        // was saved again as it imports it, so a saved `.by` is one module's
+        // stale transpile rather than a stale build. the pair is kept, and says
+        // it is stale wherever a line is mapped through it
+        let build = ordinary();
+        run_in_place(&build);
+        std::fs::write(&build.source, "x\na\nb\nc\nd\ne\n").expect("the user saves");
+
+        let map = build
+            .load()
+            .expect("in place, a saved `.by` is not a stale build");
+        assert!(map.is_in_place());
+        let pair = map.generated_from(&build.source).expect("the pair is kept");
+        assert!(matches!(
+            pair.source_unchanged(),
+            Err(Unmapped::SourceChanged { .. })
+        ));
+
+        // the transpile itself is named by its own bytes, and one that does not
+        // hold them is damaged, in place as anywhere
+        std::fs::write(&build.generated, "damaged\n").expect("the transpile is overwritten");
+        assert!(matches!(build.load(), Err(MapError::Stale { .. })));
+    }
+
+    #[test]
+    fn what_by_retranspile_answered_takes_the_place_of_the_entry_its_by_had() {
+        let build = ordinary();
+        run_in_place(&build);
+        let map = build.loaded();
+        // the user puts a line at the top of the `.by`, and `by retranspile`
+        // transpiles it with no prelude at all
+        std::fs::write(&build.source, "new\na\nb\nc\nd\ne\n").expect("the user saves");
+        let answered = answer(&build, "N\nA\nB\nC\nD\nE\n", "0,1,2,3,4,5");
+
+        let map = map
+            .retranspiled(std::slice::from_ref(&answered))
+            .expect("the answer is checked and taken");
+        let pair = map
+            .generated_from(&build.source)
+            .expect("the `.by` has one entry");
+        assert_eq!(
+            pair.generated,
+            crate::path::resolved(&answered.key).expect("on disk")
+        );
+        assert_eq!(pair.source_unchanged(), Ok(()));
+        assert_eq!(
+            map.to_source(&answered.key, 2).expect("mapped").line,
+            2,
+            "the new table, not the old one's three lines of prelude"
+        );
+        assert_eq!(map.files().len(), 1, "it took the old entry's place");
+
+        // read again, the map keeps it: the map on disk never holds it
+        let again = map.again().expect("the map reads again");
+        assert_eq!(again, map);
+    }
+
+    #[test]
+    fn an_answer_for_a_by_that_moved_on_since_is_refused_as_stale() {
+        let build = ordinary();
+        run_in_place(&build);
+        let map = build.loaded();
+        std::fs::write(&build.source, "new\na\nb\nc\nd\ne\n").expect("the user saves");
+        let answered = answer(&build, "N\nA\nB\nC\nD\nE\n", "0,1,2,3,4,5");
+        std::fs::write(&build.source, "newer\n").expect("and saves again");
+
+        let refused = map
+            .retranspiled(&[answered])
+            .expect_err("the answer is about a `.by` that is not there any more");
+        let MapError::Stale { changed, .. } = &refused else {
+            panic!("{refused:?}")
+        };
+        assert_eq!(changed, &[build.source]);
+    }
+
+    #[test]
+    fn an_answer_is_refused_for_a_staged_tree_and_for_a_by_the_run_does_not_hold() {
+        let build = ordinary();
+        let staged = build.loaded();
+        let answered = answer(&build, "A\nB\nC\nD\nE\n", "0,1,2,3,4");
+        assert!(matches!(
+            staged.retranspiled(std::slice::from_ref(&answered)),
+            Err(MapError::NotInPlace { .. })
+        ));
+
+        run_in_place(&build);
+        let map = build.loaded();
+        let elsewhere = build.directory.path().join("elsewhere.by");
+        std::fs::copy(&build.source, &elsewhere).expect("another `.by` is written");
+        let about_another = Retranspiled {
+            source: elsewhere.clone(),
+            by_path: elsewhere,
+            ..answered
+        };
+        assert!(matches!(
+            map.retranspiled(&[about_another]),
+            Err(MapError::NotOneOfTheModules { .. })
+        ));
     }
 
     #[test]

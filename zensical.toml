@@ -86,6 +86,7 @@ development = [
     "development/overhead.md",
     "development/python-support.md",
     "development/source-mapping.md",
+    "development/in-place.md",
     "development/django-templates.md",
     "development/subprocesses.md",
 ]

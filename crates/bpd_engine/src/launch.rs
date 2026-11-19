@@ -530,7 +530,7 @@ impl Debuggee {
         &mut self,
         at: usize,
         files: Vec<PathBuf>,
-        remap: bool,
+        remap: Remap,
         even_under_a_live_frame: bool,
         reporting: &mut dyn Reporting,
     ) -> Result<Response> {
@@ -670,8 +670,15 @@ impl Debuggee {
             Request::ReplaceCode {
                 files,
                 remap,
+                retranspiled,
                 even_under_a_live_frame,
-            } => self.answer_a_replacement(at, files, remap, even_under_a_live_frame, reporting),
+            } => self.answer_a_replacement(
+                at,
+                files,
+                Remap::asked(remap, retranspiled),
+                even_under_a_live_frame,
+                reporting,
+            ),
             // the ones that observe without moving the program, and the two
             // settings of what it does, lifted out together for the reason the
             // three below are
@@ -1182,7 +1189,7 @@ impl Debuggee {
     /// when the session cannot be reached, or the agent answers with something
     /// else
     pub fn replace_code(&mut self, file: impl Into<PathBuf>) -> Result<Replacements> {
-        self.replacing(vec![file.into()], false, false)
+        self.replacing(vec![file.into()], false, Vec::new(), false)
     }
 
     /// stage a basedpython build again and take the whole of what changed
@@ -1204,7 +1211,31 @@ impl Debuggee {
         &mut self,
         files: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Replacements> {
-        self.replacing(files.into_iter().collect(), true, false)
+        self.replacing(files.into_iter().collect(), true, Vec::new(), false)
+    }
+
+    /// replace the code of `.by` modules of a program `by run --in-place` runs
+    /// from what `by retranspile` answered for them, and take the answers into
+    /// the map
+    ///
+    /// the in-place counterpart of [`Self::restage_and_replace`]: in place
+    /// there is no tree to stage an edit into, and the map in the run directory
+    /// is never rewritten, so the transpile of each edited `.by` comes with the
+    /// request, as `by` answered it, and is checked against disk as the map is.
+    /// the files are the `.by` files, resolved through the map with the answers
+    /// in it
+    ///
+    /// # errors
+    ///
+    /// when the program does not run in place, when an answer does not check
+    /// out against disk or is about a `.by` the run does not hold, when a named
+    /// `.by` is not part of the run, or when the session cannot be reached
+    pub fn replace_retranspiled(
+        &mut self,
+        files: impl IntoIterator<Item = PathBuf>,
+        answers: Vec<bpd_core::source_map::Retranspiled>,
+    ) -> Result<Replacements> {
+        self.replacing(files.into_iter().collect(), false, answers, false)
     }
 
     /// the same, applied even where a frame is running the code
@@ -1226,7 +1257,7 @@ impl Debuggee {
         &mut self,
         file: impl Into<PathBuf>,
     ) -> Result<Replacements> {
-        self.replacing(vec![file.into()], false, true)
+        self.replacing(vec![file.into()], false, Vec::new(), true)
     }
 
     /// what all three of them are
@@ -1234,11 +1265,13 @@ impl Debuggee {
         &mut self,
         files: Vec<PathBuf>,
         remap: bool,
+        retranspiled: Vec<bpd_core::source_map::Retranspiled>,
         even_under_a_live_frame: bool,
     ) -> Result<Replacements> {
         match self.ask_for(Request::ReplaceCode {
             files,
             remap,
+            retranspiled,
             even_under_a_live_frame,
         })? {
             Response::Replaced(replaced) => Ok(replaced),
@@ -1928,18 +1961,19 @@ impl Attached {
     fn replace_the_code(
         &mut self,
         files: Vec<PathBuf>,
-        remap: bool,
+        remap: Remap,
         even_under_a_live_frame: bool,
         reporting: &mut dyn Reporting,
     ) -> Result<Replacements> {
         const EXPECTED: &str = "what replacing a file's code did";
 
         // read before anything is sent, and held until the answer says it was
-        // taken. `SourceMap::load` is the only way to one of these, so what is
-        // built here has been hashed against both files it describes — the
-        // debuggee applies a map, it never decides one is trustworthy
-        let remapping = if remap {
-            let map = Arc::new(self.map_again()?);
+        // taken. `SourceMap::load` and the two that read it again are the only
+        // ways to one of these, so what is built here has been hashed against
+        // both files it describes — the debuggee applies a map, it never
+        // decides one is trustworthy
+        let remapping = if let Some(map) = self.map_again(remap)? {
+            let map = Arc::new(map);
             // the whole set rather than the breakpoints of the files being
             // replaced: a re-staged tree can hold a `.by` it did not, or drop
             // one, and the set is sorted against the tree as it is now
@@ -2004,20 +2038,28 @@ impl Attached {
         }
     }
 
-    /// read this build's map again, out of the directory it was read from
+    /// read this build's map again, out of the directory it was read from, as
+    /// `remap` asks — or `None` when it asks for nothing
     ///
     /// the directory travels on the map rather than being remembered beside it,
     /// so a reload cannot go looking somewhere the first read did not.
-    fn map_again(&self) -> Result<bpd_core::SourceMap> {
-        let directory = self
+    fn map_again(&self, remap: Remap) -> Result<Option<bpd_core::SourceMap>> {
+        let wanted = match &remap {
+            Remap::No => return Ok(None),
+            Remap::Again => "read again",
+            Remap::Retranspiled(_) => "take what `by retranspile` answered into",
+        };
+        let map = self
             .map
             .as_ref()
-            .ok_or(Error::NotABasedpythonBuild {
-                wanted: "read again",
-            })?
-            .directory()
-            .to_path_buf();
-        bpd_core::SourceMap::load(&directory).map_err(|source| Error::SourceMap { source })
+            .ok_or(Error::NotABasedpythonBuild { wanted })?;
+        match remap {
+            Remap::No => unreachable!("answered above, before the map was asked for"),
+            Remap::Again => map.again(),
+            Remap::Retranspiled(answers) => map.retranspiled(&answers),
+        }
+        .map(Some)
+        .map_err(|source| Error::SourceMap { source })
     }
 
     /// start or stop recording, and say what the window holds
@@ -3019,6 +3061,31 @@ fn attached_in_terminal(listener: Listener, map: Option<bpd_core::SourceMap>) ->
         debuggee.map_sources(map)?;
     }
     Ok(Launched::Stopped(debuggee))
+}
+
+/// which map the code of a replacement is compiled through
+#[derive(Debug)]
+enum Remap {
+    /// the one the session holds
+    No,
+    /// the build's map read again: a staged tree's, rewritten by `by restage`
+    Again,
+    /// the session's map with what `by retranspile` answered in place of the
+    /// entries of the `.by` files it answered about, for a program run in place
+    Retranspiled(Vec<bpd_core::source_map::Retranspiled>),
+}
+
+impl Remap {
+    /// what a request's two fields ask for. what `by retranspile` answered is
+    /// taken with the map read again, so asking for both is asking for the
+    /// answers
+    fn asked(remap: bool, retranspiled: Vec<bpd_core::source_map::Retranspiled>) -> Self {
+        match (remap, retranspiled.is_empty()) {
+            (_, false) => Self::Retranspiled(retranspiled),
+            (true, true) => Self::Again,
+            (false, true) => Self::No,
+        }
+    }
 }
 
 /// the file a replacement is about, for the file a client named

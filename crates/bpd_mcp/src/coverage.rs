@@ -152,6 +152,13 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
             Reach::Direct("`remap` on `replace_code`, with what the reload installed in the answer")
         }
 
+        // an argument of the same tool, of the answers `by retranspile`
+        // printed, as it printed them: the transpile an edit of a program run in
+        // place is replaced from is the caller's to have made, as a re-stage is
+        Facet::Retranspiled => Reach::Direct(
+            "`retranspiled` on `replace_code`, with what the reload installed in the answer",
+        ),
+
         // an argument of the tool that starts the program
         Facet::Launcher => Reach::Direct("`launcher` on the `launch` tool"),
 

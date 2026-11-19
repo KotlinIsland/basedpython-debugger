@@ -2486,6 +2486,20 @@ impl Adapter {
             }
         };
 
+        // optional, defaulting to none. what `by retranspile` printed for each
+        // `.by` of a program run in place that was edited, as it printed it:
+        // the transpile is the caller's to have made, as a re-stage is, and bpd
+        // checks it against disk before anything is compiled from it
+        let retranspiled = match message.arguments.get("retranspiled") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(answers) => serde_json::from_value(answers.clone()).map_err(|error| {
+                Aborted::Refuse(format!(
+                    "`retranspiled` is a list of what `by retranspile` printed for \
+                     each file, as it printed it, and this was not: {error}"
+                ))
+            })?,
+        };
+
         // an optional argument, defaulting off, because the default is the
         // guarantee: a replacement under a live frame leaves the process
         // running two versions of one function, and a client that had not asked
@@ -2507,6 +2521,7 @@ impl Adapter {
         let replaced = match self.ask(Request::ReplaceCode {
             files,
             remap,
+            retranspiled,
             even_under_a_live_frame,
         })? {
             Response::Replaced(replaced) => replaced,

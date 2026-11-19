@@ -20,7 +20,7 @@ use bpd_core::Running;
 use bpd_core::source_map::Mapping;
 use bpd_core::{Binding, Resolved, SourceBreakpoint, StopReason, Unbound};
 use bpd_engine::{Debuggee, Launched};
-use bpd_test::basedpython::{Build, GENERATED, SOURCE, THROUGH, line_table};
+use bpd_test::basedpython::{Build, GENERATED, InPlace, SOURCE, THROUGH, line_table};
 
 /// a `.by` that raises, so a traceback has more than one frame of the build
 ///
@@ -1493,5 +1493,175 @@ fn a_python_file_the_build_carried_is_replaced_through_the_copy_the_editor_names
         build.answer(),
         "1\n2\n",
         "the stopped call finished on the old code and the next ran the edit"
+    );
+}
+
+// ── a program `by run --in-place` runs ──────────────────────────────────────
+
+/// the project's entry module of a run in place: plain python, run from where
+/// it is, that imports the `.by` and stops outside it
+fn entry_in_place(run: &InPlace) -> PathBuf {
+    let path = run.project.join("entry.py");
+    std::fs::write(
+        &path,
+        "import demo\n\
+         held = True  # the line this stops on\n\
+         demo.main()\n",
+    )
+    .expect("the entry module is written");
+    path
+}
+
+/// **a program run in place, debugged out of its run directory.** the runner,
+/// the map and `_by_project.py` are in the run cache, and the program's modules
+/// are where the project has them: the `.py` runs from its own path, and the
+/// `.by` is compiled out of its transpile in the cache at its own lines. bpd
+/// finds the map beside the runner it was handed, as it does in a staged tree,
+/// and the stack is the project's files with the runner under them left out
+#[test]
+fn a_program_run_in_place_stops_at_its_by_and_py_lines_with_the_runner_left_out() {
+    let run = InPlace::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
+    let entry = entry_in_place(&run);
+    let mut debuggee = launch_program(&run.runner(), &run.arguments_running("entry"));
+
+    let held = bpd_test::debuggee::line_of(
+        &std::fs::read_to_string(&entry).expect("the entry module was just written"),
+        "held = True",
+    );
+    let asked = bpd_test::debuggee::line_of(IMPORTED, "print(answer)");
+    debuggee
+        .set_breakpoints(vec![
+            SourceBreakpoint::at(1, &entry, held),
+            SourceBreakpoint::at(2, &run.source, asked),
+        ])
+        .expect("the breakpoints were answered");
+
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { file, line, .. } if Path::new(file) == entry && *line == held),
+        "the project's own `.py` stops at its own path: {reason:?}"
+    );
+    assert!(
+        matches!(&last_about(2, &rebound).binding, Binding::Bound { line, .. } if *line == asked),
+        "importing the `.by` bound its breakpoint on the line asked for: {rebound:?}"
+    );
+
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { file, line, .. } if Path::new(file) == run.source && *line == asked),
+        "the `.by` stops at its own line: {reason:?}"
+    );
+    let stack = debuggee.the_stack(None).expect("the stack was walked");
+    let frames: Vec<(PathBuf, Option<&Mapping>)> = stack
+        .frames
+        .iter()
+        .map(|frame| (PathBuf::from(&frame.file), frame.mapping.as_ref()))
+        .collect();
+    assert_eq!(
+        frames,
+        [(run.source.clone(), None), (entry, None)],
+        "the `.by` at its own lines, which nothing had to map, and the entry \
+         module under it, with the runner the build names as its launcher left \
+         out"
+    );
+    assert_eq!(run.answer(), "", "held before the line ran");
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoints are cleared");
+    run_to_exit(&mut debuggee);
+    assert_eq!(run.answer().trim(), "5");
+}
+
+/// **a hot reload of a program run in place.** there is no tree to stage the
+/// edit into, and the map in the run directory is never rewritten: the runner
+/// transpiles a module saved since by running `by retranspile` itself. so the
+/// edit's transpile comes with the request, as `by retranspile` answered it, and
+/// bpd checks it against disk and compiles the new code through its table — and
+/// a reload asked for without it is refused, rather than compiled out of the
+/// transpile the run made, which is the code that is running
+#[test]
+fn a_by_of_a_program_run_in_place_is_replaced_from_what_by_retranspile_answered() {
+    let run = InPlace::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
+    let entry = entry_in_place(&run);
+    let mut debuggee = launch_program(&run.runner(), &run.arguments_running("entry"));
+    let held = bpd_test::debuggee::line_of(
+        &std::fs::read_to_string(&entry).expect("the entry module was just written"),
+        "held = True",
+    );
+    let asked = bpd_test::debuggee::line_of(IMPORTED, "print(answer)");
+    debuggee
+        .set_breakpoints(vec![
+            SourceBreakpoint::at(1, &entry, held),
+            SourceBreakpoint::at(2, &run.source, asked),
+        ])
+        .expect("the breakpoints were answered");
+    run_to_stop(&mut debuggee);
+
+    std::fs::write(&run.source, IMPORTED_EDITED).expect("the user edits the `.by`");
+
+    let unanswered = debuggee
+        .replace_code(run.source.clone())
+        .expect("the replacement was answered");
+    let [only] =
+        <[bpd_core::Replaced; 1]>::try_from(unanswered.files).expect("one file was asked about");
+    assert!(
+        matches!(
+            &only.outcome,
+            bpd_core::Replacement::Refused { because }
+                if matches!(because.as_slice(), [bpd_core::Unreplaceable::NotTheSameSource { .. }])
+        ),
+        "nothing has transpiled the edit, and the run's own transpile is the code \
+         that is running: {:#?}",
+        only.outcome
+    );
+
+    let answer = run.retranspiled(IMPORTED_EDITED_GENERATED, &imported_edited_table());
+    let replaced = debuggee
+        .replace_retranspiled([run.source.clone()], vec![answer])
+        .expect("the replacement was answered");
+    let [only] =
+        <[bpd_core::Replaced; 1]>::try_from(replaced.files.clone()).expect("one file was replaced");
+    assert_eq!(
+        only.file, run.source,
+        "the answer names the `.by` it was asked about"
+    );
+    let bpd_core::Replacement::Applied { changed, .. } = &only.outcome else {
+        panic!("a body that changed is applicable: {:#?}", only.outcome)
+    };
+    assert_eq!(
+        changed
+            .iter()
+            .map(|rebound| rebound.function.as_str())
+            .collect::<Vec<_>>(),
+        ["main"],
+        "the edit is to `main`, and `add` compiled through the new table onto the \
+         same `.by` lines is the code it was"
+    );
+    let remapped = replaced
+        .remapped
+        .as_ref()
+        .unwrap_or_else(|| panic!("the answer was taken into the map: {replaced:#?}"));
+    assert_eq!(remapped.directory, run.run());
+
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { file, line, .. } if Path::new(file) == run.source && *line == asked),
+        "the `.by` breakpoint stops the new code at the line asked for: {reason:?}"
+    );
+    let source = the_source(&mut debuggee, 0);
+    assert!(
+        matches!(&source, bpd_core::Source::Lines { .. }),
+        "the new code is proved against the transpile it was compiled from: {source:?}"
+    );
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoints are cleared");
+    run_to_exit(&mut debuggee);
+    assert_eq!(
+        run.answer().trim(),
+        "6",
+        "the program ran the edit, not the code it was launched with"
     );
 }

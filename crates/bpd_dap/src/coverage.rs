@@ -223,6 +223,14 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
              the console before any code was replaced",
         ),
 
+        // a list on the same request, of the answers `by retranspile` printed,
+        // as it printed them: the transpile an edit of a program run in place
+        // is replaced from is the caller's to have made, as a re-stage is
+        Facet::Retranspiled => Reach::Direct(
+            "`retranspiled` on `bpd/replaceCode`, with what the reload installed \
+             in the answer",
+        ),
+
         // a field of the launch configuration, which is the only place DAP has
         // for anything about how the program is started
         Facet::Launcher => Reach::Direct("`launcher` in the `launch` configuration"),

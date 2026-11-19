@@ -587,6 +587,20 @@ pub enum Request {
         /// replaced is still running the code the old table describes
         remap: bool,
 
+        /// what `by retranspile` answered for the `.by` files of a program
+        /// `by run --in-place` runs, which take the place of the entries those
+        /// files had, and are mapped again with the rest as [`Self::ReplaceCode::remap`]
+        /// maps a staged tree
+        ///
+        /// in place there is no tree to stage an edit into: the runner
+        /// transpiles a module saved since again by itself, as the program
+        /// imports it, into the run directory, and the map there is never
+        /// rewritten. so the transpile a `.by` is replaced from is handed over
+        /// as `by` answered it, and checked against disk as the map is — see
+        /// [`crate::source_map::SourceMap::retranspiled`]. empty for anything
+        /// else
+        retranspiled: Vec<crate::source_map::Retranspiled>,
+
         /// apply it even where a frame is running the code being replaced
         ///
         /// **off by default, and that default is the guarantee.** a replacement

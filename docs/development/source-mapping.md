@@ -119,6 +119,13 @@ running that build, by construction. `bpd_engine::launch` looks in the directory
 the program is in — or the current directory for a launch form that names no file
 — and loads what it finds
 
+a program `by run --in-place` runs is no exception: its runner, map and
+`_by_project.py` are together in a run directory of the run cache rather than at
+the top of a tree, and the runner is what bpd is handed, so the map is found
+beside it in the same way. `_by_project.py`'s `IN_PLACE` says which kind of run
+it is, and what follows from it is in
+[debugging a program run in place](in-place.md)
+
 the alternative was a launch option, and it would have been a launch option three
 front ends each had to grow. finding it means the command line, a DAP client and
 an MCP client all debug `.by` on the same terms, without any of them being taught
@@ -355,7 +362,8 @@ answer rather than on an event path
 a program `by run --in-place` runs meets this as an ordinary state: its runner
 transpiles a module whose `.by` was saved again as it imports it, and a module
 that no longer checks runs its last transpile, at the lines of its python, with
-the runner saying no frame names a line of it
+the runner saying no frame names a line of it. see
+[debugging a program run in place](in-place.md)
 
 ## frames below the mapped ones
 
@@ -419,4 +427,6 @@ into the tree again first, so by the time the request arrives the generated pyth
 on disk is already the code to compile. what was added here is a `remap`, which
 reads `_by_sourcemap.py` again in the same message — staging a file again
 rewrites the map beside it, and the new code has to be compiled through the new
-table
+table. a program run in place has no tree and a map that is never rewritten, so
+its edit's transpile arrives on the request as `by retranspile` answered it —
+see [replacing code in place](in-place.md#replacing-code-in-place)

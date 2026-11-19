@@ -674,6 +674,7 @@ impl<'a> Server<'a> {
                     Request::ReplaceCode {
                         files: args.files(),
                         remap: args.remap,
+                        retranspiled: args.retranspiled,
                         even_under_a_live_frame: args.even_under_a_live_frame,
                     },
                 )? {
@@ -2072,6 +2073,14 @@ struct ReplaceCodeArgs {
     /// tree. off for a program that is not one, which has no map to read
     #[serde(default)]
     remap: bool,
+    /// what `by retranspile` printed for each edited `.by` of a program run in
+    /// place, as it printed it
+    ///
+    /// in place there is no tree to stage an edit into and the run's map is
+    /// never rewritten, so the transpile a `.by` is replaced from comes with
+    /// the request, and is checked against disk as the map is
+    #[serde(default)]
+    retranspiled: Vec<bpd_core::source_map::Retranspiled>,
     /// apply it even where a frame is running the code being replaced
     ///
     /// defaults to off, and that default is the guarantee rather than a
