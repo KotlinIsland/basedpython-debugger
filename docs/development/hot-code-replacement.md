@@ -268,6 +268,13 @@ breakpoint, a frame and a source read go through. **transpiling has not moved
 here and will not**: by the time the request arrives, `by` has already written the
 bytes, and what this compiles is the generated python it always compiled
 
+the table a `.by` is compiled through is only true of the `.by` it was
+transpiled from, so the `.by` is read and checked against its digest before
+anything is compiled. one saved since — an edit nothing has transpiled yet — is
+refused as `NotTheSameSource`: compiling the python behind it finds no
+difference from the running code, and "applied, nothing changed" is a sentence a
+person who just edited the file reads as being about their edit
+
 a hand-written `.py` the build copied is the other way round. the runner
 compiles the copy **as the project file** — `_by_project.py` lists each one in
 `CARRIED` — so every code object of it is named after the file the user edits,

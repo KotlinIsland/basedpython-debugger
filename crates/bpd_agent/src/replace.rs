@@ -286,8 +286,12 @@ fn prepare<'py>(
     };
     let compiled = match &staged {
         Some((table, _)) => {
-            // `bpd` hashed this `.by` against the table before the table was
-            // sent. what is read from it here is how wide each line is
+            // what is read from the `.by` is how wide each line is, and the
+            // table's lines are only true of the `.by` it was transpiled from.
+            // `bpd` hashed it when the table was read, and an editor saves at
+            // any moment: one saved since has python nobody has transpiled, and
+            // compiling the old python would answer "nothing changed" about a
+            // file the person just edited
             let source = match std::fs::read(&table.source) {
                 Ok(source) => source,
                 Err(error) => {
@@ -297,6 +301,12 @@ fn prepare<'py>(
                     }]));
                 }
             };
+            if bpd_core::source_map::digest(&source) != table.digest {
+                return Ok(Err(vec![Unreplaceable::NotTheSameSource {
+                    file: table.source.clone(),
+                    generated: table.generated.clone(),
+                }]));
+            }
             staged::compile(
                 python,
                 &bytes,

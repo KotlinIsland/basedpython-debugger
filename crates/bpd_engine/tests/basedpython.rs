@@ -1349,6 +1349,53 @@ fn a_by_breakpoint_binds_and_hits_in_the_code_a_restage_replaced() {
     );
 }
 
+/// **an edit nothing has transpiled yet.** the person saved the `.by` and
+/// asked for a reload before `by` staged it into the tree, so the python behind
+/// it is still the python the process runs. compiling that and comparing it to
+/// the running code finds no difference — and "applied, nothing changed" is a
+/// statement a person who just edited the file reads as being about their edit
+#[test]
+fn a_by_saved_since_its_python_was_transpiled_is_refused_rather_than_replaced_by_nothing() {
+    let build = Build::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
+    let entry = entry(&build);
+    let mut debuggee = launch_program(&build.runner(), &build.arguments_running("entry"));
+    let held = bpd_test::debuggee::line_of(
+        &std::fs::read_to_string(&entry).expect("the entry module was just written"),
+        "held = True",
+    );
+    set(&mut debuggee, held, &entry);
+    run_to_stop(&mut debuggee);
+
+    std::fs::write(&build.source, IMPORTED_EDITED).expect("the user edits the `.by`");
+
+    let replaced = debuggee
+        .replace_code(build.source.clone())
+        .expect("the replacement was answered");
+    let [only] =
+        <[bpd_core::Replaced; 1]>::try_from(replaced.files).expect("one file was asked about");
+    let bpd_core::Replacement::Refused { because } = &only.outcome else {
+        panic!(
+            "the `.by` holds an edit no python has been transpiled from: {:#?}",
+            only.outcome
+        )
+    };
+    let [bpd_core::Unreplaceable::NotTheSameSource { file, generated }] = because.as_slice() else {
+        panic!("the one reason is the `.by` that moved: {because:#?}")
+    };
+    assert_eq!(file, &build.source);
+    assert_eq!(generated, &build.generated);
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint is cleared");
+    run_to_exit(&mut debuggee);
+    assert_eq!(
+        build.answer().trim(),
+        "5",
+        "nothing was replaced, and the program ran the code it was launched with"
+    );
+}
+
 // ── a hand-written `.py` the build carried ──────────────────────────────────
 
 /// a module of the project written as python, which `by run` copies into the
