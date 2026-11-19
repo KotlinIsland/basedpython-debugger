@@ -372,7 +372,7 @@ mod tests {
     /// small build, against this port of it over the same spans
     ///
     /// against the runner's **own** text — the function is cut out of the
-    /// runner `by` bb1fdd2a writes and run as it is — because a port checked
+    /// runner `by` af5c2ced writes and run as it is — because a port checked
     /// against a second port proves the two agree with each other
     #[test]
     fn every_span_is_located_exactly_as_the_runners_own_by_span_locates_it() {

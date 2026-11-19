@@ -810,11 +810,12 @@ fn carried_in(directory: &Path) -> Result<BTreeMap<PathBuf, PathBuf>, MapError> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(source) => return Err(MapError::Unreadable { path, source }),
     };
-    let carried = literal::carried(&text).map_err(|source| MapError::Malformed {
+    let project = literal::project(&text).map_err(|source| MapError::Malformed {
         path: path.clone(),
         source,
     })?;
-    Ok(carried
+    Ok(project
+        .carried
         .into_iter()
         .filter_map(|(staged, source)| {
             let staged = crate::path::resolved(&directory.join(staged)).ok()?;

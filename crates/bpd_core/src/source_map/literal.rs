@@ -12,7 +12,8 @@
 //!
 //! so the tables are read here, from the bytes. what makes that safe rather than
 //! a second-rate python parser is that it accepts a **literal subset** and
-//! nothing else: strings, integers, `None`, lists, tuples, dicts and comments.
+//! nothing else: strings, integers, `None`, `True`, `False`, lists, tuples,
+//! dicts and comments.
 //! anything else in the file — a name, an operator, a call, an f-string — is a
 //! [`ParseError`] naming the line, the column and what was found. it never
 //! guesses at a construct it does not know, which is the same rule the map
@@ -29,6 +30,8 @@ enum Literal {
     Int(u32),
     /// `None`
     None,
+    /// `True` or `False`
+    Bool(bool),
     /// `[...]`
     List(Vec<Literal>),
     /// `(...)`
@@ -44,6 +47,7 @@ impl Literal {
             Self::Str(_) => "a string",
             Self::Int(_) => "an integer",
             Self::None => "None",
+            Self::Bool(_) => "a bool",
             Self::List(_) => "a list",
             Self::Tuple(_) => "a tuple",
             Self::Dict(_) => "a dict",
@@ -236,19 +240,37 @@ fn own(assignments: &[(String, Literal)]) -> Result<Own, ParseError> {
     Ok(Own { launcher, by_code })
 }
 
-/// read `CARRIED` out of `_by_project.py`: each hand-written `.py` `by run`
-/// copied into the tree, as its path relative to the tree, with the project
-/// file it is a copy of
-///
-/// the runner compiles a carried copy **as** that project file, so its frames
-/// and its code objects are named after the file the user edits and never after
-/// the copy. a project file with no `CARRIED` is one from a `by` that copied
-/// nothing, or wrote no such table, and carries nothing
-pub(super) fn carried(text: &str) -> Result<Vec<(PathBuf, PathBuf)>, ParseError> {
+/// what `_by_project.py` says about how the program runs
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Project {
+    /// `CARRIED`: each hand-written `.py` `by run` copied into the tree, as its
+    /// path relative to the tree, with the project file it is a copy of
+    ///
+    /// the runner compiles a carried copy **as** that project file, so its
+    /// frames and its code objects are named after the file the user edits and
+    /// never after the copy. a project file with no `CARRIED` is one from a
+    /// `by` that copied nothing, or wrote no such table, and carries nothing
+    pub(super) carried: Vec<(PathBuf, PathBuf)>,
+}
+
+/// read `_by_project.py`, as [`Project`] describes it
+pub(super) fn project(text: &str) -> Result<Project, ParseError> {
     let assignments = Reader::new(text).module()?;
-    let Some((_, value)) = assignments.iter().find(|(name, _)| name == "CARRIED") else {
-        return Ok(Vec::new());
+    let named = |name: &str| {
+        assignments
+            .iter()
+            .find(|(assigned, _)| assigned == name)
+            .map(|(_, value)| value)
     };
+    let carried = match named("CARRIED") {
+        None => Vec::new(),
+        Some(value) => carried(value)?,
+    };
+    Ok(Project { carried })
+}
+
+/// read `CARRIED`, as [`Project::carried`] describes it
+fn carried(value: &Literal) -> Result<Vec<(PathBuf, PathBuf)>, ParseError> {
     let malformed = |found: String| ParseError::MalformedName {
         name: "CARRIED",
         found,
@@ -616,12 +638,29 @@ impl<'a> Reader<'a> {
             Some('(') => Ok(Literal::Tuple(self.sequence('(', ')', "a tuple")?)),
             Some('{') => self.dict(),
             Some(character) if character.is_ascii_digit() => self.integer(),
-            Some('N') if self.text[self.at..].starts_with("None") => {
-                self.at += "None".len();
-                Ok(Literal::None)
-            }
-            _ => Err(self.unexpected("a string, an integer, `None`, a list, a tuple or a dict")),
+            _ if self.keyword("None") => Ok(Literal::None),
+            _ if self.keyword("True") => Ok(Literal::Bool(true)),
+            _ if self.keyword("False") => Ok(Literal::Bool(false)),
+            _ => Err(self.unexpected(
+                "a string, an integer, `None`, `True`, `False`, a list, a tuple or a dict",
+            )),
         }
+    }
+
+    /// step over `word` when it is the whole of the next name, and say whether
+    /// it was: `Truth` is a name, and not `True` followed by something else
+    fn keyword(&mut self, word: &str) -> bool {
+        let rest = &self.text[self.at..];
+        let whole = rest.strip_prefix(word).is_some_and(|after| {
+            !after
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_alphanumeric() || next == '_')
+        });
+        if whole {
+            self.at += word.len();
+        }
+        whole
     }
 
     /// a double-quoted string, with the escapes the emitter writes
@@ -977,7 +1016,7 @@ mod tests {
         }
     }
 
-    /// the unpacking the runner `by` bb1fdd2a writes carries, cut out of it
+    /// the unpacking the runner `by` af5c2ced writes carries, cut out of it
     fn runner_unpacking() -> &'static str {
         let runner = bpd_test::basedpython::RUNNER;
         let start = runner
@@ -1143,6 +1182,77 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_project_file_is_read_as_by_af5c2ced_writes_it() {
+        // `_by_project.py` as `by` af5c2ced writes it for a staged tree and for
+        // a program run in place, every name and comment as written. the rest
+        // of what it names is the runner's, and is read past
+        let staged = "# generated by `by run` — the project this program runs from\n\
+                      ROOT = \"/p\"\n\
+                      CARRIED = {\"app/__init__.py\":\"/p/app/__init__.py\"}\n\
+                      IN_PLACE = False\n\
+                      PACKAGES = []\n\
+                      ROOTS = []\n\
+                      BY = None\n\
+                      PYTHONPATH = None\n\
+                      EXTENSIONS = {}\n";
+        assert_eq!(
+            project(staged).expect("a well formed project file"),
+            Project {
+                carried: vec![(
+                    PathBuf::from("app/__init__.py"),
+                    PathBuf::from("/p/app/__init__.py")
+                )],
+            }
+        );
+        let in_place = "# generated by `by run` — the project this program runs from\n\
+                        ROOT = \"/p\"\n\
+                        CARRIED = {}\n\
+                        IN_PLACE = True\n\
+                        PACKAGES = []\n\
+                        ROOTS = [\"/p\"]\n\
+                        BY = \"/bin/by\"\n\
+                        PYTHONPATH = None\n\
+                        EXTENSIONS = {}\n";
+        assert_eq!(
+            project(in_place).expect("a well formed project file"),
+            Project {
+                carried: Vec::new(),
+            }
+        );
+
+        // and a shape it is not written in is refused by name
+        assert!(matches!(
+            project("CARRIED = []\n"),
+            Err(ParseError::MalformedName {
+                name: "CARRIED",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn true_and_false_are_read_as_whole_words() {
+        let mut reader = Reader::new("A = True\nB = False\nC = [True, False]\n");
+        assert_eq!(
+            reader.module().expect("both are literals"),
+            vec![
+                ("A".to_owned(), Literal::Bool(true)),
+                ("B".to_owned(), Literal::Bool(false)),
+                (
+                    "C".to_owned(),
+                    Literal::List(vec![Literal::Bool(true), Literal::Bool(false)])
+                ),
+            ]
+        );
+        for written in ["A = Truth\n", "A = Falsehood\n", "A = true\n"] {
+            assert!(
+                Reader::new(written).module().is_err(),
+                "{written:?} is not a literal of the subset"
+            );
+        }
     }
 
     #[test]
