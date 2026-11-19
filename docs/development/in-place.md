@@ -112,11 +112,13 @@ refused as `CompiledMoreThanOnce`, which it is for any program
 
 a child — `subprocess`, multiprocessing's spawn, django's autoreloader — imports
 the project's `.by` modules through the run directory's `boot/sitecustomize.py`,
-which the runner puts at the head of the program's `PYTHONPATH`. with
-[`debugChildren`](subprocesses.md) on, bpd's own hook is appended to the same
-variable, so the child imports the run's bootstrap first and bpd's hook after
-it, and a breakpoint in a `.by` binds in the child as it does in the program —
-the child's session maps through the map the program's does
+which the runner puts at the head of the program's `PYTHONPATH` before the
+program's first line. [`debugChildren`](subprocesses.md), turned on at that line
+or after it, puts bpd's own hook in front of it: a child enters bpd's hook first,
+the hook runs the `sitecustomize` the child would otherwise have run — the run's
+bootstrap — and the bootstrap runs the environment's own after it. so a
+breakpoint in a `.by` binds in the child as it does in the program, and the
+child's session maps through the map the program's does
 
 ## what is not covered
 
