@@ -46,6 +46,12 @@
 //!   location stays the generated one and carries
 //!   [`Mapping::InGeneratedPython`] saying so, because a temporary path in
 //!   front of a user with nothing to explain it is its own kind of wrong
+//! - a `.by` saved since its python was transpiled is not the file the map's
+//!   lines describe. the `.by` is read and checked against its digest each
+//!   time a line is mapped through its entry, and one that moved leaves the
+//!   location the generated one, saying so. a location is made at a stop, so
+//!   the read is paid where a person is waiting for an answer, not on an
+//!   event path
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -152,7 +158,11 @@ pub(crate) fn locate(file: String, line: u32) -> Reported {
         };
     };
 
-    match entry.file.to_source(line) {
+    match entry
+        .file
+        .source_unchanged()
+        .and_then(|()| entry.file.to_source(line))
+    {
         Ok(source) => Reported {
             file: entry.file.source.display().to_string(),
             line: source,
@@ -187,7 +197,12 @@ pub(crate) fn locate(file: String, line: u32) -> Reported {
 pub(crate) fn to_generated(file: &str, line: u32) -> Option<Result<u32, Unmapped>> {
     let mut state = state();
     let entry = entry_for(&mut state, file)?;
-    Some(entry.file.to_generated(line))
+    Some(
+        entry
+            .file
+            .source_unchanged()
+            .and_then(|()| entry.file.to_generated(line)),
+    )
 }
 
 /// the `.by` behind a generated file, and the digest that proves it is still it

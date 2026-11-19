@@ -337,6 +337,26 @@ a breakpoint can never bind to one of these — binding refuses the same case �
 a step, a pause and a raise can all land on one, and the module frame of a build
 sits on prelude for as long as its imports take
 
+## a `.by` saved since its python was transpiled
+
+the map's lines are true of the `.by` it was transpiled from, and an editor can
+save the file at any moment after bpd checked it. a frame of a module running as
+the generated python would then be told a line of the file as it is now out of a
+table about the file as it was — wrong with total confidence
+
+so the `.by` is read and hashed against its entry each time a line is mapped
+through it, by the agent, which reads the program's own filesystem at the moment
+it is asked. one that moved, or is gone, leaves the frame at its **generated**
+location with `Mapping::InGeneratedPython { reason: Unmapped::SourceChanged }`,
+and a line named back against such a frame is refused for the same reason. a
+location is made at a stop, so the read is paid where a person is waiting for an
+answer rather than on an event path
+
+a program `by run --in-place` runs meets this as an ordinary state: its runner
+transpiles a module whose `.by` was saved again as it imports it, and a module
+that no longer checks runs its last transpile, at the lines of its python, with
+the runner saying no frame names a line of it
+
 ## frames below the mapped ones
 
 `_by_runner.py`, the import machinery, the standard library, a dependency. the

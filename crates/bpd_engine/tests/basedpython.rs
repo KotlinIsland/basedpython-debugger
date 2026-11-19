@@ -277,6 +277,61 @@ fn a_generated_line_no_by_line_is_behind_is_reported_as_python_and_says_why() {
 }
 
 #[test]
+fn a_generated_line_whose_by_was_saved_since_is_reported_as_python_and_says_why() {
+    // the map's lines describe the `.by` as it was transpiled. one saved since
+    // has other lines, and a frame running the generated python would be told
+    // a line of the file as it is now out of a table about the file as it was.
+    // `by run --in-place` runs a module whose `.by` was saved, and which did not
+    // check when its runner transpiled it again, exactly so: its last
+    // transpile, at the lines of its python
+    let build = build();
+    let mut debuggee = launch_generated(&build);
+    let line = bpd_test::debuggee::line_of(GENERATED, "total = a + b");
+    set(&mut debuggee, line, &build.generated);
+    run_to_stop(&mut debuggee);
+
+    let top = |debuggee: &mut Debuggee| {
+        let stack = debuggee.the_stack(None).expect("the stack was walked");
+        stack
+            .frames
+            .into_iter()
+            .next()
+            .expect("a held thread has a stack")
+    };
+    let before = top(&mut debuggee);
+    assert_eq!(
+        Path::new(&before.file),
+        build.source,
+        "while the `.by` is the one transpiled, the frame is at its line: {before:?}"
+    );
+    assert_eq!(
+        before.line,
+        bpd_test::debuggee::line_of(SOURCE, "total = a + b")
+    );
+
+    std::fs::write(&build.source, format!("# an edit\n{SOURCE}")).expect("the user saves");
+
+    let after = top(&mut debuggee);
+    assert_eq!(
+        (Path::new(&after.file), after.line),
+        (build.generated.as_path(), line),
+        "the frame is where the interpreter is, in the generated python: {after:?}"
+    );
+    let Some(Mapping::InGeneratedPython { reason }) = &after.mapping else {
+        panic!("the frame says why it is not a `.by` line: {after:?}")
+    };
+    assert!(
+        matches!(reason, bpd_core::Unmapped::SourceChanged { .. }),
+        "{reason:?}"
+    );
+    let said = reason.to_string();
+    assert!(
+        said.contains("demo.by") && said.contains("demo.py"),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_by_line_the_transpiler_generated_nothing_for_moves_to_the_next_one_it_did() {
     // the blank line after `main`'s body, which the transpile keeps nothing of.
     // `by run` compiled no code onto it, so a breakpoint on it moves forward

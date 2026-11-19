@@ -226,6 +226,29 @@ impl MappedFile {
         Ok(u32::try_from(index + 1).unwrap_or(u32::MAX))
     }
 
+    /// whether the `.by` on disk is still the one this pair was transpiled
+    /// from, read and hashed now
+    ///
+    /// `bpd` checked it when the map was read, and a `.by` can be saved at any
+    /// moment after: a debugger reporting a line out of [`Self::to_source`]
+    /// some time later asks again, or reports a line of a file that has moved
+    /// under it. a `.by` that cannot be read is not one this can vouch for
+    /// either
+    ///
+    /// # errors
+    ///
+    /// [`Unmapped::SourceChanged`] when the file holds something else, or
+    /// cannot be read
+    pub fn source_unchanged(&self) -> Result<(), Unmapped> {
+        match std::fs::read(&self.source) {
+            Ok(bytes) if digest(&bytes) == self.digest => Ok(()),
+            _ => Err(Unmapped::SourceChanged {
+                file: self.generated.clone(),
+                source: self.source.clone(),
+            }),
+        }
+    }
+
     /// the last `.by` line anything was generated for, if any
     fn last_source_line(&self) -> Option<u32> {
         self.lines.iter().flatten().copied().max()
@@ -367,6 +390,22 @@ pub enum Unmapped {
         source: PathBuf,
     },
 
+    /// the `.by` on disk is no longer the one the generated file was
+    /// transpiled from
+    ///
+    /// the map's lines describe the pair as it was transpiled, and a `.by`
+    /// saved since has other lines: the map would answer about it with total
+    /// confidence and be wrong. a program `by run --in-place` runs takes this
+    /// in its stride — its runner transpiles a module saved since again as it
+    /// imports it, and one that does not check runs its last transpile, at the
+    /// lines of its python, which is a location of this kind
+    SourceChanged {
+        /// the generated file
+        file: PathBuf,
+        /// the `.by` it was transpiled from
+        source: PathBuf,
+    },
+
     /// nothing was generated for that `.by` line or for any line after it
     ///
     /// the analogue of [`crate::Unbound::NoExecutableLine`] one level up: there
@@ -410,6 +449,14 @@ impl std::fmt::Display for Unmapped {
                  not given one for",
                 file.display(),
                 source.display()
+            ),
+            Self::SourceChanged { file, source } => write!(
+                formatter,
+                "`{}` no longer holds what `{}` was transpiled from, so the \
+                 source map's lines for it describe a file that is not there \
+                 any more. bpd will not report a line of it",
+                source.display(),
+                file.display()
             ),
             Self::NoGeneratedLine {
                 file,
@@ -965,6 +1012,31 @@ mod tests {
             located.file,
             crate::path::resolved(&build.source).expect("on disk")
         );
+    }
+
+    #[test]
+    fn a_pair_whose_by_was_saved_since_the_map_was_read_says_so() {
+        let build = ordinary();
+        let map = build.loaded();
+        let pair = map
+            .generated_from(&build.source)
+            .expect("the entry maps the source");
+        assert_eq!(pair.source_unchanged(), Ok(()));
+
+        std::fs::write(&build.source, "a\nb\n").expect("the user saves");
+        let changed = pair
+            .source_unchanged()
+            .expect_err("the `.by` holds something else now");
+        assert!(
+            matches!(&changed, Unmapped::SourceChanged { source, .. } if *source == pair.source),
+            "{changed:?}"
+        );
+
+        std::fs::remove_file(&build.source).expect("the user deletes it");
+        assert!(matches!(
+            pair.source_unchanged(),
+            Err(Unmapped::SourceChanged { .. })
+        ));
     }
 
     #[test]
