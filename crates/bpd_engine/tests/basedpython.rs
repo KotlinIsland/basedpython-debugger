@@ -1665,3 +1665,55 @@ fn a_by_of_a_program_run_in_place_is_replaced_from_what_by_retranspile_answered(
         "the program ran the edit, not the code it was launched with"
     );
 }
+
+/// **a module saved since the run, which could not be transpiled again.** the
+/// runner of a program run in place transpiles such a module again as it
+/// imports it, and when that fails — here, because the `by` it would run is not
+/// there — runs the transpile it has, at the lines of its python, and says no
+/// frame names a line of it. a saved `.by` is that module's stale transpile and
+/// not a stale build, so the launch goes ahead, and a frame of the module is
+/// told where it is in the python rather than at a line of a `.by` that no
+/// longer holds what the table describes
+#[test]
+fn a_module_of_a_run_in_place_saved_since_and_not_transpiled_again_names_no_by_line() {
+    let run = InPlace::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
+    let entry = entry_in_place(&run);
+    std::fs::write(&run.source, IMPORTED_EDITED).expect("the user edits the `.by`");
+    let mut debuggee = launch_program(&run.runner(), &run.arguments_running("entry"));
+
+    let line = bpd_test::debuggee::line_of(IMPORTED_GENERATED, "answer = add(2, 3)");
+    let resolved = set(&mut debuggee, line, &run.generated);
+    assert!(
+        matches!(resolved.binding, Binding::Unbound { .. }),
+        "nothing has run the transpile yet: {resolved:?}"
+    );
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { file, line: at, .. } if Path::new(file) == run.generated && *at == line),
+        "the module runs its last transpile, at the lines of its python: {reason:?}"
+    );
+    let stack = debuggee.the_stack(None).expect("the stack was walked");
+    let top = stack.frames.first().expect("a held thread has a stack");
+    let Some(Mapping::InGeneratedPython { reason }) = &top.mapping else {
+        panic!("the frame says why it is not at a `.by` line: {top:?}")
+    };
+    assert!(
+        matches!(reason, bpd_core::Unmapped::SourceChanged { source, .. } if *source == run.source),
+        "{reason:?}"
+    );
+    assert_eq!(
+        Path::new(&stack.frames[1].file),
+        entry,
+        "and the entry module under it is where it is"
+    );
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint is cleared");
+    run_to_exit(&mut debuggee);
+    assert_eq!(
+        run.answer().trim(),
+        "5",
+        "the program ran the transpile it had"
+    );
+}
