@@ -375,6 +375,17 @@ pub struct Retranspiled {
     pub columns: String,
     /// the entry of `DIGESTS`: the `.by` that was read and the python written
     pub digests: RetranspiledDigests,
+    /// the directories above the module that the checker reads as packages
+    /// without an initializer, which the runner adds to the ones it imports as
+    /// packages rather than as python's namespace packages — a module added
+    /// since the run started can be in one the run did not know of
+    ///
+    /// kept with the answer and taken again with it, and acted on by nothing
+    /// of bpd's: whether a directory is imported as a package decides what the
+    /// program's import does, which bpd never does, and changes neither a line
+    /// a frame of the module is at nor the code a replacement compiles. the
+    /// runner reads it from the same answer when the program imports the module
+    pub packages: Vec<PathBuf>,
 }
 
 /// the digests of one [`Retranspiled`], algorithm prefix and all
@@ -646,26 +657,6 @@ pub enum MapError {
         /// the build directory the map is in
         directory: PathBuf,
     },
-
-    /// what `by retranspile` answered is about a `.by` that is not one of the
-    /// run's modules
-    ///
-    /// the runner finds a `.by` module through the map, so a `.by` the map
-    /// does not name is one the program cannot import, however it was
-    /// transpiled
-    #[error(
-        "`{}` is not one of the modules of the run in `{}`, so the program \
-         imports none of it. a `.by` added since the program started is \
-         imported by the next run",
-        file.display(),
-        directory.display()
-    )]
-    NotOneOfTheModules {
-        /// the run directory the map is in
-        directory: PathBuf,
-        /// the `.by` the answer is about
-        file: PathBuf,
-    },
 }
 
 /// what a `write!` into a `String` cannot do, said once rather than at each of
@@ -737,11 +728,12 @@ impl SourceMap {
     /// place of the entry each `.by` had
     ///
     /// each answer is checked as an entry of the map is — both digests against
-    /// disk, and its tables by the map's own grammar — and the `.by` it is
-    /// about has to be one of the run's modules. an answer for a `.by` that
-    /// has moved on since it was transpiled is refused as stale, because it was
-    /// handed over to be compiled now. a later answer for a `.by` replaces an
-    /// earlier one
+    /// disk, and its tables by the map's own grammar. an answer for a `.by`
+    /// that has moved on since it was transpiled is refused as stale, because
+    /// it was handed over to be compiled now. a later answer for a `.by`
+    /// replaces an earlier one, and an answer for a `.by` the map has no entry
+    /// for — one added since the run started, which the program imports as
+    /// any of its modules — is an entry of its own
     ///
     /// # errors
     ///
@@ -815,17 +807,15 @@ impl SourceMap {
         for answer in fresh {
             taken.insert(canonical(&answer.by_path)?, answer.clone());
         }
+        //
+        // a `.by` the map has no entry for is one added since the run started,
+        // which the runner transpiles as the program first imports it, and its
+        // answer is an entry of its own
         for (source, answer) in &taken {
-            let Some(replaced) = pairs
+            let replaced = pairs
                 .iter()
                 .find(|(_, pair)| pair.source == *source)
-                .map(|(generated, _)| generated.clone())
-            else {
-                return Err(MapError::NotOneOfTheModules {
-                    directory: directory.to_path_buf(),
-                    file: answer.by_path.clone(),
-                });
-            };
+                .map(|(generated, _)| generated.clone());
             let entry = literal::retranspiled(
                 answer.key.clone(),
                 answer.by_path.clone(),
@@ -844,7 +834,9 @@ impl SourceMap {
             let Some(pair) = checked(&answer.key, entry, &mut changed, !just_handed_over)? else {
                 continue;
             };
-            pairs.remove(&replaced);
+            if let Some(replaced) = replaced {
+                pairs.remove(&replaced);
+            }
             pairs.insert(pair.generated.clone(), pair);
         }
 
@@ -1430,6 +1422,7 @@ mod tests {
                 by: digest(&read(&build.source)),
                 py: digest(&read(&key)),
             },
+            packages: Vec::new(),
         }
     }
 
@@ -1511,28 +1504,88 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_refused_for_a_staged_tree_and_for_a_by_the_run_does_not_hold() {
+    fn an_answer_is_refused_for_a_staged_tree() {
         let build = ordinary();
         let staged = build.loaded();
         let answered = answer(&build, "A\nB\nC\nD\nE\n", "0,1,2,3,4");
         assert!(matches!(
-            staged.retranspiled(std::slice::from_ref(&answered)),
+            staged.retranspiled(&[answered]),
             Err(MapError::NotInPlace { .. })
         ));
+    }
 
+    #[test]
+    fn an_answer_for_a_by_added_since_the_run_started_is_an_entry_of_its_own() {
+        // the runner of a program run in place imports a `.by` added while it
+        // runs, transpiled by `by retranspile` as the rest were, so a `.by` the
+        // map has no entry for is one of the program's modules all the same
+        let build = ordinary();
         run_in_place(&build);
         let map = build.loaded();
-        let elsewhere = build.directory.path().join("elsewhere.by");
-        std::fs::copy(&build.source, &elsewhere).expect("another `.by` is written");
-        let about_another = Retranspiled {
-            source: elsewhere.clone(),
-            by_path: elsewhere,
-            ..answered
+        let added = build.directory.path().join("added.by");
+        std::fs::write(&added, "x\ny\n").expect("the user adds a module");
+        let key = build.directory.path().join("added.py");
+        std::fs::write(&key, "X\nY\n").expect("its transpile is written");
+        let answered = Retranspiled {
+            source: added.clone(),
+            key: key.clone(),
+            by_path: added.clone(),
+            lines: "0,1".to_owned(),
+            columns: String::new(),
+            digests: RetranspiledDigests {
+                by: digest(&read(&added)),
+                py: digest(&read(&key)),
+            },
+            packages: Vec::new(),
         };
-        assert!(matches!(
-            map.retranspiled(&[about_another]),
-            Err(MapError::NotOneOfTheModules { .. })
-        ));
+
+        let map = map.retranspiled(&[answered]).expect("the answer is taken");
+        assert_eq!(map.files().len(), 2, "the run's module and the one added");
+        assert_eq!(
+            map.to_source(&key, 2).expect("mapped").file,
+            crate::path::resolved(&added).expect("on disk")
+        );
+        assert!(map.generated_from(&build.source).is_ok());
+    }
+
+    /// what `by retranspile` printed for one module, as `by` d44d1a86 prints it,
+    /// with `packages` as given
+    fn printed(packages: &str) -> String {
+        format!(
+            "{{\"source\":\"app/swap.by\",\"key\":\"/c/runs/r/retranspiled/f7/fb.py\",\
+             \"byPath\":\"/p/app/swap.by\",\"lines\":\"0,1,2\",\
+             \"columns\":\"0 19 0 0;0 9 1 0;0 12 2 0;\",\
+             \"digests\":{{\"by\":\"sha256:4f\",\"py\":\"sha256:4f\"}},\
+             \"packages\":{packages}}}"
+        )
+    }
+
+    #[test]
+    fn an_answer_is_read_as_by_retranspile_prints_it_with_and_without_packages() {
+        let without: Retranspiled =
+            serde_json::from_str(&printed("[]")).expect("an answer of a module in no package");
+        assert!(without.packages.is_empty());
+        let with: Retranspiled = serde_json::from_str(&printed("[\"/p/app\"]"))
+            .expect("an answer of a module in a package without an initializer");
+        assert_eq!(with.packages, [PathBuf::from("/p/app")]);
+
+        // a field `by` does not print, or one it no longer leaves out, is
+        // refused by name rather than read past: the contract is checked
+        // exactly, both ways
+        let older = printed("[]").replace(",\"packages\":[]", "");
+        let refused = serde_json::from_str::<Retranspiled>(&older)
+            .expect_err("an answer without `packages` is from an older `by`");
+        assert!(refused.to_string().contains("packages"), "{refused}");
+        let answer = printed("[]");
+        let newer = format!(
+            "{},\"later\":1}}",
+            answer
+                .strip_suffix('}')
+                .expect("an answer is one json object")
+        );
+        let refused = serde_json::from_str::<Retranspiled>(&newer)
+            .expect_err("a field this bpd does not know is refused");
+        assert!(refused.to_string().contains("later"), "{refused}");
     }
 
     #[test]

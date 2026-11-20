@@ -1374,8 +1374,11 @@ pub fn tools() -> Vec<Tool> {
                                     "required": ["by", "py"],
                                     "additionalProperties": false,
                                 },
+                                "packages": { "type": "array", "items": { "type": "string" } },
                             },
-                            "required": ["source", "key", "byPath", "lines", "columns", "digests"],
+                            "required": [
+                                "source", "key", "byPath", "lines", "columns", "digests", "packages",
+                            ],
                             "additionalProperties": false,
                         },
                     },
@@ -1628,6 +1631,53 @@ pub fn tools() -> Vec<Tool> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// an answer of `by retranspile` is handed on as it was printed, so the
+    /// schema an agent reads has to name what bpd takes, field for field: a
+    /// field `by` started printing that the schema does not name is one an agent
+    /// is told to leave out and bpd refuses for leaving out
+    #[test]
+    fn the_schema_of_an_answer_of_by_retranspile_names_every_field_bpd_takes() {
+        let replace = tools()
+            .into_iter()
+            .find(|tool| tool.name == "replace_code")
+            .expect("there is a `replace_code`");
+        let item = &replace.schema["properties"]["retranspiled"]["items"];
+        let answer = serde_json::to_value(bpd_core::source_map::Retranspiled {
+            source: "a.by".into(),
+            key: "a.py".into(),
+            by_path: "a.by".into(),
+            lines: String::new(),
+            columns: String::new(),
+            digests: bpd_core::source_map::RetranspiledDigests {
+                by: String::new(),
+                py: String::new(),
+            },
+            packages: Vec::new(),
+        })
+        .expect("an answer serialises");
+        let fields: BTreeSet<&str> = answer
+            .as_object()
+            .expect("an answer is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let named: BTreeSet<&str> = item["properties"]
+            .as_object()
+            .expect("the schema names an answer's properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let required: BTreeSet<&str> = item["required"]
+            .as_array()
+            .expect("and which of them are required")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(named, fields);
+        assert_eq!(required, fields);
+        assert_eq!(item["additionalProperties"], false);
+    }
 
     #[test]
     fn every_tool_is_named_once_and_says_what_it_does() {

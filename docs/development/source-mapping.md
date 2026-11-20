@@ -210,13 +210,17 @@ three reasons, and each names something to do about it:
 | reason        | when                                                                                                                                                            |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `NoSourceMap` | the file is a `.by` and there is no map, so the program is not a build `by run` staged. the alternative would be binding to a `.py` of the same name and hoping |
-| `Unmappable`  | the map was loaded and verified and does not hold that `.by`, so `by run` staged nothing from it and nothing in this program will be compiled as it             |
+| `Unmappable`  | the map of a staged tree was loaded and verified and does not hold that `.by`, so `by run` staged nothing from it and nothing will be compiled as it            |
 | the rest      | the ordinary python reasons — not loaded yet, no executable line at or after it — about the `.by` itself, because that is the file the interpreter compiled     |
 
 the discriminator for "this is basedpython" is the `.by` extension rather than
 "the map has heard of it". a `.by` the map says nothing about is a file this
 build never staged, and letting it through would earn it "it will bind if that
-file is imported later" — a promise nothing in this program can keep
+file is imported later" — a promise nothing in this program can keep. a program
+run in place is the other way round: its runner imports a `.by` added since it
+started, which no map it was started with names, so there the promise is one the
+program keeps when it imports the file, and the breakpoint waits as one in any
+module not imported yet does — see [debugging a program run in place](in-place.md)
 
 ### django templates
 

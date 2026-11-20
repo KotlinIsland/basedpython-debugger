@@ -1539,9 +1539,12 @@ fn entry_in_place(run: &InPlace) -> PathBuf {
     let path = run.project.join("entry.py");
     std::fs::write(
         &path,
-        "import demo\n\
-         held = True  # the line this stops on\n\
-         demo.main()\n",
+        format!(
+            "import {} as demo\n\
+             held = True  # the line this stops on\n\
+             demo.main()\n",
+            run.module()
+        ),
     )
     .expect("the entry module is written");
     path
@@ -1617,8 +1620,28 @@ fn a_program_run_in_place_stops_at_its_by_and_py_lines_with_the_runner_left_out(
 /// transpile the run made, which is the code that is running
 #[test]
 fn a_by_of_a_program_run_in_place_is_replaced_from_what_by_retranspile_answered() {
-    let run = InPlace::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
-    let entry = entry_in_place(&run);
+    replaced_from_what_by_retranspile_answered(&InPlace::pair(
+        IMPORTED,
+        IMPORTED_GENERATED,
+        &imported_table(),
+    ));
+}
+
+/// the same reload, of a module in a directory with no initializer that the
+/// checker reads as a package, which the program imports as one and
+/// `by retranspile` names in the answer's `packages`. whether a directory is
+/// imported as a package is what the program's import does, and changes no line
+/// and no code a replacement compiles, so the answer is taken whole and the
+/// reload is the same reload
+#[test]
+fn a_by_in_a_package_without_an_initializer_is_replaced_from_an_answer_naming_the_package() {
+    let run = InPlace::pair_in_package("app", IMPORTED, IMPORTED_GENERATED, &imported_table());
+    assert_eq!(run.module(), "app.demo");
+    replaced_from_what_by_retranspile_answered(&run);
+}
+
+fn replaced_from_what_by_retranspile_answered(run: &InPlace) {
+    let entry = entry_in_place(run);
     let mut debuggee = launch_program(&run.runner(), &run.arguments_running("entry"));
     let held = bpd_test::debuggee::line_of(
         &std::fs::read_to_string(&entry).expect("the entry module was just written"),
@@ -1652,6 +1675,11 @@ fn a_by_of_a_program_run_in_place_is_replaced_from_what_by_retranspile_answered(
     );
 
     let answer = run.retranspiled(IMPORTED_EDITED_GENERATED, &imported_edited_table());
+    assert_eq!(
+        answer.packages.is_empty(),
+        !run.module().contains('.'),
+        "the answer names the package the module is in, and none for one in none"
+    );
     let replaced = debuggee
         .replace_retranspiled([run.source.clone()], vec![answer])
         .expect("the replacement was answered");
@@ -1751,4 +1779,47 @@ fn a_module_of_a_run_in_place_saved_since_and_not_transpiled_again_names_no_by_l
         "5",
         "the program ran the transpile it had"
     );
+}
+
+/// **a `.by` added while the program runs.** the runner of a program run in
+/// place imports one as it imports any of its modules, transpiled by `by
+/// retranspile` as the program first asks for it, so a `.by` the map has no
+/// entry for is not a file the program cannot run. a breakpoint on one waits for
+/// the import, as one on a module not imported yet does, rather than being
+/// refused as not part of the build — which a staged tree, holding nothing it
+/// was not built with, still answers
+#[test]
+fn a_by_breakpoint_on_a_module_added_to_a_run_in_place_waits_for_its_import() {
+    let run = InPlace::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
+    let entry = entry_in_place(&run);
+    let added = run.project.join("added.by");
+    std::fs::write(&added, IMPORTED).expect("the user adds a module");
+    let mut debuggee = launch_program(&run.runner(), &run.arguments_running("entry"));
+
+    let resolved = set(&mut debuggee, 1, &added);
+    let reason = refused(&resolved);
+    assert!(
+        matches!(reason, Unbound::NotLoaded { .. }) && reason.will_bind_later(),
+        "the program can import it, and has not yet: {reason:?}"
+    );
+
+    let build = build();
+    let mut staged = by_run(&build);
+    let elsewhere = build.root().join("added.by");
+    std::fs::write(&elsewhere, IMPORTED).expect("a `.by` the build was not made with");
+    assert!(
+        matches!(
+            refused(&set(&mut staged, 1, &elsewhere)),
+            Unbound::Unmappable { .. }
+        ),
+        "a staged tree holds nothing it was not built with"
+    );
+
+    drop(entry);
+    for debuggee in [&mut debuggee, &mut staged] {
+        debuggee
+            .set_breakpoints(Vec::new())
+            .expect("the breakpoints are cleared");
+        run_to_exit(debuggee);
+    }
 }

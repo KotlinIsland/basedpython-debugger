@@ -11,9 +11,10 @@
 //!
 //! what is decided here, out of process, is only whether the build can answer at
 //! all. a `.by` in a program with no map is in a program `by run` did not start,
-//! and a `.by` the map does not describe is not part of the build that is running.
-//! both are refused by name rather than sent to wait for code that will never
-//! load
+//! and a `.by` the map of a staged tree does not describe is not part of the build
+//! that is running. both are refused by name rather than sent to wait for code
+//! that will never load. a program run in place imports a `.by` added since it
+//! started, so there a `.by` the map does not describe waits like any other
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -102,6 +103,13 @@ pub(crate) fn send(map: Option<&SourceMap>, breakpoints: Vec<SourceBreakpoint>) 
         };
         match map.generated_from(&breakpoint.file) {
             Ok(_) => sent.breakpoints.push(breakpoint),
+            // a program run in place imports a `.by` the map has no entry for —
+            // one added since it started, which its runner has `by retranspile`
+            // transpile as the program first imports it — so the agent is asked,
+            // and the breakpoint waits for the import as one in any module not
+            // imported yet does. a staged tree holds nothing it was not built
+            // with, and nothing will ever be compiled as such a `.by` there
+            Err(_) if map.is_in_place() => sent.breakpoints.push(breakpoint),
             Err(reason) => sent
                 .refused
                 .push(unbound(breakpoint.id, Unbound::Unmappable { reason })),

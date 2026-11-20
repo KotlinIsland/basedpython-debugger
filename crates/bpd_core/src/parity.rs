@@ -907,6 +907,7 @@ pub fn surface() -> Vec<Request> {
                     by: "sha256:aa".to_string(),
                     py: "sha256:bb".to_string(),
                 },
+                packages: vec![std::path::PathBuf::from("pkg")],
             }],
         },
         Request::Query {

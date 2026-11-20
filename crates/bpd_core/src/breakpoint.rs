@@ -561,10 +561,12 @@ pub enum Unbound {
 
     /// the source map has no place for that `.by`
     ///
-    /// the map was loaded and verified, and the `.by` is not part of the build it
-    /// describes — so `by run` staged nothing from it, and nothing in this
-    /// program will ever be compiled as it. the reason is the map's own — see
-    /// [`crate::source_map::Unmapped`]
+    /// the map of a staged tree was loaded and verified, and the `.by` is not
+    /// part of the build it describes — so `by run` staged nothing from it, and
+    /// nothing in this program will ever be compiled as it. the reason is the
+    /// map's own — see [`crate::source_map::Unmapped`]. a program run in place
+    /// imports a `.by` its map does not name, one added since it started, so
+    /// there a breakpoint on one waits as one on a module not imported yet does
     Unmappable {
         /// why the map could not place it
         reason: crate::source_map::Unmapped,
