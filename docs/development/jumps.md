@@ -581,9 +581,11 @@ so what is permitted is loads, stack shuffles, `BUILD_TUPLE`/`BUILD_LIST`, and a
 store into the names the caller's line binds — and anything else refuses, naming the opcode
 
 the instructions are read through `dis.get_instructions`, on the request path and
-never on the event path. decoding `co_code` against a table of opcode numbers
-would be one more thing hand-maintained against an interpreter that renumbers
-them every release
+never on the event path — and that request is usually a stack, which says of
+every frame whether a restart would be taken up; see
+[which frames are offered a restart](#which-frames-are-offered-a-restart).
+decoding `co_code` against a table of opcode numbers would be one more thing
+hand-maintained against an interpreter that renumbers them every release
 
 ## reaching an offset `f_lineno` cannot name
 
@@ -931,3 +933,62 @@ what neither protocol has a field for is what really runs again. DAP gets it on
 the console and, for a client that asked, as a `bpd/restarting` event; MCP gets it
 in the answer's `notes`. both are written from the same values in the same place,
 so neither can drift from the other
+
+## which frames are offered a restart
+
+every python frame of a stack carries whether restart frame would take it up —
+`restartable` on `bpd_core::FrameKind::Python`, sent to DAP as `canRestart` and
+to MCP as `restartable`. DAP reads a frame that says nothing as one that **can**
+be restarted, and intellij greys its reset frame action out only on an explicit
+`false`, so before this every frame of every stack was offered, and taking the
+offer up on a frame bpd was never going to restart was a refusal. a template
+frame is always `false`
+
+it is decided by `decide` in `crates/bpd_agent/src/frames.rs`, which is the
+function restart frame itself decides with, asked as `again: either` would ask
+it — so the two cannot drift. `false` is said only where the restart would
+certainly refuse. what nothing can decide in advance is whether cpython accepts
+the move to an exit, and a frame where that is the open question is offered: a
+restart is never hidden from someone it would have worked for. a frame whose
+analysis raised — a program that has put `None` in `sys.modules["dis"]` — is
+offered too, and the restart says why it cannot be done.
+`every_frame_of_a_stack_is_restartable_exactly_when_the_restart_takes_it_up` asks
+the restart of every frame of two stacks, each on a run of its own, and requires
+the two answers to agree
+
+the frames above the one at depth `n` are asked about once, as the walk down the
+stack passes them, rather than once per frame below — and once one of them
+cannot be forced out, nothing below it is read at all, because nothing below it
+can be reached
+
+### what it costs a stop
+
+it reads every frame's bytecode at every stack bpd describes, which a restart
+alone never did. so `dis` is imported into the debuggee at the first stack
+rather than at the first restart — 13 modules on 3.13 and 15 on 3.14, about
+2 ms, once — and `WHAT_READING_THE_BYTECODE_COSTS` says so. the import
+is held under the same suppression a restart holds, so no breakpoint fires
+inside it
+
+the instructions of a code object are read **once** and kept, under a weak
+reference to the code object, for as long as it lives: `dis` is slow, and
+re-reading them at every stop is what made this expensive. measured on 3.14 with
+a debug agent, against the same build answering nothing, at a stop whose stack
+is 65 frames with every frame needing to be read — sixty of recursion under a
+function of 1500 statements:
+
+|                                            | nothing decided | read every time | kept   |
+| ------------------------------------------ | --------------- | --------------- | ------ |
+| a stack, asked again at the same stop      | 0.7 ms          | 121 ms          | 2.7 ms |
+| the first stack of the next stop           | —               | —               | 2.8 ms |
+| a 77-frame stack through `json` and `copy` | 0.8 ms          | 1.9 ms          | 0.9 ms |
+
+the first stack that meets a code object pays for reading it: 27 ms for the
+1500-statement function, once — the stack the table's first row comes from took
+28 ms the first time it was asked for. the line table is **not** kept, because
+bpd swaps a code object's `co_linetable` for the length of a forced exit and a
+reading taken in that window would be kept wrong; only what is a function of the
+instructions is. and a frame read for its own exit no longer reads its unbound
+locals, which are bound by the move and never consulted there — one lookup
+through the locals proxy per local, each searching the names, was 5 ms of that
+function's answer

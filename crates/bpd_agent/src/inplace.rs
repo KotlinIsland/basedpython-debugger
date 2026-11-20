@@ -162,47 +162,74 @@ pub(crate) fn resettable(frame: &Bound<'_, PyAny>) -> PyResult<Result<u32, Unres
 /// frames for a reset that then did not happen
 ///
 /// two different things are asked of each frame, and which depends on where it
-/// sits. every frame **receives** a forced return except the innermost, and what
-/// its line does with that return before bpd hears about it is
-/// [`crate::bytecode::tail_after`]. every frame has to **leave**, and one whose
-/// line ends in a return leaves on its own — the rest have to be forced, which
-/// takes a clean exit
+/// sits — see [`leaves`]. and one is asked of the target itself — see
+/// [`reached`]
 pub(crate) fn unwindable(
     target: &Bound<'_, PyAny>,
     above: &[Bound<'_, PyAny>],
 ) -> PyResult<Result<(), Unresettable>> {
     for (index, frame) in above.iter().enumerate() {
-        let code = frame.getattr("f_code")?;
-        let function: String = code.getattr("co_qualname")?.extract()?;
-        if let Some(kind) = frames::suspendable(&code)? {
-            return Ok(Err(Unresettable::AFrameAboveIsSuspendable {
-                function,
-                kind,
-            }));
-        }
-        // the innermost is not suspended in a call — it is where the thread is
-        // held — so it has no tail and always has to be forced
-        let forcing = if index == 0 {
-            true
-        } else {
-            match tail_of(frame, &code, &function)? {
-                Ok(tail) => {
-                    if let Some(opcode) = tail.runs {
-                        return Ok(Err(Unresettable::ATailWouldRun { function, opcode }));
-                    }
-                    !tail.returns
-                }
-                Err(why) => return Ok(Err(why)),
-            }
-        };
-        if forcing && !has_a_clean_exit(frame, &code)? {
-            return Ok(Err(Unresettable::AFrameAboveHasNoCleanExit { function }));
+        if let Err(why) = leaves(frame, index == 0)? {
+            return Ok(Err(why));
         }
     }
+    reached(target)
+}
 
-    // and the target's own line, which has to both run nothing and reach another
-    // line — a frame that returns as soon as the one above it does is never
-    // executing again, so there is no moment at which it could be reset
+/// whether one frame above a target can be got out of its way
+///
+/// split from [`unwindable`] so that a stack can be answered for **every**
+/// frame in one pass: whether the frames above the one at depth `n` can all
+/// leave is whether the ones above `n - 1` could and the one at `n - 1` can,
+/// so each frame is asked once rather than once per frame below it. what is
+/// asked is the same question in either case, which is the point of there being
+/// one function that asks it
+///
+/// every frame **receives** a forced return except the innermost, and what its
+/// line does with that return before bpd hears about it is
+/// [`crate::bytecode::tail_after`]. every frame has to **leave**, and one whose
+/// line ends in a return leaves on its own — the rest have to be forced, which
+/// takes a clean exit
+pub(crate) fn leaves(
+    frame: &Bound<'_, PyAny>,
+    innermost: bool,
+) -> PyResult<Result<(), Unresettable>> {
+    let code = frame.getattr("f_code")?;
+    let function: String = code.getattr("co_qualname")?.extract()?;
+    if let Some(kind) = frames::suspendable(&code)? {
+        return Ok(Err(Unresettable::AFrameAboveIsSuspendable {
+            function,
+            kind,
+        }));
+    }
+    // the innermost is not suspended in a call — it is where the thread is
+    // held — so it has no tail and always has to be forced
+    let forcing = if innermost {
+        true
+    } else {
+        match tail_of(frame, &code, &function)? {
+            Ok(tail) => {
+                if let Some(opcode) = tail.runs {
+                    return Ok(Err(Unresettable::ATailWouldRun { function, opcode }));
+                }
+                !tail.returns
+            }
+            Err(why) => return Ok(Err(why)),
+        }
+    };
+    if forcing && !has_a_clean_exit(frame, &code)? {
+        return Ok(Err(Unresettable::AFrameAboveHasNoCleanExit { function }));
+    }
+    Ok(Ok(()))
+}
+
+/// whether the target of an unwind is ever executing again once the frames
+/// above it have gone
+///
+/// its own line has to both run nothing and reach another line — a frame that
+/// returns as soon as the one above it does is never executing again, so there
+/// is no moment at which it could be reset
+pub(crate) fn reached(target: &Bound<'_, PyAny>) -> PyResult<Result<(), Unresettable>> {
     let code = target.getattr("f_code")?;
     let function: String = code.getattr("co_qualname")?.extract()?;
     match tail_of(target, &code, &function)? {
@@ -238,7 +265,7 @@ fn tail_of(
 /// whether this frame has a point it can be moved to that only returns
 fn has_a_clean_exit(frame: &Bound<'_, PyAny>, code: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(
-        match bytecode::exit_tails(code, &frames::namespaces_of(frame)?)? {
+        match bytecode::exit_tails(code, &frames::namespaces_of(frame, bytecode::Moved::First)?)? {
             Ok(exits) => !exits.is_empty(),
             Err(_) => false,
         },

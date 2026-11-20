@@ -132,6 +132,26 @@ pub enum FrameKind {
         function: String,
         /// `co_firstlineno`, which separates two code objects with the same name
         first_line: u32,
+        /// whether restart frame, asked of this frame with [`crate::Again::Either`],
+        /// would be taken up rather than refused
+        ///
+        /// `false` only when it would **certainly** be refused, decided by the
+        /// same function the restart decides with and before anything is done.
+        /// `true` is not a promise: the one thing nothing can decide in advance
+        /// is whether cpython accepts the move to an exit, and that is only
+        /// known by trying — a frame is never hidden from a restart that would
+        /// have worked
+        ///
+        /// on the frame because a client offers a restart per frame. DAP says
+        /// an absent `canRestart` means a frame **can** be restarted, so a front
+        /// end that had nothing to send offered restarting every frame of every
+        /// stack, and the person who took one up was refused for a frame bpd was
+        /// never going to restart
+        ///
+        /// a template frame has nothing to restart, so this is not on one.
+        /// deciding it reads code objects, which imports `dis` into the debuggee
+        /// — see [`crate::WHAT_READING_THE_BYTECODE_COSTS`]
+        restartable: bool,
     },
 
     /// a frame `bpd` synthesised from a django template node

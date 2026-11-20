@@ -111,10 +111,15 @@ fn located(frame: &bpd_core::Frame) -> serde_json::Value {
         bpd_core::FrameKind::Python {
             function,
             first_line,
+            restartable,
         } => {
             rendered["kind"] = serde_json::json!("python");
             rendered["function"] = serde_json::json!(function);
             rendered["first_line"] = serde_json::json!(first_line);
+            // whether `restart_frame` on this frame would be taken up. an agent
+            // that has to try one to find out has run a request for nothing,
+            // and `false` is only said when the restart would certainly refuse
+            rendered["restartable"] = serde_json::json!(restartable);
         }
         bpd_core::FrameKind::Template { node, python } => {
             rendered["kind"] = serde_json::json!("template");
@@ -1033,6 +1038,7 @@ mod tests {
             kind: bpd_core::FrameKind::Python {
                 function: "work".to_string(),
                 first_line: 1,
+                restartable: true,
             },
         }
     }

@@ -879,10 +879,12 @@ fn same_code(one: &Frame, other: &Frame) -> bool {
                 FrameKind::Python {
                     function,
                     first_line,
+                    ..
                 },
                 FrameKind::Python {
                     function: other_function,
                     first_line: other_first_line,
+                    ..
                 },
             ) => function == other_function && first_line == other_first_line,
             // a template frame has no code object for two of them to be the
@@ -1166,6 +1168,7 @@ mod tests {
             kind: FrameKind::Python {
                 function: function.to_string(),
                 first_line: 1,
+                restartable: true,
             },
         }
     }

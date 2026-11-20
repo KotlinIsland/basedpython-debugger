@@ -96,6 +96,7 @@ over_each_transport!(
     an_editor_can_move_where_the_program_carries_on_from,
     a_frame_a_thread_is_executing_is_restarted_where_it_stands,
     a_frame_below_the_top_is_restarted_by_forcing_the_frames_above_it_out,
+    a_frame_the_restart_would_refuse_is_sent_as_one_that_cannot_be_restarted,
     a_capability_that_is_not_advertised_is_refused_rather_than_guessed_at,
     a_client_is_refused_the_same_interpreter_the_command_line_is,
     a_program_that_reads_its_stdin_gets_an_empty_one_rather_than_bpds,
@@ -1986,6 +1987,93 @@ fn a_frame_below_the_top_is_restarted_by_forcing_the_frames_above_it_out(transpo
     assert!(
         said.contains("outer 2") && said.contains("done"),
         "the program carried on to its end: {said:?}"
+    );
+
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+/// the program the restart was offered on everywhere, as it was reported
+///
+/// stopped on the first `print(a)`, `f` can be reset where it stands and
+/// `<module>` cannot: nothing follows its call to `f`, so once `f` has been
+/// forced out of the way the module frame returns as well
+const OFFERED_EVERYWHERE: &str = "def f():
+    a = 2
+    print(a)
+    print(a)
+
+f()
+";
+
+fn a_frame_the_restart_would_refuse_is_sent_as_one_that_cannot_be_restarted(transport: Transport) {
+    // DAP reads a frame with no `canRestart` as one that **can** be restarted,
+    // and intellij greys its reset frame action out only on an explicit
+    // `false` — so a stack that said nothing offered a restart on every frame,
+    // and taking one up on `<module>` was a refusal
+    let fixture = Fixture::new("offered", OFFERED_EVERYWHERE);
+    let mut client = Client::start(transport);
+
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": fixture.path() },
+            "breakpoints": [ { "line": 3 } ],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+    let stopped = client.event("stopped");
+    assert_eq!(stopped["body"]["reason"], "breakpoint");
+    let thread = stopped["body"]["threadId"].clone();
+
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    let frames = stack["body"]["stackFrames"]
+        .as_array()
+        .expect("a stack is frames");
+    let offered: Vec<(&str, &serde_json::Value)> = frames
+        .iter()
+        .map(|frame| {
+            (
+                frame["name"].as_str().expect("a frame is named"),
+                &frame["canRestart"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            ("f", &serde_json::json!(true)),
+            ("<module>", &serde_json::json!(false))
+        ],
+        "the stack was {stack}"
+    );
+
+    // and the restart says the same of both
+    let refused = client.request(
+        "restartFrame",
+        &serde_json::json!({ "frameId": frames[1]["id"] }),
+    );
+    assert_eq!(refused["success"], false, "it was answered: {refused}");
+    let restarted = client.request(
+        "restartFrame",
+        &serde_json::json!({ "frameId": frames[0]["id"] }),
+    );
+    assert_eq!(restarted["success"], true, "it was refused: {restarted}");
+    assert_eq!(client.event("stopped")["body"]["reason"], "restart");
+
+    // held before the first `print` ran, so the reset leaves the program
+    // printing exactly what it would have
+    let said = ran_to_the_end(&mut client, &fixture, &thread);
+    assert_eq!(
+        said.lines().filter(|line| *line == "2").count(),
+        2,
+        "the program printed {said:?}"
     );
 
     client.request("disconnect", &serde_json::json!({}));

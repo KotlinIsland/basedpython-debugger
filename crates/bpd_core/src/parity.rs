@@ -169,6 +169,16 @@ pub enum Facet {
     /// shows a stack that is true and says nothing about who is responsible
     Scheduling,
 
+    /// whether a frame can be restarted —
+    /// [`crate::FrameKind::Python::restartable`]
+    ///
+    /// carried on the **answer** to a stack, like [`Self::Scheduling`]: a front
+    /// end can implement restart frame and every stack, and still offer a
+    /// restart on every frame — DAP reads a frame that says nothing as one
+    /// that can — so the person who takes one up is refused for a frame bpd
+    /// had already decided it would not restart
+    Restartable,
+
     /// that the record of where a task was created **stops short** —
     /// [`crate::Stack::scheduling_cut`]
     ///
@@ -284,7 +294,7 @@ pub enum Facet {
 
 impl Facet {
     /// every facet, for a test that has to cover all of them
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::HitCondition,
         Self::ValueBounds,
         Self::Session,
@@ -293,6 +303,7 @@ impl Facet {
         Self::LiveReplacement,
         Self::Sequenced,
         Self::Scheduling,
+        Self::Restartable,
         Self::SchedulingCut,
         Self::RecordingDepth,
         Self::ManyFilesAtOnce,
@@ -319,6 +330,7 @@ impl Facet {
             Self::LiveReplacement => "replacing code under a frame that is running it",
             Self::Sequenced => "a breakpoint that waits for another one to be hit",
             Self::Scheduling => "where the task a stack is inside was created",
+            Self::Restartable => "whether a frame of a stack can be restarted",
             Self::SchedulingCut => "that a scheduling record does not reach the program's entry",
             Self::RecordingDepth => "how much of each step a recording keeps",
             Self::ManyFilesAtOnce => "replacing several files at once, all or nothing",

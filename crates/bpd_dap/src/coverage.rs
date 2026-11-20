@@ -170,6 +170,10 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
              frame the task was scheduled from",
         ),
 
+        // DAP has the field, and its default is the wrong answer for most
+        // frames: absent means a frame can be restarted
+        Facet::Restartable => Reach::Direct("`canRestart` on every frame of a `stackTrace`"),
+
         // an argument of the same custom request that starts one. absent is
         // the cheap depth, so a client that says nothing is not charged for
         // the expensive one

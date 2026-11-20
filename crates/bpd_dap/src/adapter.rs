@@ -2019,6 +2019,15 @@ impl Adapter {
                     "line": frame.line,
                     "column": 1,
                     "source": located_source_of(&frame.file, frame.line, frame.mapping.as_ref()),
+                    // **always sent.** DAP reads an absent `canRestart` as a
+                    // frame that can be restarted, so leaving it off offered
+                    // `restartFrame` on every frame — and IntelliJ greys the
+                    // action out only on an explicit `false`. a template frame
+                    // is synthesised and has no instruction pointer to move
+                    "canRestart": matches!(
+                        frame.kind,
+                        bpd_core::FrameKind::Python { restartable: true, .. }
+                    ),
                 })
             })
             .collect();

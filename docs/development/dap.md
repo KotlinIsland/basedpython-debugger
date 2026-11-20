@@ -961,6 +961,11 @@ thread is **executing**, and the `stopped` event that follows either of them
 carries reason `goto` or `restart` — the thread was never resumed, and the client
 has to re-read the stack to see where it is
 
+advertising `supportsRestartFrame` makes every frame of a `stackTrace`
+restartable unless it says otherwise, so every frame carries `canRestart`, and
+it is `false` exactly where `restartFrame` would certainly be refused — see
+[which frames are offered a restart](jumps.md#which-frames-are-offered-a-restart)
+
 not advertised, and why:
 
 | capability                                                                                                                      | why not                                                                                                                                                                  |

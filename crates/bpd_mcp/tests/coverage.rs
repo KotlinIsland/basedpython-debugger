@@ -283,6 +283,16 @@ fn every_capability_carried_inside_a_request_reaches_the_session() {
         Facet::Scheduling.name()
     );
 
+    // which frames a restart would take up, read off the answer: the fake's
+    // stack has one python frame that would and one that would not, and both
+    // answers have to arrive. a server that left the field off would make an
+    // agent try every frame to find out
+    assert!(
+        client.answered(&["\"restartable\":true", "\"restartable\":false"]),
+        "`{}` is said to reach an agent and the stack answer never carried it",
+        Facet::Restartable.name()
+    );
+
     // the sequence, read off what really arrived. a server that parsed `after`
     // and dropped it would set an ordinary breakpoint and look identical here
     // without this
@@ -1365,6 +1375,7 @@ fn snapshot(stop: u64, query: &bpd_core::StateQuery) -> bpd_core::Snapshot {
                     kind: bpd_core::FrameKind::Python {
                         function: "main".to_string(),
                         first_line: 1,
+                        restartable: true,
                     },
                 },
                 source: None,
@@ -1823,6 +1834,7 @@ fn stack(stop: u64) -> Stack {
                 kind: bpd_core::FrameKind::Python {
                     function: "main".to_string(),
                     first_line: 1,
+                    restartable: false,
                 },
             },
             // a frame of a basedpython build, reported at the `.by` line it
@@ -1841,6 +1853,7 @@ fn stack(stop: u64) -> Stack {
                 kind: bpd_core::FrameKind::Python {
                     function: "main".to_string(),
                     first_line: 1,
+                    restartable: true,
                 },
             },
         ],

@@ -251,8 +251,11 @@ pub(crate) fn force_out(
     let code = frame.getattr("f_code")?;
     // a namespace refusal means the exits cannot be trusted, and an empty list
     // is the same answer here as having none: the move is refused and says so
-    let exits: Vec<crate::bytecode::Exit> =
-        crate::bytecode::exit_tails(&code, &frames::namespaces_of(frame)?)?.unwrap_or_default();
+    let exits: Vec<crate::bytecode::Exit> = crate::bytecode::exit_tails(
+        &code,
+        &frames::namespaces_of(frame, crate::bytecode::Moved::First)?,
+    )?
+    .unwrap_or_default();
     let mut refused = None;
     for exit in &exits {
         match crate::linetable::move_to(frame, &code, exit.offset)? {

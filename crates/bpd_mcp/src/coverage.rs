@@ -102,6 +102,12 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         // happened
         Facet::Scheduling => Reach::Direct("`scheduled_by` on the `stack` answer"),
 
+        // on the frame itself, beside `function`, so an agent reading a stack
+        // knows which frames `restart_frame` would take up before it asks
+        Facet::Restartable => {
+            Reach::Direct("`restartable` on a python frame in stack and in state")
+        }
+
         // an argument of the same tool that starts one, with the depths as an
         // enum so an agent is offered them rather than having to know them
         Facet::RecordingDepth => Reach::Direct("`depth` on the `record` tool"),

@@ -163,6 +163,39 @@ fn every_capability_of_the_core_is_reachable_through_a_dap_request() {
 }
 
 #[test]
+fn whether_a_frame_can_be_restarted_is_on_every_frame_of_a_stack() {
+    let asked = Asked::default();
+    let client = drive(&asked);
+
+    // which frames can be restarted, on every frame and never left off.
+    // DAP reads an absent `canRestart` as `true`, so a frame the fake says
+    // would be refused has to arrive as an explicit `false` — and the template
+    // frame, which has nothing to restart, as one too
+    let frames = client.frames();
+    assert!(
+        frames.iter().all(|frame| frame["canRestart"].is_boolean()),
+        "`{}` is said to reach a client, and a frame came without it: {frames:?}",
+        Facet::Restartable.name()
+    );
+    let restartable = |name: &str| -> Vec<bool> {
+        frames
+            .iter()
+            .filter(|frame| frame["name"] == name)
+            .map(|frame| frame["canRestart"] == true)
+            .collect()
+    };
+    assert!(
+        restartable("VariableNode").iter().all(|can| !can),
+        "a template frame has nothing to restart: {frames:?}"
+    );
+    assert!(
+        restartable("main").contains(&false) && restartable("main").contains(&true),
+        "the fake's stack has a python frame the restart refuses and one it \
+         takes up, and both answers have to arrive: {frames:?}"
+    );
+}
+
+#[test]
 fn every_capability_carried_inside_a_request_is_reached_or_says_why_not() {
     let asked = Asked::default();
     let client = drive(&asked);
@@ -1779,6 +1812,7 @@ fn snapshot(stop: u64, query: &bpd_core::StateQuery) -> bpd_core::Snapshot {
                     kind: bpd_core::FrameKind::Python {
                         function: "main".to_string(),
                         first_line: 1,
+                        restartable: true,
                     },
                 },
                 source: None,
@@ -2028,6 +2062,7 @@ impl Session for FakeSession {
                         kind: bpd_core::FrameKind::Python {
                             function: "main".to_string(),
                             first_line: 1,
+                            restartable: false,
                         },
                     },
                     // a frame of a basedpython build, reported at the `.by`
@@ -2046,6 +2081,7 @@ impl Session for FakeSession {
                         kind: bpd_core::FrameKind::Python {
                             function: "main".to_string(),
                             first_line: 1,
+                            restartable: true,
                         },
                     },
                 ],

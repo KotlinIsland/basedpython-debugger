@@ -262,8 +262,10 @@ what stops that from being a lie is `bpd_core::FrameKind`. a `Frame` carries a
 `file`, a `line`, and a `kind`, and everything that is true of only one kind
 lives inside it:
 
-- `FrameKind::Python { function, first_line }` — `co_qualname` and
-    `co_firstlineno`, a frame the interpreter really has
+- `FrameKind::Python { function, first_line, restartable }` — `co_qualname`,
+    `co_firstlineno`, and whether restart frame would take it up: a frame the
+    interpreter really has. a template frame has nothing to restart, and DAP is
+    sent `canRestart: false` for one
 - `FrameKind::Template { node, python }` — the django node class, and the id of
     the `Node.render_annotated` frame underneath. a client that renders this as a
     python frame has to have gone out of its way to

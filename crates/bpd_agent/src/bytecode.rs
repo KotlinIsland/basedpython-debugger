@@ -28,9 +28,19 @@
 //! interpreter that renumbers opcodes every release; `dis` is the interpreter's
 //! own answer about its own bytecode. it costs an import into the debuggee, on
 //! the request path and never on the event path
+//!
+//! the request is usually a **stack**, not a restart. a stack says of every
+//! frame whether restart frame would take it up — so that a client offers the
+//! restart only where it works — and that is these same questions, asked of
+//! every frame at every stop. so the instructions of a code object are read
+//! once and kept for as long as it lives: see [`Read`]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bpd_core::{Access, Through, Unrestartable, Whose};
 use pyo3::prelude::*;
+use pyo3::types::PyWeakrefReference;
 
 /// instructions that may appear on a line a frame is forced out through
 ///
@@ -321,12 +331,16 @@ pub(crate) struct Namespaces {
     /// `return cell` raised into the program, and when the caller had a handler
     /// the rewind fired on that handler's own line and bpd reported success
     pub(crate) unbound_cells: Vec<String>,
-    /// the local slots this frame holds nothing in
+    /// the local slots this frame holds nothing in, when they were read
     ///
     /// only ever consulted for the **caller**, and [`Moved`] is what says so.
     /// `LOAD_FAST_CHECK` reads one of these in the tail that runs after the
     /// forced return and before the rewind, where nothing has bound it yet
-    pub(crate) unbound_fasts: Vec<String>,
+    ///
+    /// `None` for a frame read for its own exit — see
+    /// [`crate::frames::namespaces_of`] — and asking it of one is a bug that
+    /// panics rather than an empty list that answers "nothing is unbound"
+    pub(crate) unbound_fasts: Option<Vec<String>>,
 }
 
 /// whether the frame is moved **before** the instructions being asked about run
@@ -396,7 +410,12 @@ impl Namespaces {
             // has moved yet
             match moved {
                 Moved::First => return None,
-                Moved::NotYet => &self.unbound_fasts,
+                Moved::NotYet => self.unbound_fasts.as_ref().unwrap_or_else(|| {
+                    unreachable!(
+                        "a frame's unbound locals are read whenever it is read as a \
+                         caller, which is the only time they are asked about"
+                    )
+                }),
             }
         } else {
             return None;
@@ -455,11 +474,139 @@ struct Instruction {
     arg: Option<u32>,
 }
 
+/// what reading one code object's instructions found, kept for as long as the
+/// code object lives
+///
+/// **a stack asks this of every frame at every stop.** whether each frame can
+/// be restarted is decided off its instructions, and `dis` is slow: measured on
+/// 3.14, a stack of 65 frames whose every frame had to be read — sixty of
+/// recursion and a function of 1500 statements — took 121 ms to answer against
+/// 0.7 ms without the question, because each frame's instructions were read
+/// three or four times over and again at the next stop. every code object's
+/// instructions are the same each time they are read, so they are read once
+///
+/// only what is a function of the **instructions** is here. the line table is
+/// not: bpd swaps a code object's `co_linetable` for the length of a forced
+/// exit — see [`crate::linetable`] — and on a free-threaded build another
+/// thread reading `co_lines()` in that window reads bpd's table. an answer kept
+/// from that read would be kept wrong for the life of the process, so the
+/// spans are read each time, which is cheap. nothing an [`Instruction`] holds
+/// comes from the line table
+struct Read {
+    /// every instruction, in offset order
+    instructions: Vec<Instruction>,
+    /// [`depth_zero_tails`], once it has been asked for
+    tails: OnceLock<Vec<u32>>,
+    /// [`rebinds_a_parameter`], once it has been asked for
+    rebinds: OnceLock<Option<String>>,
+}
+
+/// one code object's [`Read`], and the code object it is of
+struct Kept {
+    /// a **weak** reference, so that keeping the answer does not keep the code
+    /// object alive — bpd holding code objects the program has let go of
+    /// would be the debugger changing what the program's memory holds
+    ///
+    /// and what makes the address a safe key. an address is reused once the
+    /// object at it is freed, and a reference to a freed object answers
+    /// nothing — so an entry is only ever taken for the very object it was
+    /// made from, never for a new one that happens to live where it lived.
+    /// [`ForgetRead`] takes the entry out when the code object goes, and that is
+    /// tidiness: the check is what makes it sound
+    code: Py<PyWeakrefReference>,
+    read: Arc<Read>,
+}
+
+/// the table of [`Read`]s, keyed by the address of the code object
+///
+/// **nothing that calls into the interpreter is done while it is locked** —
+/// no allocation, no weak reference followed, no reference dropped. any of
+/// those can wait on the interpreter, and on a free-threaded build a thread
+/// waiting on this lock while attached is one a collection's stop of the world
+/// waits for forever. what is done under it is a map operation, an `Arc` clone
+/// and an incref
+fn table() -> std::sync::MutexGuard<'static, HashMap<usize, Kept>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, Kept>>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|_| unreachable!("nothing panics holding the table of instructions"))
+}
+
+/// take a code object's entry out of the table when the code object goes
+///
+/// the callback its weak reference is made with, holding the address rather
+/// than the code object, because by the time this runs there is none to ask
+#[pyclass]
+struct ForgetRead {
+    at: usize,
+}
+
+#[pymethods]
+impl ForgetRead {
+    /// what a dying weak reference calls
+    fn __call__(&self, reference: &Bound<'_, PyAny>) {
+        // only the entry this reference was made for. the address is not
+        // reused until the object at it has gone, so another entry here would
+        // be a surprise — and taking it out on a surprise would be worse
+        let gone = {
+            let mut table = table();
+            match table.get(&self.at) {
+                Some(kept) if kept.code.as_ptr() == reference.as_ptr() => table.remove(&self.at),
+                _ => None,
+            }
+        };
+        // dropped after the guard, for the reason [`table`] gives
+        drop(gone);
+    }
+}
+
+/// a code object's instructions, read once for as long as it lives
+fn read(code: &Bound<'_, PyAny>) -> PyResult<Arc<Read>> {
+    let python = code.py();
+    let at = code.as_ptr() as usize;
+    let found = table()
+        .get(&at)
+        .map(|kept| (kept.code.clone_ref(python), Arc::clone(&kept.read)));
+    if let Some((weak, read)) = found
+        && weak
+            .bind(python)
+            .upgrade()
+            .is_some_and(|alive| alive.is(code))
+    {
+        return Ok(read);
+    }
+
+    let read = Arc::new(Read {
+        instructions: instructions(code)?,
+        tails: OnceLock::new(),
+        rebinds: OnceLock::new(),
+    });
+    // a code object that will not take a weak reference is answered without
+    // being kept, rather than refused: keeping it is an economy, not a
+    // condition of the answer
+    let Ok(weak) = Py::new(python, ForgetRead { at })
+        .and_then(|forget| PyWeakrefReference::new_with(code, forget))
+    else {
+        return Ok(read);
+    };
+    let displaced = table().insert(
+        at,
+        Kept {
+            code: weak.unbind(),
+            read: Arc::clone(&read),
+        },
+    );
+    // dropped after the guard, for the reason [`table`] gives
+    drop(displaced);
+    Ok(read)
+}
+
 /// every instruction of a code object, in offset order
 ///
 /// `dis.get_instructions` rather than a decode of `co_code`: the interpreter is
 /// the only thing that knows how to read its own bytecode, and it renumbers
-/// opcodes between releases
+/// opcodes between releases. read through [`read`], which keeps the answer
 fn instructions(code: &Bound<'_, PyAny>) -> PyResult<Vec<Instruction>> {
     let dis = code.py().import("dis")?;
     let mut read = Vec::new();
@@ -641,13 +788,24 @@ pub(crate) fn exit_tails(
     code: &Bound<'_, PyAny>,
     namespaces: &Namespaces,
 ) -> PyResult<Result<Vec<Exit>, Unrestartable>> {
-    let read = instructions(code)?;
+    let kept = read(code)?;
+    let read = &kept.instructions;
     let spans = spans(code)?;
     let mut tails: Vec<Exit> = Vec::new();
     let mut blocked_by_a_namespace = None;
     let mut blocked_by_a_name = None;
 
-    for offset in depth_zero_tails(code.py(), &read)? {
+    let depth_zero = match kept.tails.get() {
+        Some(depth_zero) => depth_zero,
+        // worked out before the cell is asked, because working it out can
+        // raise. another thread may fill it meanwhile, with the same answer:
+        // both read the same instructions
+        None => {
+            let worked_out = depth_zero_tails(code.py(), read)?;
+            kept.tails.get_or_init(|| worked_out)
+        }
+    };
+    for &offset in depth_zero {
         if offset == 0 {
             // the first instruction of a code object is its `RESUME`, so no
             // exit is here — but the table bpd writes to reach an offset keeps
@@ -668,7 +826,7 @@ pub(crate) fn exit_tails(
             // caller and are refused before this runs
             continue;
         };
-        match walk_to_a_return(&read, offset, namespaces) {
+        match walk_to_a_return(read, offset, namespaces) {
             Walk::Reaches => tails.push(Exit { offset, line }),
             Walk::ThroughANamespace {
                 access,
@@ -975,7 +1133,8 @@ pub(crate) fn call_line(
     lasti: u32,
     namespaces: &Namespaces,
 ) -> PyResult<Result<CallLine, Unrestartable>> {
-    let read = instructions(code)?;
+    let kept = read(code)?;
+    let read = &kept.instructions;
     let spans = spans(code)?;
 
     let Some(holding) = spans
@@ -1343,6 +1502,22 @@ pub(crate) fn parameter_slots(code: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// happened and then run the store on the second pass, which is the restart
 /// getting it wrong one step later
 pub(crate) fn rebinds_a_parameter(code: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let kept = read(code)?;
+    if let Some(rebinds) = kept.rebinds.get() {
+        return Ok(rebinds.clone());
+    }
+    // worked out before the cell is asked, because working it out can raise.
+    // another thread may fill it meanwhile, with the same answer: both read
+    // the same instructions
+    let worked_out = first_parameter_written(code, &kept.instructions)?;
+    Ok(kept.rebinds.get_or_init(|| worked_out).clone())
+}
+
+/// [`rebinds_a_parameter`], worked out
+fn first_parameter_written(
+    code: &Bound<'_, PyAny>,
+    instructions: &[Instruction],
+) -> PyResult<Option<String>> {
     let taken = parameter_slots(code)?;
     let parameters: Vec<String> = code
         .getattr("co_varnames")?
@@ -1350,13 +1525,13 @@ pub(crate) fn rebinds_a_parameter(code: &Bound<'_, PyAny>) -> PyResult<Option<St
         .take(taken)
         .map(|name| name?.extract())
         .collect::<PyResult<_>>()?;
-    for one in instructions(code)? {
+    for one in instructions {
         // `DELETE_FAST` unbinds rather than rebinds, and loses the argument just
         // as completely
         let written = if one.opname == "DELETE_FAST" {
             one.names.len()
         } else {
-            writes(&one)
+            writes(one)
         };
         if let Some(name) = one
             .names
@@ -1459,7 +1634,8 @@ pub(crate) struct Tail {
 /// cover, which is the same thing [`Unrestartable::CallerHasNoLine`] reports and
 /// is not something to guess about
 pub(crate) fn tail_after(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<Tail>> {
-    let read = instructions(code)?;
+    let kept = read(code)?;
+    let read = &kept.instructions;
     let spans = spans(code)?;
     let Some(holding) = spans
         .iter()

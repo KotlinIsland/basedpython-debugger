@@ -301,9 +301,14 @@ pub enum Restarted {
     /// debuggee — with `opcode` and `_opcode` behind it. no frame moved and no
     /// name of the program's changed, but `sys.modules` did, and a debuggee can
     /// see that. it is disclosed in [`WHAT_READING_THE_BYTECODE_COSTS`] rather
-    /// than glossed, because the alternative — importing `dis` at agent startup
-    /// so a refusal really does change nothing — charges every session for a
-    /// feature most of them never use
+    /// than glossed
+    ///
+    /// it is usually not this request that imported it. a stack says of each
+    /// frame whether a restart would be taken up —
+    /// [`crate::FrameKind::Python::restartable`] — and that is decided off the
+    /// same bytecode, so the first stack bpd describes is where `dis` arrives.
+    /// what it still is not is an import at agent startup: a session that never
+    /// asks for a stack or a restart is never charged for it
     Refused {
         /// the line of every exit that was offered to cpython, in the order they
         /// were
@@ -383,16 +388,22 @@ pub enum Jump {
 /// import is how the bytecode gets read at all, and reading it is what lets a
 /// refusal be decided before anything moves
 ///
+/// **and not only a restart's.** a stack says of every frame whether a restart
+/// would be taken up, decided off the same bytecode, so describing a stack is
+/// the usual first reader — the sentence says so, rather than letting a refused
+/// restart take the blame for an import that happened at the stop
+///
 /// **deliberately not a list.** an earlier version named `dis`, `opcode` and
 /// `_opcode`, and the real delta is 13 modules on 3.13 and 15 on 3.14 — a
 /// closed list in a sentence whose whole point is "a program can tell" is the
 /// same defect as no sentence at all. the floor it does claim is pinned by
 /// `the_disclosure_does_not_undercount_what_reading_the_bytecode_imports`
-pub const WHAT_READING_THE_BYTECODE_COSTS: &str = "reading the frame's bytecode imports `dis` into the debuggee, and \
-     everything `dis` imports with it — more than a dozen modules, and which \
-     ones depends on the interpreter. no frame moved and no name of the \
-     program's changed, but `sys.modules` did, and a program that inspects it \
-     can tell";
+pub const WHAT_READING_THE_BYTECODE_COSTS: &str = "reading a frame's bytecode — which bpd does for every stack it \
+     describes, to say which frames can be restarted, as well as for a restart — \
+     imports `dis` into the debuggee once, and everything `dis` imports with it: \
+     more than a dozen modules, and which ones depends on the interpreter. no \
+     frame moved and no name of the program's changed, but `sys.modules` did, \
+     and a program that inspects it can tell";
 
 /// why a frame cannot be restarted
 ///

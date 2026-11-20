@@ -3459,6 +3459,22 @@ fn an_error_answering_a_request_is_a_refusal_and_never_reaches_the_program() {
     assert_eq!(top(&mut debuggee), frame);
     let stack = debuggee.the_stack(None).expect("the stack was answered");
     assert_eq!(stack.frames[0].name(), "plain");
+    // and the stack is answered although whether its frames can be restarted
+    // could not be decided — reading the bytecode raises for every one of them.
+    // a frame nothing could be decided about is offered, which is what DAP
+    // takes a frame that says nothing to be, and the restart is what says why
+    // it cannot be done
+    assert!(
+        stack.frames.iter().all(|frame| matches!(
+            frame.kind,
+            bpd_core::FrameKind::Python {
+                restartable: true,
+                ..
+            }
+        )),
+        "{:?}",
+        stack.frames
+    );
 
     // and let go, the program does exactly what it would have. an exception
     // raised into it here would have ended it at `total = seed + 1`
