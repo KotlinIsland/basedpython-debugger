@@ -260,7 +260,7 @@ pub(super) struct Project {
 
 /// read `_by_project.py`, as [`Project`] describes it
 pub(super) fn project(text: &str) -> Result<Project, ParseError> {
-    let assignments = Reader::new(text).module()?;
+    let assignments = Reader::json_strings(text).module()?;
     let named = |name: &str| {
         assignments
             .iter()
@@ -639,16 +639,49 @@ fn path_key(name: &'static str, key: &Literal) -> Result<PathBuf, ParseError> {
     }
 }
 
+/// which escapes the writer of a file puts in its strings, which are the only
+/// ones its reader takes
+///
+/// `by` writes the two files with two writers. the map's strings are its own
+/// `py_str_literal`, which escapes four characters. `_by_project.py`'s are json
+/// strings, which python reads as string literals with the same meaning: what
+/// `serde_json` escapes is those four, `\t`, `\b` and `\f`, and every other
+/// control character as `\u00XX`. a file read by the other writer's escapes
+/// would be refused for a path holding a tab, or read with a meaning nobody wrote
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    /// `py_str_literal`'s: `\\`, `\"`, `\n` and `\r`
+    Map,
+    /// `serde_json`'s
+    Json,
+}
+
 /// a reader over the literal subset
 struct Reader<'a> {
     text: &'a str,
     /// byte offset into `text`
     at: usize,
+    /// what its strings are escaped with
+    escapes: Escapes,
 }
 
 impl<'a> Reader<'a> {
+    /// a reader of a source map, whose strings `py_str_literal` wrote
     const fn new(text: &'a str) -> Self {
-        Self { text, at: 0 }
+        Self {
+            text,
+            at: 0,
+            escapes: Escapes::Map,
+        }
+    }
+
+    /// a reader of `_by_project.py`, whose strings `serde_json` wrote
+    const fn json_strings(text: &'a str) -> Self {
+        Self {
+            text,
+            at: 0,
+            escapes: Escapes::Json,
+        }
     }
 
     /// every top-level `NAME = <literal>` in the file, in order
@@ -723,10 +756,11 @@ impl<'a> Reader<'a> {
 
     /// a double-quoted string, with the escapes the emitter writes
     ///
-    /// exactly the four `py_str_literal` produces upstream, and no others. a
-    /// `\t` or a `\x41` is not something it can write, so meeting one means the
-    /// file was not written by the emitter this reader is for — and inventing a
-    /// meaning for it is how a path silently becomes a different path
+    /// exactly the ones the file's writer produces, as [`Escapes`] names them,
+    /// and no others. a `\x41` is not something either can write, so meeting
+    /// one means the file was not written by the emitter this reader is for —
+    /// and inventing a meaning for it is how a path silently becomes a
+    /// different path
     fn string(&mut self) -> Result<Literal, ParseError> {
         self.expect('"', "a string")?;
         let mut out = String::new();
@@ -742,17 +776,31 @@ impl<'a> Reader<'a> {
                         return Err(ParseError::Truncated { inside: "a string" });
                     };
                     self.at += escaped.len_utf8();
-                    match escaped {
-                        '\\' => out.push('\\'),
-                        '"' => out.push('"'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        _ => {
+                    match (escaped, self.escapes) {
+                        ('\\', _) => out.push('\\'),
+                        ('"', _) => out.push('"'),
+                        ('n', _) => out.push('\n'),
+                        ('r', _) => out.push('\r'),
+                        ('t', Escapes::Json) => out.push('\t'),
+                        ('b', Escapes::Json) => out.push('\u{8}'),
+                        ('f', Escapes::Json) => out.push('\u{c}'),
+                        ('u', Escapes::Json) => out.push(self.control_character()?),
+                        (_, Escapes::Map) => {
                             return Err(ParseError::Unexpected {
                                 line: self.line(),
                                 column: self.column(),
                                 expected: "one of the escapes a source map is written with — \
                                            `\\\\`, `\\\"`, `\\n` or `\\r`",
+                                found: format!("`\\{escaped}`"),
+                            });
+                        }
+                        (_, Escapes::Json) => {
+                            return Err(ParseError::Unexpected {
+                                line: self.line(),
+                                column: self.column(),
+                                expected: "one of the escapes a json string is written with — \
+                                           `\\\\`, `\\\"`, `\\n`, `\\r`, `\\t`, `\\b`, \
+                                           `\\f` or `\\u00` and two hex digits",
                                 found: format!("`\\{escaped}`"),
                             });
                         }
@@ -769,6 +817,36 @@ impl<'a> Reader<'a> {
                 _ => out.push(character),
             }
         }
+    }
+
+    /// the control character a json `\u` escape spells, the `\u` read
+    ///
+    /// `serde_json` writes one for a control character it has no short escape
+    /// for, as `\u00` and two lowercase hex digits, and for nothing else: it
+    /// writes every other character as itself
+    fn control_character(&mut self) -> Result<char, ParseError> {
+        let digits = self.text.get(self.at..self.at + 4);
+        let code = digits
+            .filter(|digits| {
+                digits.starts_with("00")
+                    && digits
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .filter(|code| *code < 0x20)
+            .and_then(char::from_u32);
+        let Some(character) = code else {
+            return Err(ParseError::Unexpected {
+                line: self.line(),
+                column: self.column(),
+                expected: "`\\u00` and two lowercase hex digits naming a control character, \
+                           which is all `serde_json` writes a `\\u` escape for",
+                found: format!("`\\u{}`", digits.unwrap_or("")),
+            });
+        };
+        self.at += 4;
+        Ok(character)
     }
 
     /// a non-negative integer
@@ -1304,6 +1382,50 @@ mod tests {
                 "{wrong:?} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn the_project_file_is_read_by_the_escapes_serde_json_writes_and_the_map_by_its_own() {
+        // `UNPARSED` holds the parser's message about a module that does not
+        // parse, and `serde_json` escapes a tab and a control character in it.
+        // `_by_project.py` as `by` d44d1a86 writes it, every name as written
+        let written = "# generated by `by run` — the project this program runs from\n\
+                       ROOT = \"/p/a\\tb\"\n\
+                       IN_PLACE = True\n\
+                       PACKAGES = [\"/p/pkg\"]\n\
+                       EXTRA_PATHS = []\n\
+                       ROOTS = [\"/p\"]\n\
+                       BY = \"/bin/by\"\n\
+                       EXTENSIONS = {}\n\
+                       UNPARSED = {\"/p/bad.by\":{\"digest\":\"sha256:aa\",\
+                       \"message\":\"Got unexpected token \\t\\u0001\\b\\f \\\"x\\\" \\\\\",\
+                       \"line\":1,\"column\":2,\"end_line\":1,\"end_column\":3}}\n\
+                       BUILD_MANIFEST = \".by-manifest\"\n";
+        assert_eq!(
+            project(written).expect("every escape is one serde_json writes"),
+            Project {
+                carried: Vec::new(),
+                in_place: true,
+            }
+        );
+        let assignments = Reader::json_strings(written)
+            .module()
+            .expect("the same file, read whole");
+        let Some((_, Literal::Str(root))) = assignments.iter().find(|(name, _)| name == "ROOT")
+        else {
+            panic!("`ROOT` is a string: {assignments:?}")
+        };
+        assert_eq!(root, "/p/a\tb");
+
+        // what `serde_json` does not write is refused, as it is in a map
+        for wrong in ["A = \"\\x41\"\n", "A = \"\\u0041\"\n", "A = \"\\u001F\"\n"] {
+            assert!(
+                Reader::json_strings(wrong).module().is_err(),
+                "{wrong:?} is not an escape serde_json writes"
+            );
+        }
+        // and a map is read by `py_str_literal`'s four alone
+        assert!(Reader::new("A = \"\\t\"\n").module().is_err());
     }
 
     #[test]
