@@ -1823,3 +1823,92 @@ fn a_by_breakpoint_on_a_module_added_to_a_run_in_place_waits_for_its_import() {
         run_to_exit(debuggee);
     }
 }
+
+// ── a program that imports the generated python with python's own loader ────
+
+/// **a tree `by build` lays out, started through its `_by_launch.py`.** nothing
+/// of by's compiles a module there: python's own loader imports the generated
+/// python, so no code is named after the `.by`, and a `.by` breakpoint sent on as
+/// a line of the `.by` waits for code that never arrives — reported as one that
+/// will bind when the file is imported, while the program ran the line. so it is
+/// bound in the generated python, through the table, and is reported, and
+/// stops, at the `.by` line
+#[test]
+fn a_by_breakpoint_binds_in_the_generated_python_python_imported_itself() {
+    let build = Build::pair(IMPORTED, IMPORTED_GENERATED, &imported_table());
+    let entry = entry(&build);
+    let mut debuggee = launch_program(&entry, &[build.marks.clone().into_os_string()]);
+
+    let asked = bpd_test::debuggee::line_of(IMPORTED, "total = a + b");
+    let resolved = set(&mut debuggee, asked, &build.source);
+    assert!(
+        matches!(refused(&resolved), Unbound::NotLoaded { .. }),
+        "nothing of the generated python is loaded yet: {resolved:?}"
+    );
+
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { file, line, .. } if Path::new(file) == build.source && *line == asked),
+        "the program stops at the `.by` line, running the generated python: {reason:?}"
+    );
+    let Binding::Bound { line, sites, .. } = &last_about(1, &rebound).binding else {
+        panic!("importing the generated python bound the breakpoint: {rebound:?}")
+    };
+    assert_eq!(*line, asked);
+    assert_eq!(
+        sites
+            .iter()
+            .map(|site| site.qualname.as_str())
+            .collect::<Vec<_>>(),
+        ["add"]
+    );
+    let stack = debuggee.the_stack(None).expect("the stack was walked");
+    let top = stack.frames.first().expect("a held thread has a stack");
+    assert!(
+        matches!(&top.mapping, Some(Mapping::FromSource { generated }) if generated.file == build.generated),
+        "the frame is the `.by` line, with the generated python it runs beside it: {top:?}"
+    );
+    assert_eq!(build.answer(), "", "held before the line ran");
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint is cleared");
+    run_to_exit(&mut debuggee);
+    assert_eq!(build.answer().trim(), "5");
+}
+
+/// the line a `.by` breakpoint moves to in the generated python is the `.by`'s
+/// own rule: the next `.by` line the transpiler generated anything for, never a
+/// line it wrote on its own; and a `.by` saved since the map was read is refused
+/// rather than bound out of a table about the file as it was
+#[test]
+fn a_by_breakpoint_in_generated_python_moves_by_the_by_and_refuses_a_saved_by() {
+    let build = build();
+    let mut debuggee = launch_generated(&build);
+    let comment = bpd_test::debuggee::line_of(SOURCE, "# a comment");
+    let resolved = set(&mut debuggee, comment, &build.source);
+    let Binding::Bound { line, .. } = &resolved.binding else {
+        panic!("the module is loaded and the line moves on: {resolved:?}")
+    };
+    assert_eq!(
+        *line,
+        bpd_test::debuggee::line_of(SOURCE, "def main"),
+        "a comment generated nothing, and the next line that did is the `def`"
+    );
+
+    std::fs::write(&build.source, format!("# an edit\n{SOURCE}")).expect("the user saves");
+    let resolved = set(&mut debuggee, comment, &build.source);
+    assert!(
+        matches!(
+            refused(&resolved),
+            Unbound::Unmappable {
+                reason: bpd_core::Unmapped::SourceChanged { .. }
+            }
+        ),
+        "{resolved:?}"
+    );
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint is cleared");
+    run_to_exit(&mut debuggee);
+}

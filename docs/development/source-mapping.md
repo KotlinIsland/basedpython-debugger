@@ -197,11 +197,23 @@ next one that has some, exactly as a non-executable line does in ordinary python
 and the answer says where it went
 
 the map is still read before a `.by` breakpoint goes anywhere, and what it decides
-is whether the build can answer at all. it is not asked which generated line a
-`.by` line is: nothing the interpreter compiled is named after the generated
-python, so a breakpoint sent on as a line of it would wait for code that never
-arrives — which is what every `.by` breakpoint did, pending for the whole run,
-from the `by` that began compiling modules as their `.by` until bpd followed it
+is whether the build can answer at all. in a program `by run` started it is not
+asked which generated line a `.by` line is: nothing the interpreter compiled is
+named after the generated python, so a breakpoint sent on as a line of it would
+wait for code that never arrives — which is what every `.by` breakpoint did,
+pending for the whole run, from the `by` that began compiling modules as their
+`.by` until bpd followed it
+
+a tree `by build` lays out is the other way round. it holds the map too, and its
+`_by_launch.py`, which the map names as its `LAUNCHER`, runs the program with
+python's own loader importing the generated python: nothing is named after the
+`.by`. so where the interpreter has compiled nothing under a `.by` and has
+compiled the generated python behind it, the agent binds the breakpoint in the
+generated python through the table — the `.by` line asked for, or the next one
+anything was generated for, then the next executable generated line a `.by` line
+is behind — and answers with the `.by` line that one came from. a `.by` saved
+since the map was read is refused as `Unmappable`, with the map's
+`SourceChanged`. the frames are mapped as any frame of generated python is
 
 #### when it does not bind
 
@@ -230,12 +242,14 @@ to map to. that case needs synthesised frames rather than a line map
 
 ## debugging a `.by` program
 
-`by run` transpiles and runs in one step and then **deletes** the build tree, so
-the tree exists for exactly as long as the process it started. that is the right
-lifetime for a debug session and the wrong one for anything else — `by build`
-writes a durable `out/` and writes **no map** into it
+`by run` transpiles and runs in one step, and its tree — a staged one, or the run
+directory of a run in place — is the one the program runs out of for exactly as
+long as it runs. a tree `by build` writes lasts, holds a map beside the python,
+and is started as `python build/_by_launch.py -m package.module`, which bpd
+launches as any script: the map is found beside the launcher, and the launcher's
+own frames are left out because the map names it
 
-so the way to put `bpd` in the picture is to be the process `by run` starts.
+the way to put `bpd` in front of `by run` is to be the process `by run` starts.
 `by run --launcher` starts the program through another program, handing it the
 interpreter `by run`'s own discovery chose — the project's environment, as for a
 plain run — followed by the runner and its arguments:

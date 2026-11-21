@@ -216,10 +216,13 @@ fn set(
 /// re-resolve everything and report only what a newly loaded file, or code
 /// compiled again from one that was loaded, changed
 pub(crate) fn rebind(python: Python<'_>, loaded: &FileId) -> PyResult<Vec<Resolved>> {
-    let relevant = read()
-        .pending
-        .iter()
-        .any(|pending| pending.identity.as_ref() == Ok(loaded));
+    // a `.by` breakpoint is about the generated python behind it too, which a
+    // program that imports that python with python's own loader compiles under
+    // its own name
+    let relevant = read().pending.iter().any(|pending| {
+        pending.identity.as_ref() == Ok(loaded)
+            || crate::sources::generated_identity(&pending.request.file).as_ref() == Some(loaded)
+    });
 
     // django may have become importable with this file, and that changes the
     // answer for every template breakpoint in the set at once. it is a
@@ -517,7 +520,17 @@ fn resolve(
         }
     };
 
+    // a `.by` whose module ran as the generated python behind it, because
+    // python's own loader imported that python — a tree `by build` lays out,
+    // started through its `_by_launch.py` — has no code named after it. its
+    // breakpoint is a line of the generated python, through the table, and is
+    // reported as the `.by` line that line came from
     let units = code::units_for(python, identity)?;
+    if units.is_empty()
+        && let Some(bound) = through_the_generated_python(python, request, plan, armed)?
+    {
+        return Ok(bound);
+    }
     // a partial view of a file answers every question about it wrongly and
     // plausibly, so nothing is answered from one
     if !code::whole_file_seen(identity) {
@@ -554,6 +567,24 @@ fn resolve(
         return Ok(Binding::Unbound { reason: refused });
     }
 
+    let sites = arm_sites(python, units, line, plan, armed, &request.file);
+    Ok(Binding::Bound {
+        line,
+        sites,
+        evaluation: plan.evaluation(),
+    })
+}
+
+/// arm `plan` on `line` of every unit that holds it, and say where: the sites a
+/// binding reports, in a stable order
+fn arm_sites(
+    python: Python<'_>,
+    units: Vec<code::Unit>,
+    line: u32,
+    plan: &Arc<Plan>,
+    armed: &mut BTreeMap<usize, Armed>,
+    file: &std::path::Path,
+) -> Vec<Site> {
     let mut sites = Vec::new();
     for unit in units {
         let Some(&offset) = unit.lines.get(&line) else {
@@ -580,7 +611,7 @@ fn resolve(
         !sites.is_empty(),
         "line {line} was taken from the union of the line tables of the code \
          objects in `{}`, so at least one of them holds it",
-        request.file.display()
+        file.display()
     );
     sites.sort_by(|left, right| {
         (left.first_line, &left.qualname, left.offset).cmp(&(
@@ -589,12 +620,103 @@ fn resolve(
             right.offset,
         ))
     });
+    sites
+}
 
-    Ok(Binding::Bound {
-        line,
+/// the binding of a `.by` breakpoint in the generated python behind it, when that
+/// python is what the interpreter compiled and nothing is named after the `.by`
+///
+/// asked only of a file the interpreter has compiled nothing under: `by run`'s
+/// runner compiles each module as its `.by`, and that is bound as any file is.
+/// `None` when the file is not a `.by` of the installed tables, or the
+/// interpreter has not compiled the whole of the generated python yet. the rule a line moves
+/// by is the `.by`'s: the line asked for, or the next one the transpiler
+/// generated anything for, then its first generated line, then the next
+/// executable generated line that a `.by` line is behind — a line the
+/// transpiler wrote on its own is never one a breakpoint lands on — and the
+/// answer is the `.by` line that one came from
+fn through_the_generated_python(
+    python: Python<'_>,
+    request: &SourceBreakpoint,
+    plan: &Arc<Plan>,
+    armed: &mut BTreeMap<usize, Armed>,
+) -> PyResult<Option<Binding>> {
+    let Some(file) = request.file.to_str() else {
+        return Ok(None);
+    };
+    let Some(table) = crate::sources::staged_as(file) else {
+        return Ok(None);
+    };
+    let Ok(generated) = files::identify(&table.generated) else {
+        return Ok(None);
+    };
+    if !code::whole_file_seen(&generated) {
+        return Ok(None);
+    }
+    let units = code::units_for(python, &generated)?;
+
+    // the table's lines are only true of the `.by` it was transpiled from
+    if let Err(reason) = table.source_unchanged() {
+        return Ok(Some(Binding::Unbound {
+            reason: Unbound::Unmappable { reason },
+        }));
+    }
+    let target = match table.to_generated(request.line) {
+        Ok(target) => target,
+        Err(reason) => {
+            return Ok(Some(Binding::Unbound {
+                reason: Unbound::Unmappable { reason },
+            }));
+        }
+    };
+    let executable: BTreeSet<u32> = units
+        .iter()
+        .flat_map(|unit| unit.lines.keys())
+        .copied()
+        .collect();
+    let landing = executable
+        .range(target..)
+        .find_map(|&at| table.to_source(at).ok().map(|by| (at, by)));
+    let Some((line, by_line)) = landing else {
+        return Ok(Some(Binding::Unbound {
+            reason: Unbound::NoExecutableLine {
+                file: request.file.clone(),
+                requested: request.line,
+                last_executable: executable
+                    .iter()
+                    .rev()
+                    .find_map(|&at| table.to_source(at).ok()),
+            },
+        }));
+    };
+
+    let in_generated = SourceBreakpoint {
+        file: table.generated.clone(),
+        line: target,
+        ..request.clone()
+    };
+    if let Some(refused) = crossing(python, &in_generated, line, &executable, &units)? {
+        let refused = match refused {
+            Unbound::CrossesADefinition {
+                definition, into, ..
+            } => Unbound::CrossesADefinition {
+                file: request.file.clone(),
+                requested: request.line,
+                next: by_line,
+                definition,
+                into,
+            },
+            other => other,
+        };
+        return Ok(Some(Binding::Unbound { reason: refused }));
+    }
+
+    let sites = arm_sites(python, units, line, plan, armed, &table.generated);
+    Ok(Some(Binding::Bound {
+        line: by_line,
         sites,
         evaluation: plan.evaluation(),
-    })
+    }))
 }
 
 /// the refusal a move from the asked-for line to `line` earns, when it crosses a

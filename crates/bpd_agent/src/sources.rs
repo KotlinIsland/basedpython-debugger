@@ -224,6 +224,39 @@ pub(crate) fn staged_as(file: &str) -> Option<MappedFile> {
     staged_among(&installed(), Path::new(file)).cloned()
 }
 
+/// the filesystem's identity for the generated python behind a `.by`, when the
+/// installed tables have an entry for that `.by`
+///
+/// asked as a file is loaded, of each breakpoint set, so it reads the entries
+/// where they are rather than copying the tables, and answers a file that is
+/// not a `.by` without looking
+pub(crate) fn generated_identity(source: &Path) -> Option<FileId> {
+    if !source
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("by"))
+    {
+        return None;
+    }
+    let state = state();
+    if state.entries.is_empty() {
+        return None;
+    }
+    let exact = state
+        .entries
+        .iter()
+        .find(|entry| entry.file.source == source);
+    let entry = match exact {
+        Some(entry) => entry,
+        None => {
+            let identity = files::identify(source).ok()?;
+            state.entries.iter().find(|entry| {
+                files::identify(&entry.file.source).ok().as_ref() == Some(&identity)
+            })?
+        }
+    };
+    entry.identity.clone()
+}
+
 /// the build's tables as they are installed now
 pub(crate) fn installed() -> Vec<MappedFile> {
     state()
