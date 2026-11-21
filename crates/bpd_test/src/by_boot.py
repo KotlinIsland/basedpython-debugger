@@ -6,6 +6,49 @@
 import os
 import sys
 
+
+class _Native:
+    """The calls of the interpreter's own that by's code makes, taken as this loads, before the
+    program runs. A program can put its own in `os` and `_thread`, as gevent's and eventlet's
+    monkey patching do, which close a descriptor once a loop of theirs runs, or start a greenlet in
+    place of a thread: by's code waits on neither, and would never be woken."""
+
+    def __init__(self):
+        import _thread
+
+        native = __import__("nt" if os.name == "nt" else "posix")
+        for name in (
+            "close",
+            "execv",
+            "fstat",
+            "get_inheritable",
+            "kill",
+            "listdir",
+            "lstat",
+            "open",
+            "pipe",
+            "posix_spawn",
+            "putenv",
+            "read",
+            "set_inheritable",
+            "stat",
+            "sysconf",
+            "unsetenv",
+            "waitpid",
+            "waitstatus_to_exitcode",
+            "POSIX_SPAWN_CLOSE",
+            "POSIX_SPAWN_CLOSEFROM",
+            "POSIX_SPAWN_DUP2",
+            "POSIX_SPAWN_OPEN",
+        ):
+            if hasattr(native, name):
+                setattr(self, name, getattr(native, name))
+        self.start_new_thread = _thread.start_new_thread
+        self.allocate_lock = _thread.allocate_lock
+
+
+native = _Native()
+
 # the python the run's modules were transpiled for. a python older than it cannot run them, and
 # gets no import support
 _MIN_VERSION = (3, 13)
@@ -65,25 +108,29 @@ def privately(*names):
     return tuple(modules)
 
 
-# the modules the lock is taken with, imported the first time it is
+# the modules the lock is taken with, imported by the first `hold()`, which is before the program
+# runs: imported later, `privately` would change the `sys.path` and `sys.modules` the program is
+# using
 _LOCKING = None
+
+
+def _locking():
+    global _LOCKING
+    if _LOCKING is None:
+        _LOCKING = privately("ctypes", "ctypes.wintypes") if os.name == "nt" else privately("fcntl")
+    return _LOCKING
 
 
 def _lock_shared(fd):
     # the lock `by` takes on the file, which is `flock`'s, and `LockFileEx`'s over the whole file
     # on windows, where python has no call for one that is shared
-    global _LOCKING
     if os.name != "nt":
-        if _LOCKING is None:
-            _LOCKING = privately("fcntl")
-        (fcntl,) = _LOCKING
+        (fcntl,) = _locking()
         fcntl.flock(fd, fcntl.LOCK_SH)
         return
     import msvcrt
 
-    if _LOCKING is None:
-        _LOCKING = privately("ctypes", "ctypes.wintypes")
-    ctypes, _ = _LOCKING
+    ctypes, _ = _locking()
     wintypes = ctypes.wintypes
 
     class Overlapped(ctypes.Structure):
@@ -116,7 +163,7 @@ def _still_held():
     # can close it, as a daemon closing every descriptor it inherited does, and open another file
     # on the number it had
     try:
-        found = os.fstat(_HELD[0])
+        found = native.fstat(_HELD[0])
     except OSError:
         return False
     return (found.st_dev, found.st_ino) == _HELD[1]
@@ -129,42 +176,42 @@ def hold():
     the program started can outlive the program and the `by` that ran it, and holds it itself.
 
     Asked again, it takes the lock again when this python closed the descriptor it held it
-    through. A python that runs another program in its place, by `os.exec*`, hands it the
-    descriptor, which a python takes over (see `_exec_holding`), and no process it starts
-    inherits it."""
+    through. One that runs this python again in its place hands that one the descriptor (see
+    `execv`), and no other process inherits it."""
     global _HELD
     if _HELD is not None:
         if _still_held():
             return True
         _HELD = None
+    _locking()
     project = os.path.dirname(os.path.dirname(_RUN))
     lock = os.path.join(project, "locks", os.path.basename(_RUN))
     fd = _handed(lock)
     if fd is None:
         try:
-            fd = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
+            fd = native.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
         except OSError:
             return False
         try:
             _lock_shared(fd)
         except OSError:
-            os.close(fd)
+            native.close(fd)
             return False
     try:
-        opened = os.fstat(fd)
+        opened = native.fstat(fd)
     except OSError:
-        os.close(fd)
+        native.close(fd)
         return False
     if not os.path.isfile(os.path.join(_RUN, "_by_runner.py")):
-        os.close(fd)
+        native.close(fd)
         return False
     _HELD = (fd, (opened.st_dev, opened.st_ino))
-    _exec_holding()
+    _wrap_execv()
     return True
 
 
-# the environment variable through which a python that runs another program in its place hands it
-# the descriptor it holds the run directory's lock through, as `<descriptor>:<device>:<inode>`
+# the environment variable through which a python hands the python it runs again in its place the
+# descriptor it holds the run directory's lock through, as `<descriptor>:<device>:<inode>`
 _HANDED = "_BY_RUN_LOCK"
 
 
@@ -177,8 +224,8 @@ def _handed(lock):
         return None
     try:
         fd, device, inode = (int(part) for part in handed.split(":"))
-        found = os.fstat(fd)
-        expected = os.stat(lock)
+        found = native.fstat(fd)
+        expected = native.stat(lock)
     except (ValueError, OSError):
         return None
     if (found.st_dev, found.st_ino) != (device, inode) or (
@@ -186,46 +233,112 @@ def _handed(lock):
         expected.st_ino,
     ) != (device, inode):
         return None
-    os.set_inheritable(fd, False)
+    native.set_inheritable(fd, False)
     return fd
 
 
-_EXEC_HOLDING = False
+_WRAPPED = False
 
 
-def _exec_holding():
-    """Have `os.execv` and `os.execve`, through which each of `os.exec*` runs a program in this
-    python's place, hand that program the descriptor this python holds the run directory's lock
-    through, so a python it is holds the run directory from the moment this one ends: the
-    descriptor is inherited only across that exec, and the python takes it over, where one it
-    opened anew would be a second, and a gap before it took the lock would let the cache collect
-    the run directory. Nothing else inherits it, a program this python starts as a process of
-    its own among them, which takes the lock itself if it is a python of the program's."""
-    global _EXEC_HOLDING
-    if _EXEC_HOLDING:
-        return
-    _EXEC_HOLDING = True
-    execute = os.execve
+def _wrap_execv():
+    # `os.execv`, through which every `os.exec*` that is given no environment runs a program in
+    # this python's place, as `os` spells each of them on every python by supports
+    global _WRAPPED
+    if not _WRAPPED and os.name != "nt":
+        _WRAPPED = True
+        os.execv = execv
 
-    def execve(path, args, env):
-        if _HELD is None or not _still_held():
-            return execute(path, args, env)
+
+def execv(*args, **keywords):
+    """Hand the descriptor this python holds the run directory through to this python run again in
+    its place, so it holds the run directory from the moment this one ends: the descriptor is
+    inheritable across that exec alone, and the python takes it over, where one it opened anew
+    would be a second, and a gap before it took the lock would let the cache collect the run
+    directory.
+
+    The program run in its place is this python when the exec runs this interpreter with the
+    environment this process has, as `os.execv` and every `os.exec*` given no environment do, with
+    nothing in its command line or its environment that keeps it from importing the run's `boot`
+    (see `_imports_boot`). Any other program, or an environment the program gave an exec, which
+    nothing is added to, gets nothing: a python of the program started so takes the lock itself,
+    as one it starts as a process of its own does. An exec that fails takes the descriptor back.
+
+    It stands for `os.execv` as the interpreter has it: its signature, read through `__wrapped__`,
+    its name, which pickles as `os.execv`, a call it would refuse refused by it, and its errors.
+    On windows, an exec is a new process, and the lock the process that started it took is
+    released as it ends, whatever handles it passed on, so nothing is handed over there, and
+    `os.execv` is left as it is."""
+    if keywords or len(args) != 2:
+        return native.execv(*args, **keywords)
+    path, argv = args
+    handed = _handing(path, argv)
+    try:
+        return native.execv(path, argv)
+    finally:
+        if handed:
+            native.unsetenv(_HANDED)
+            if _still_held():
+                native.set_inheritable(_HELD[0], False)
+
+
+execv.__wrapped__ = native.execv
+execv.__module__ = "os"
+execv.__name__ = execv.__qualname__ = "execv"
+
+
+def _handing(path, argv):
+    # whether the exec of `path` with `argv` is handed the descriptor, which it then is
+    try:
+        if (
+            _HELD is None
+            or not _still_held()
+            or isinstance(path, int)
+            or not sys.executable
+            or not os.path.samefile(path, sys.executable)
+            or not _imports_boot(argv)
+        ):
+            return False
         fd, (device, inode) = _HELD
-        handed = dict(env)
-        handed[_HANDED] = "%d:%d:%d" % (fd, device, inode)
-        os.set_inheritable(fd, True)
-        try:
-            return execute(path, args, handed)
-        finally:
-            os.set_inheritable(fd, False)
+        native.putenv(_HANDED, "%d:%d:%d" % (fd, device, inode))
+        native.set_inheritable(fd, True)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
 
-    def execv(path, args):
-        return execve(path, args, os.environ)
 
-    execve.__doc__ = execute.__doc__
-    execv.__doc__ = os.execv.__doc__
-    os.execve = execve
-    os.execv = execv
+def _imports_boot(argv):
+    """Whether python started with the arguments `argv`, `argv[0]` its name, and this process's
+    environment imports the `sitecustomize` of this run's `boot`, as python reads its command line:
+    the options before what it runs, a script, `-c`, `-m` or `-`, in which `-E` and `-I` have it
+    ignore the `PYTHONPATH` that names `boot`, and `-S` keeps it from running `site`, which imports
+    a `sitecustomize`."""
+    python_path = os.environ.get("PYTHONPATH")
+    entries = python_path.split(os.pathsep) if python_path else []
+    if os.path.realpath(_BOOT) not in [os.path.realpath(entry or os.curdir) for entry in entries]:
+        return False
+    arguments = [os.fsdecode(argument) for argument in list(argv)[1:]]
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        if argument == "--" or argument == "-" or not argument.startswith("-"):
+            return True
+        if argument.startswith("--"):
+            # the one long option that takes a value takes the next argument when it holds none
+            if argument == "--check-hash-based-pycs":
+                index += 1
+            continue
+        for position, option in enumerate(argument[1:], 1):
+            if option in ("E", "I", "S"):
+                return False
+            if option in ("c", "m"):
+                return True
+            if option in ("W", "X"):
+                # its value, the rest of this argument, or the next
+                if position == len(argument) - 1:
+                    index += 1
+                break
+    return True
 
 
 def _load(name, path):
@@ -264,17 +377,37 @@ def _after_boot():
 
 def _chain(after):
     # the next `sitecustomize` on `sys.path` after this directory, `after`. one ahead of it would
-    # have been imported in place of this one, and has run already
+    # have been imported in place of this one, and has run already. then the first
+    # `usercustomize` of them, which python's `site` imports after the `sitecustomize` where the
+    # user's site directory is enabled, and which it found none of where it is a module root's,
+    # the module roots not being on `sys.path` yet
     import _frozen_importlib
     import _frozen_importlib_external
 
-    spec = _frozen_importlib_external.PathFinder.find_spec("sitecustomize", after)
-    if spec is None or spec.loader is None:
-        return
-    module = _frozen_importlib.module_from_spec(spec)
-    # what `import sitecustomize` gives from here on, as it would without this one
-    sys.modules["sitecustomize"] = module
-    spec.loader.exec_module(module)
+    for name in ("sitecustomize", "usercustomize"):
+        if name == "usercustomize" and (
+            name in sys.modules or not getattr(sys.modules.get("site"), "ENABLE_USER_SITE", False)
+        ):
+            continue
+        spec = _frozen_importlib_external.PathFinder.find_spec(name, after)
+        if spec is None or spec.loader is None:
+            continue
+        module = _frozen_importlib.module_from_spec(spec)
+        # what `import sitecustomize` gives from here on, as it would without this one
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+
+
+# set in the environment of the program's own python, which `by run` starts on its runner with this
+# directory at the head of its PYTHONPATH: the runner gives it the import support, and then runs the
+# next `sitecustomize` on its `sys.path` as this does in a python the program starts
+RUNNER = "_BY_RUNNER"
+
+
+def chain(after):
+    """Run the first `sitecustomize` of the directories `after`, and the first `usercustomize` where
+    python's `site` imports one, as python's `site` would have run them in place of this one."""
+    _chain(after)
 
 
 def boot():
@@ -283,6 +416,8 @@ def boot():
     if _BOOTED:
         return
     _BOOTED = True
+    if os.environ.get(RUNNER) is not None:
+        return
     after = _after_boot()
     try:
         if sys.version_info[:2] >= _MIN_VERSION:

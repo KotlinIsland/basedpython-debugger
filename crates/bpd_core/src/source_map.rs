@@ -1586,6 +1586,22 @@ mod tests {
         let refused = serde_json::from_str::<Retranspiled>(&newer)
             .expect_err("a field this bpd does not know is refused");
         assert!(refused.to_string().contains("later"), "{refused}");
+
+        // what `by retranspile` bc964b2f answers about anything but a module it
+        // transpiled — a directory, or a `.py` added since the run started — is
+        // not a transpile, and nothing compiles out of it: it is refused naming
+        // what it holds
+        for (answer, holds) in [
+            (
+                "{\"source\":\"app\",\"package\":true,\"tree\":\"src/app\"}",
+                "package",
+            ),
+            ("{\"source\":\"app/new.py\",\"laidOut\":true}", "laidOut"),
+        ] {
+            let refused = serde_json::from_str::<Retranspiled>(answer)
+                .expect_err("an answer that is not a transpile is refused");
+            assert!(refused.to_string().contains(holds), "{refused}");
+        }
     }
 
     #[test]

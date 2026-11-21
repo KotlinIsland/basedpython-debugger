@@ -6,9 +6,10 @@ _SCRIPT_NAMES = frozenset(globals())
 # every python a program starts imports this as it starts, and the program imports a module of
 # the standard library's as it would were there no runner: as the project's own where the checker
 # reads one of that name. so the runner imports nothing into `sys.modules` but the modules every
-# python has imported as it starts, the interpreter's own, which no file on `sys.path` can stand in
-# for, and `warnings`, through which python reports what compiling a module warns of, which the
-# runner moves to the `.by` (see `_by_code`). what else it needs it imports privately (see
+# python has imported as it starts, and the interpreter's own, which no file on `sys.path` can
+# stand in for. `warnings`, through which python reports what compiling a module warns of, which
+# the runner moves to the `.by`, it imports as the first module is compiled, and not where the
+# project has a module of that name (see `_by_code`). what else it needs it imports privately (see
 # `_privately`), or where it is needed, from the installation
 import _frozen_importlib as _bootstrap
 import _frozen_importlib_external as _bootstrap_external
@@ -16,12 +17,12 @@ import atexit
 import builtins
 import marshal
 import os
+import stat
 import sys
-import warnings
 
 
-# the installation's entries of `sys.path` once the project's directories are put ahead of them
-# (see `_add_module_roots`), and `None` before
+# the installation's entries of `sys.path` once the tree is put at its head (see
+# `_install_in_place`), and `None` before
 _INSTALLATION = None
 
 
@@ -105,7 +106,10 @@ def _sha256_maker():
 _SHA256 = _sha256_maker()
 
 
-from _by_project import BUILD_MANIFEST, BY, EXTENSIONS, EXTRA_PATHS, PACKAGES, ROOT, ROOTS, UNPARSED
+from _by_project import (
+    BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, MODULES, PACKAGES, ROOT, ROOTS,
+    RUNTIME_PACKAGES, TOP_LEVEL,
+)
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
 # index the sourcemap by realpath so symlinked temp dirs (e.g. /tmp on macOS)
@@ -118,7 +122,20 @@ def _by_key(path):
     """`path`, a `.by` or a directory of the project, as the runner looks it up: its directory's
     links resolved, and not its own. a `.by` that is a link to another is a module of its own, as
     a `.py` that is one is to python, found by its own name, and named by it."""
-    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    return os.path.join(_real_directory(os.path.dirname(path)), os.path.basename(path))
+
+
+# each directory `_real_directory` resolved, by the path it was asked for: a module looked up reads
+# its directory's links once, rather than once a component for each file asked of the directory.
+# `importlib.invalidate_caches()` forgets them, as it has python's finder forget what it read
+_REAL_DIRECTORIES = {}
+
+
+def _real_directory(directory):
+    real = _REAL_DIRECTORIES.get(directory)
+    if real is None:
+        real = _REAL_DIRECTORIES[directory] = os.path.realpath(directory)
+    return real
 
 
 # the .by files themselves, which a module compiled by `_by_code` names in its frames,
@@ -188,7 +205,7 @@ def _line_table(key):
 
 # the line of `_by_runtime.py`, as `by` writes it, each of the runtime's definitions starts
 # on, by the names it binds. `by run` fills it in
-_RUNTIME_LINES = {"Character":3119,"Optional":374,"_ByAbstract":45,"_ByAbstractData":136,"_ByClassValue":286,"_ByForwardName":1859,"_ByIntersection":3089,"_ByNotRecorded":1037,"_ByPickledClass":2834,"_ByProjection":1816,"_ByProtocol":202,"_ByTypeDefault":1030,"_ByTypedDict":273,"_ByTypedDictMeta":250,"_ByUnseen":1634,"_Interpolation":711,"_LazyFrom":2953,"_Template":719,"_TyExtMarker":3084,"_bind_type_params":828,"_by_absent":2652,"_by_abstract":39,"_by_alias":1181,"_by_arguments_ok":2405,"_by_bound_forward":1282,"_by_bound_through":2763,"_by_builtins":2922,"_by_callable_is_sub":2259,"_by_cell_is":1454,"_by_character_class":3104,"_by_class_call_is_sub":2276,"_by_class_has_members":2126,"_by_class_is_sub":2151,"_by_class_value":291,"_by_conform":1108,"_by_conformances":1106,"_by_conforms":1130,"_by_constructor_ways":2294,"_by_dataclass_class_cell":3296,"_by_dataclass_getstate":3268,"_by_dataclass_setstate":3273,"_by_dataclass_slots":3314,"_by_dataclass_slots_of":3280,"_by_declared_as":1374,"_by_default":410,"_by_discard":3135,"_by_elements_ok":2219,"_by_field_text":693,"_by_finite_members":1950,"_by_forward":1875,"_by_forward_ref_reduce":1870,"_by_forward_value":1883,"_by_generic_args":1407,"_by_generic_named":1015,"_by_graphemes":786,"_by_guarded_generic":543,"_by_has_ancestor":1975,"_by_holds_specialization":2860,"_by_il":2922,"_by_in":1852,"_by_instance_values":185,"_by_intersection_args":1933,"_by_is_bare_generic":2436,"_by_is_data_descriptor":180,"_by_is_never":1946,"_by_is_sub":2322,"_by_is_typed_dict":1971,"_by_isinstance":521,"_by_iu":2922,"_by_lit":1541,"_by_literal_args":1553,"_by_literal_members":1531,"_by_literals":1539,"_by_loop_bind":653,"_by_main_args":581,"_by_match_args":3232,"_by_match_attr":3253,"_by_match_key":3216,"_by_match_map":3210,"_by_match_miss":3186,"_by_match_rest":3223,"_by_match_self":3229,"_by_match_seq":3198,"_by_match_seq_types":3191,"_by_member_annotation":1517,"_by_member_ways":2011,"_by_mentions_not_recorded":1402,"_by_method_matches":2473,"_by_names_a_parameter":2772,"_by_newobj":2872,"_by_newobj_ex":2879,"_by_no_case_matched":3172,"_by_out":1849,"_by_param_mapping":1259,"_by_pattern_is":2611,"_by_pickled":2868,"_by_prefix":797,"_by_project":1828,"_by_projected_variance":2444,"_by_proto_missing":1515,"_by_protocol_attrs":2071,"_by_protocol_class_is":2570,"_by_protocol_is":2567,"_by_protocol_members":2088,"_by_protocol_own_attrs":223,"_by_raise":3164,"_by_raises":436,"_by_re":2602,"_by_rebuild_pickled":2853,"_by_rebuilt":1222,"_by_recorded_alias":1393,"_by_reduce_specialized":2884,"_by_registry":1091,"_by_runtime_classes":535,"_by_sealed_member":16,"_by_signature_ways":1743,"_by_specialization":1054,"_by_specialize":1307,"_by_specialized":1061,"_by_static_property":884,"_by_subscript":1044,"_by_subst":1190,"_by_suffix":801,"_by_sys":2922,"_by_template":764,"_by_thread":2923,"_by_told":1637,"_by_told_class":1642,"_by_told_defaults":1697,"_by_told_member_ways":2000,"_by_told_protocol_is":2060,"_by_told_registry":1614,"_by_told_row":1690,"_by_told_rows":1631,"_by_told_settle":1669,"_by_told_type":1704,"_by_told_variance":1783,"_by_told_ways":1727,"_by_tuple_args":2201,"_by_tuple_element":1275,"_by_tuple_is_sub":2248,"_by_tuple_parts":2179,"_by_tuple_value_is":1442,"_by_type_normal":1906,"_by_type_param_defaults":1165,"_by_type_params":1251,"_by_union_args":1939,"_by_unpacked":1241,"_by_value_is_sub":1959,"_by_variance":1584,"_by_variance_ok":2453,"_by_variance_registry":1569,"_by_variances":1582,"_by_way_fits":2045,"_by_witness":1140,"_by_witness_class":1146,"_by_witness_entry":1116,"_by_witness_get":1153,"_checked_cast":346,"_checked_cast_pred":358,"_force_unwrap":385,"_lazy_from":3069,"_lazy_from_value":3010,"_lazy_module":2926,"_parametric_is":1415,"_parametric_is_lenient":1498,"_soundness_aiter":312,"_soundness_aiter_p":2642,"_soundness_check":298,"_soundness_iter":307,"_soundness_iter_p":2637,"_soundness_once_bound":323,"_soundness_parametric":2622,"_specialize":2694,"_try_cast":354,"_try_cast_pred":364,"_type_argument":2782,"generic":913,"generic_class":2680,"generic_class_with_keywords":2689}
+_RUNTIME_LINES = {"Character":3138,"Optional":377,"_ByAbstract":45,"_ByAbstractData":136,"_ByClassValue":289,"_ByForwardName":1875,"_ByIntersection":3111,"_ByNotRecorded":1040,"_ByPickledClass":2850,"_ByProjection":1825,"_ByProtocol":202,"_ByTypeDefault":1033,"_ByTypedDict":276,"_ByTypedDictMeta":250,"_ByUnseen":1643,"_Interpolation":714,"_LazyFrom":2971,"_Template":722,"_TyExtMarker":3106,"_bind_type_params":831,"_by_absent":2668,"_by_abstract":39,"_by_alias":1183,"_by_arguments_ok":2421,"_by_bound_forward":1284,"_by_bound_through":2779,"_by_builtins":2938,"_by_callable_is_sub":2275,"_by_cell_is":1456,"_by_character_class":3126,"_by_class_call_is_sub":2292,"_by_class_has_members":2142,"_by_class_is_sub":2167,"_by_class_value":294,"_by_conform":1110,"_by_conformances":1108,"_by_conforms":1132,"_by_constructor_ways":2310,"_by_data":1543,"_by_dataclass_class_cell":3315,"_by_dataclass_getstate":3287,"_by_dataclass_setstate":3292,"_by_dataclass_slots":3333,"_by_dataclass_slots_of":3299,"_by_declared_as":1376,"_by_default":413,"_by_discard":3154,"_by_elements_ok":2235,"_by_field_text":696,"_by_finite_members":1966,"_by_forward":1891,"_by_forward_ref_reduce":1886,"_by_forward_value":1899,"_by_generic_args":1409,"_by_generic_named":1018,"_by_graphemes":789,"_by_guarded_generic":546,"_by_has_ancestor":1991,"_by_holds_specialization":2876,"_by_in":1868,"_by_instance_values":185,"_by_intersection_args":1949,"_by_is_bare_generic":2452,"_by_is_data_descriptor":180,"_by_is_never":1962,"_by_is_sub":2338,"_by_is_typed_dict":1987,"_by_isinstance":524,"_by_lit":1553,"_by_literal_args":1565,"_by_literal_members":1533,"_by_literals":1551,"_by_loop_bind":656,"_by_main_args":584,"_by_match_args":3251,"_by_match_attr":3272,"_by_match_key":3235,"_by_match_map":3229,"_by_match_miss":3205,"_by_match_rest":3242,"_by_match_self":3248,"_by_match_seq":3217,"_by_match_seq_types":3210,"_by_member_annotation":1519,"_by_member_ways":2027,"_by_mentions_not_recorded":1404,"_by_method_matches":2489,"_by_names_a_parameter":2788,"_by_newobj":2888,"_by_newobj_ex":2895,"_by_no_case_matched":3191,"_by_out":1865,"_by_param_mapping":1261,"_by_pattern_is":2625,"_by_pickled":2884,"_by_prefix":800,"_by_project":1834,"_by_projected_variance":2460,"_by_proto_missing":1517,"_by_protocol_attrs":2087,"_by_protocol_class_is":2586,"_by_protocol_is":2583,"_by_protocol_members":2104,"_by_protocol_own_attrs":223,"_by_raise":3183,"_by_raises":439,"_by_rebuild_pickled":2869,"_by_rebuilt":1224,"_by_recorded_alias":1395,"_by_reduce_specialized":2900,"_by_registry":1094,"_by_runtime_classes":538,"_by_sealed_member":16,"_by_signature_ways":1752,"_by_specialization":1057,"_by_specialize":1309,"_by_specialized":1064,"_by_static_property":887,"_by_subscript":1047,"_by_subst":1192,"_by_suffix":804,"_by_sys":2938,"_by_template":767,"_by_text":1539,"_by_thread":2939,"_by_told":1646,"_by_told_class":1651,"_by_told_defaults":1706,"_by_told_member_ways":2016,"_by_told_protocol_is":2076,"_by_told_registry":1624,"_by_told_row":1699,"_by_told_rows":1640,"_by_told_settle":1678,"_by_told_type":1713,"_by_told_variance":1792,"_by_told_ways":1736,"_by_tuple_args":2217,"_by_tuple_element":1277,"_by_tuple_is_sub":2264,"_by_tuple_parts":2195,"_by_tuple_value_is":1444,"_by_type_normal":1922,"_by_type_param_defaults":1167,"_by_type_params":1253,"_by_union_args":1955,"_by_unpacked":1243,"_by_value_is_sub":1975,"_by_variance":1594,"_by_variance_ok":2469,"_by_variance_registry":1581,"_by_way_fits":2061,"_by_witness":1142,"_by_witness_class":1148,"_by_witness_entry":1118,"_by_witness_get":1155,"_checked_cast":349,"_checked_cast_pred":361,"_force_unwrap":388,"_lazy_from":3089,"_lazy_from_value":3028,"_lazy_module":2942,"_parametric_is":1417,"_parametric_is_lenient":1500,"_soundness_aiter":315,"_soundness_aiter_p":2658,"_soundness_check":301,"_soundness_iter":310,"_soundness_iter_p":2653,"_soundness_once_bound":326,"_soundness_parametric":2638,"_specialize":2710,"_try_cast":357,"_try_cast_pred":367,"_type_argument":2798,"generic":916,"generic_class":2696,"generic_class_with_keywords":2705}
 # what a profile names the runtime's code by, which is no file: `<frozen runpy>` is python's
 # own name for code it holds rather than reads
 _RUNTIME_FILE = "<by runtime>"
@@ -210,7 +227,7 @@ _SESSION_INPUT = "<by-input-"
 _RUN_DIR = os.path.dirname(_RUNNER)
 # the names of the files of by's own python at the top of the run directory, this one among them.
 # `by run` fills it in
-_MACHINERY_FILES = ["_by_runner.py","_by_repl.py","_by_pytest.py","_by_coverage_plugin.py"]
+_MACHINERY_FILES = ["_by_runner.py","_by_repl.py","_by_pytest.py","_by_coverage_plugin.py","boot/_by_boot.py"]
 # those files, whose frames run the program and are never its own: a traceback and a profile
 # leave them out
 _MACHINERY = {os.path.realpath(os.path.join(_RUN_DIR, name)) for name in _MACHINERY_FILES}
@@ -229,12 +246,24 @@ _OWN_DISTRIBUTIONS = ["_by_pytest-0.dist-info"]
 _ROOT = os.path.realpath(ROOT)
 # the directories the checker reads as packages without an initializer
 _BY_PACKAGES = set(map(_by_key, PACKAGES))
+# every project directory a build lays out, the project root among them: a directory that is none
+# of these is one the build leaves out, which is no package of the program, but for a directory
+# made since the run started, which `by` answers the build would lay out (see `_laid_out_directory`)
+_LAID_OUT = set(map(os.path.realpath, DIRECTORIES))
+# every project file the build lays out as a module: a file in a laid out directory that is none of
+# these is one the build leaves out, which the program cannot import, but for a file added since
+# the run started, which `by` answers the build would lay out
+_MODULES = set(map(_by_key, MODULES))
+# the project directories a build writes its copy of the runtime in, whose `_by_runtime` the
+# program run in place imports as the one beside the runner
+_RUNTIME_PACKAGES = frozenset(map(os.path.realpath, RUNTIME_PACKAGES))
+_RUNTIME_MODULE = "_by_runtime"
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
 _BY_EXTENSIONS = {_by_key(by_path): built for by_path, built in EXTENSIONS.items()}
-# each module of the program whose source does not parse, which the run did not transpile, with the
-# digest of what it held and where the parser found the error
-_UNPARSED = {_by_key(by_path): error for by_path, error in UNPARSED.items()}
+# each module of the program saved since the run started with a source that does not parse, which
+# `by` answered so of, with the digest of what it held and where the parser found the error
+_UNPARSED = {}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -326,39 +355,43 @@ def _is_project_file(filename):
     return real.startswith(_ROOT + os.sep) and real not in _MACHINERY
 
 
-def _rewrite(frames, checked):
-    # drop what ran before the program's first frame. an input to a `by repl` session is the
-    # program's own as much as a module of the project is
+def _program_frames(filenames):
+    """Which of the frames named `filenames`, a traceback's from the outermost in, are the
+    program's, by their indices: none of those that ran before its first, which by's own started,
+    none of by's own, and none of python's import machinery that called by's loader."""
+    # an input to a `by repl` session is the program's own as much as a module of the project is
     first = next(
         (
-            i
-            for i, f in enumerate(frames)
-            if os.path.realpath(f.filename) in _BY_MAP
-            or _by_key(f.filename) in _BY_SOURCES
-            or _is_project_file(f.filename)
-            or f.filename.startswith(_SESSION_INPUT)
+            index
+            for index, filename in enumerate(filenames)
+            if os.path.realpath(filename) in _BY_MAP
+            or _by_key(filename) in _BY_SOURCES
+            or _is_project_file(filename)
+            or filename.startswith(_SESSION_INPUT)
         ),
-        None,
+        0,
     )
-    if first is not None:
-        frames = frames[first:]
+    kept = list(range(first, len(filenames)))
     # python leaves out of a traceback the frames of its import machinery that called its loader's
     # compile of a module, as it leaves out those that ran the module: a module of the program that
     # cannot be compiled, as one whose source does not parse, raised out of by's loader, is
     # reported as python reports a `.py` that cannot be, by the import that asked for it
-    loading = len(frames)
-    while loading > 0 and os.path.realpath(frames[loading - 1].filename) in _MACHINERY:
+    loading = len(kept)
+    while loading > 0 and os.path.realpath(filenames[kept[loading - 1]]) in _MACHINERY:
         loading -= 1
     importing = loading
-    while importing > 0 and frames[importing - 1].filename in _IMPORT_MACHINERY:
+    while importing > 0 and filenames[kept[importing - 1]] in _IMPORT_MACHINERY:
         importing -= 1
-    if loading < len(frames):
-        frames = frames[:importing] + frames[loading:]
+    kept = kept[:importing] + kept[loading:]
     # by's own frames are never the program's, whether or not one of the program's was told
     # apart above, as a hand-written `.py` run as `__main__` is not: above the program's frames
     # they are what started it, and below, what it called without knowing it, the loader the
     # runner puts on each `.by` module and the standard input `by repl` reads its lines through
-    frames = [f for f in frames if os.path.realpath(f.filename) not in _MACHINERY]
+    return [index for index in kept if os.path.realpath(filenames[index]) not in _MACHINERY]
+
+
+def _rewrite(frames, checked):
+    frames = [frames[index] for index in _program_frames([f.filename for f in frames])]
     out = []
     for f in frames:
         compiled_from = _BY_SOURCES.get(_by_key(f.filename))
@@ -394,12 +427,9 @@ def _rewrite(frames, checked):
 
 def _traceback():
     """`traceback`, which the runner formats an error with once it reports one: the module the
-    program imports under that name, as python's own excepthook imports it from python 3.13 on,
-    from the installation when the program has imported none."""
-    module = sys.modules.get("traceback")
-    if module is None:
-        module = _on_installation(lambda: __import__("traceback"))
-    return module
+    program imports under that name, imported as python's own excepthook imports it from python
+    3.13 on, which a thread of the program's can be running beside."""
+    return __import__("traceback")
 
 
 def _program_stack_type():
@@ -501,6 +531,17 @@ def runs_transpiled_code(tb):
 
 
 def _excepthook(etype, evalue, tb):
+    """Report an exception the program did not catch as python does, with the excepthook python
+    has: by's own frames, and those that ran before the program's first, left out of its
+    traceback and of each exception chained to it. A `.by` module's frames are already at its
+    lines. It reads no module of python's that python's own excepthook does not: `traceback`,
+    which it imports from python 3.13 on, as the program would, and none before.
+
+    A frame whose own location is not the one to report is the exception: one at the lines of a
+    `.by` saved over since, which no longer has them, and one at those of the generated python
+    of a `.by` saved since the run started, which stands for a `.by` line. Python's excepthook
+    can only print where a frame is, so a traceback with one of those is formatted by
+    `format_exception`, which imports `traceback` to do it."""
     # python prints the traceback once the program has ended, so printing it is not measured.
     # a profile cannot leave it out afterwards: `pstats` keeps one total for each caller of a
     # function, so the program's calls to a function the traceback calls too, and to what that
@@ -510,6 +551,13 @@ def _excepthook(etype, evalue, tb):
     if profiler is not None:
         profiler.disable()
     try:
+        tb = _trimmed(tb)
+        _trim_chained(evalue, {id(evalue)})
+        if evalue is not None:
+            evalue.__traceback__ = tb
+        if _located_as_run(evalue, tb, {}, {id(evalue)}):
+            sys.__excepthook__(etype, evalue, tb)
+            return
         try:
             text = format_exception(etype, evalue, tb)
         except Exception:
@@ -521,6 +569,57 @@ def _excepthook(etype, evalue, tb):
     finally:
         if profiler is not None:
             profiler.enable()
+
+
+def _located_as_run(error, tb, checked, seen):
+    # whether every frame of `tb`, and of each exception python reports with `error`, is where
+    # the program's traceback names it (see `_excepthook`)
+    while tb is not None:
+        filename = tb.tb_frame.f_code.co_filename
+        compiled_from = _BY_SOURCES.get(_by_key(filename))
+        if compiled_from is not None and not _still_current(compiled_from, filename, checked):
+            return False
+        if os.path.realpath(filename) in _BY_MAP:
+            return False
+        tb = tb.tb_next
+    for chained in (
+        getattr(error, "__cause__", None),
+        getattr(error, "__context__", None),
+        *(getattr(error, "exceptions", None) or ()),
+    ):
+        if isinstance(chained, BaseException) and id(chained) not in seen:
+            seen.add(id(chained))
+            if not _located_as_run(chained, chained.__traceback__, checked, seen):
+                return False
+    return True
+
+
+def _trimmed(tb):
+    # the traceback `tb` with only the program's frames (see `_program_frames`), relinked
+    entries = []
+    while tb is not None:
+        entries.append(tb)
+        tb = tb.tb_next
+    kept = [entries[index] for index in _program_frames([e.tb_frame.f_code.co_filename for e in entries])]
+    for entry, after in zip(kept, kept[1:]):
+        entry.tb_next = after
+    if kept:
+        kept[-1].tb_next = None
+    return kept[0] if kept else None
+
+
+def _trim_chained(error, seen):
+    # every exception python reports with `error`, its cause, the one it was raised while
+    # handling, and an exception group's, each with only the program's frames
+    for chained in (
+        getattr(error, "__cause__", None),
+        getattr(error, "__context__", None),
+        *(getattr(error, "exceptions", None) or ()),
+    ):
+        if isinstance(chained, BaseException) and id(chained) not in seen:
+            seen.add(id(chained))
+            chained.__traceback__ = _trimmed(chained.__traceback__)
+            _trim_chained(chained, seen)
 
 
 def _varint(out, value):
@@ -917,7 +1016,11 @@ def _by_code(origin, compile_source, filename):
     with open(origin, "rb") as handle:
         source = handle.read()
 
-    with warnings.catch_warnings(record=True) as caught:
+    warnings = _compiling_warnings()
+    # the project's own `warnings`, which python reports what compiling a module warns of through
+    # once the program imports it, is not imported before the program does: what compiling warns
+    # of is reported where python reports it then, at the transpile's lines
+    with warnings.catch_warnings(record=True) if warnings is not None else _no_warnings() as caught:
         try:
             code = compile_source(source, origin)
         except SyntaxError as error:
@@ -930,7 +1033,7 @@ def _by_code(origin, compile_source, filename):
                 raise
             text = _source_line(by_path, line) or None
             raise SyntaxError(error.msg, (by_path, line, None, text)) from None
-    for warning in caught:
+    for warning in caught or ():
         if warning.filename == origin:
             warnings.warn_explicit(
                 warning.message, warning.category, by_path, by_line(warning.lineno)
@@ -940,6 +1043,24 @@ def _by_code(origin, compile_source, filename):
                 warning.message, warning.category, warning.filename, warning.lineno
             )
     return _relined(code, by_path, by_line, width, by_span)
+
+
+def _compiling_warnings():
+    # the `warnings` the program has, or would have from the standard library, `None` where the
+    # project has a module of that name the program has not imported yet
+    warnings = sys.modules.get("warnings")
+    if warnings is None and "warnings" not in TOP_LEVEL:
+        import warnings
+    return warnings
+
+
+class _no_warnings:
+    # what catching nothing of what compiling warns of is, as `warnings.catch_warnings` is used
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc_info):
+        return False
 
 
 class _ByFinder:
@@ -1022,6 +1143,7 @@ def _tell_pkgutil(module):
     register = getattr(getattr(module, "iter_importer_modules", None), "register", None)
     if register is not None:
         register(_ByDirectoryFinder, _iter_by_directory_modules)
+        register(_ByProjectFinder, _iter_project_modules)
 
 
 # the types of loader that compile a module themselves, each with how it compiles one and
@@ -1061,6 +1183,10 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
     def get_code(self, fullname):
         held = _BOOT.hold()
         key = _current_key(self.path)
+        # a `.by` saved since the run started whose source no longer parses: python raises its
+        # `SyntaxError` as it imports or reloads a `.py` that does not
+        if _unparsed(self.path):
+            raise _syntax_error(self.path)
         compile_source = _in_place_compiler(fullname, self.path)
         try:
             code = _by_code(key, compile_source, self.path)
@@ -1190,12 +1316,19 @@ class _ByUnparsedLoader(_ByModuleLoader):
     `SyntaxError` the parser found in it, at its place in the `.by`."""
 
     def get_code(self, fullname):
-        error = _UNPARSED[_by_key(self.path)]
-        text = _source_line(self.path, error["line"]) or None
-        location = (self.path, error["line"], error["column"], text)
-        if sys.version_info >= (3, 10):
-            location += (error["end_line"], error["end_column"])
-        raise SyntaxError(error["message"], location)
+        raise _syntax_error(self.path)
+
+
+def _syntax_error(path):
+    # the exception python raises for the `.by` at `path`, whose source does not parse: a
+    # `SyntaxError`, or the `IndentationError` or `TabError` it is
+    error = _UNPARSED[_by_key(path)]
+    line = error["line"]
+    text = (_source_line(path, line) or None) if line is not None else None
+    location = (path, line, error["column"], text)
+    if sys.version_info >= (3, 10):
+        location += (error["end_line"], error["end_column"])
+    return getattr(builtins, error["class"])(error["message"], location)
 
 
 def _unparsed(path):
@@ -1280,6 +1413,7 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
     def invalidate_caches(self):
         # what was read of the directories below, as what python's finder read of its own
         _LISTINGS.clear()
+        _REAL_DIRECTORIES.clear()
         super().invalidate_caches()
 
     def find_spec(self, fullname, target=None):
@@ -1292,10 +1426,13 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         listed = self._path_cache
         # the map keeps it with its directory's links resolved, and `by` is asked about it as found
         found = os.path.join(real_package_dir, "__init__.by")
-        if (
+        # a `.by` the map has an entry for is one only while it is there: deleted or renamed since
+        # the run started, it is no module, as the built program would have none of it once built
+        # again
+        if os.path.isfile(found) and (
             _by_key(found) in _BY_SOURCES
             or _unparsed(found)
-            or (tail in listed and os.path.isfile(found) and _added(found))
+            or (tail in listed and (_added(found) or _unparsed(found)))
         ):
             return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
@@ -1306,23 +1443,141 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         ):
             return _directory_package_spec(fullname, package_dir)
         module = os.path.join(self._by_real, tail + ".by")
-        if module in _BY_SOURCES or _unparsed(module) or (tail + ".by" in listed and _added(module)):
+        if os.path.isfile(module) and (
+            module in _BY_SOURCES
+            or _unparsed(module)
+            or (tail + ".by" in listed and (_added(module) or _unparsed(module)))
+        ):
             return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
         return spec
 
 
-def _in_place_directories():
-    """The directories of the project a finder of the program run in place answers for: each
-    holding one of its `.by` modules, a package with an `__init__.by`, or a directory package.
-    python's own finder answers for every other."""
-    directories = set()
-    for by_path in _BY_SOURCES:
-        directory = os.path.dirname(by_path)
-        directories.add(directory)
-        if os.path.basename(by_path) == "__init__.by":
-            directories.add(os.path.dirname(directory))
-    directories.update(os.path.dirname(package) for package in _BY_PACKAGES)
-    return frozenset(directories)
+class _ByProjectFinder(_ByDirectoryFinder):
+    """The finder of a directory of the project a build lays out, which a program run in place
+    imports from as python imports from the same directory of the build's mirror of the project: a
+    module, a package and a portion of a namespace package the build leaves out, which the built
+    program cannot import, is not found, and a package the build writes its copy of the runtime in
+    has the one beside the runner as its `_by_runtime`. A `.by` module, and a directory a `.by`
+    makes a package, added since the run started, is found as `by` answers it is a module of the
+    program (see `_added`)."""
+
+    def find_spec(self, fullname, target=None):
+        tail = fullname.rpartition(".")[2]
+        spec = super().find_spec(fullname, target)
+        if spec is not None and spec.loader is None:
+            # a portion of a namespace package, which is one only where the build lays it out
+            portions = [
+                path
+                for path in spec.submodule_search_locations or ()
+                if _laid_out_directory(_real_directory(path))
+            ]
+            if not portions:
+                return None
+            spec.submodule_search_locations = portions
+            return spec
+        if spec is not None and spec.submodule_search_locations is not None:
+            found = _real_directory(spec.submodule_search_locations[0])
+            if found in _LAID_OUT or _added_package_spec(found, spec):
+                _LAID_OUT.add(found)
+                return spec
+            return None
+        if spec is not None and _laid_out(spec.origin):
+            return spec
+        if tail == _RUNTIME_MODULE and self._by_real in _RUNTIME_PACKAGES:
+            # the build's copy of the runtime in this package, which is the one beside the runner
+            return _bootstrap_external.spec_from_file_location(
+                fullname, os.path.join(_RUN_DIR, _RUNTIME_MODULE + ".py")
+            )
+        return None
+
+    def iter_modules(self, prefix=""):
+        return _iter_project_modules(self, prefix)
+
+
+def _laid_out_directory(directory):
+    # whether the project directory `directory` is one the build lays out: one of `DIRECTORIES`, or
+    # one made since the run started below one of them that `by` answers the build lays out
+    if directory in _LAID_OUT:
+        return True
+    if os.path.dirname(directory) not in _LAID_OUT or _placed(directory) is None:
+        return False
+    _LAID_OUT.add(directory)
+    return True
+
+
+def _added_package_spec(directory, spec):
+    # whether `spec`, of a package in `directory`, which no laid out directory is, is one a `.by`
+    # added since the run started makes: its initializer a `.by` `by` answered is a module of
+    # the program, or a directory `by` answered is a package without one
+    initializer = spec.origin or ""
+    return (os.path.basename(initializer) == "__init__.by" and _laid_out(initializer)) or (
+        directory in _BY_PACKAGES
+    )
+
+
+def _laid_out(path):
+    # whether the module file at `path`, of a laid out project directory, is one the build lays
+    # out: one of `MODULES`, a `.by` added since the run started that `by` answered is
+    # one, or another file added since that `by` answers the build would lay out
+    key = _by_key(path or "")
+    if key in _MODULES or key in _BY_SOURCES or _unparsed(path or ""):
+        return True
+    if key.endswith(".by") or not os.path.isfile(key):
+        return False
+    return _placed(key) is not None
+
+
+# what `by` answered of each path asked whether the build would lay it out, with the modification
+# time it had then: its path below the project root for a directory, `""` for a file the build
+# lays out as a module, and `None` for neither
+_PLACED = {}
+
+
+def _placed(path):
+    """Whether a build would lay `path` out, a directory or a module file of the project made since
+    the run started, as `by` answers it: its path below the project root for a directory, `""` for
+    a file it lays out as a module, and `None` where it lays none of it out. Asked again once the
+    path has changed."""
+    try:
+        modified = os.stat(path).st_mtime
+    except OSError:
+        return None
+    known = _PLACED.get(path)
+    if known is not None and known[0] == modified:
+        return known[1]
+    placed = None
+    try:
+        result = _run_by(["retranspile", _RUN_DIR, path])
+    except OSError:
+        pass
+    else:
+        answers, _ = _retranspile_answers(result, 1)
+        answer = answers[0] if answers else None
+        if answer is not None and "tree" in answer:
+            placed = answer["tree"]
+        elif answer is not None and answer.get("laidOut") is True:
+            placed = ""
+    _PLACED[path] = (modified, placed)
+    if placed == "":
+        _MODULES.add(path)
+    return placed
+
+
+def _iter_project_modules(importer, prefix=""):
+    """What `pkgutil.iter_modules` lists of a laid out directory of the project a program run in
+    place imports from: the modules and packages its finder finds, as python lists a directory's,
+    and the build's copy of the runtime where it writes one."""
+    listed = set()
+    found = []
+    for name, is_package in _iter_by_directory_modules(importer, ""):
+        listed.add(name)
+        spec = importer.find_spec(name)
+        if spec is not None and spec.loader is not None:
+            found.append((name, is_package))
+    if importer._by_real in _RUNTIME_PACKAGES and _RUNTIME_MODULE not in listed:
+        found.append((_RUNTIME_MODULE, False))
+    for name, is_package in sorted(found):
+        yield prefix + name, is_package
 
 
 class _ByScriptFinder:
@@ -1341,7 +1596,10 @@ class _ByScriptFinder:
     def __init__(self, path, real):
         self.path = path
         directory = os.path.dirname(path)
-        self._by_directory = _ByDirectoryFinder(directory, os.path.dirname(real))
+        finder = (
+            _ByProjectFinder if os.path.realpath(directory) in _LAID_OUT else _ByDirectoryFinder
+        )
+        self._by_directory = finder(directory, os.path.dirname(real))
 
     def find_spec(self, fullname, target=None):
         if fullname == "__main__":
@@ -1352,6 +1610,8 @@ class _ByScriptFinder:
         self._by_directory.invalidate_caches()
 
     def iter_modules(self, prefix=""):
+        if isinstance(self._by_directory, _ByProjectFinder):
+            return _iter_project_modules(self._by_directory, prefix)
         return _iter_by_directory_modules(self._by_directory, prefix)
 
 
@@ -1413,40 +1673,25 @@ def _iter_by_directory_modules(importer, prefix=""):
         yield prefix + module, is_package
 
 
-def _install_finders(installation):
-    """Find the `.by` modules of a program run in place: a path hook in front of python's for each
-    of the project's directories holding one, and every directory in its extra paths and module
-    roots, where one can be added while the program runs, but those of `installation`, the
-    environment's entries of `sys.path` (see `_add_module_roots`), and for each `.by` run as a
-    script by its path, and `pkgutil`'s listing of them."""
-    directories = _in_place_directories()
-    roots = [os.path.join(os.path.realpath(root), "") for root in (*EXTRA_PATHS, *ROOTS)]
-    # the environment the program runs in can be in the project, a virtual environment kept beside
-    # its sources, and the project in the environment, checked out into its `src`: what python
-    # finds on the installation's entries is the environment's, and no module of the project's
-    environment = {os.path.join(os.path.realpath(entry or os.curdir), "") for entry in installation}
-
-    def answers_for(real):
-        if real in directories:
-            return True
-        within = os.path.join(real, "")
-        return any(within.startswith(root) for root in roots) and not any(
-            within.startswith(prefix) for prefix in environment
-        )
+def _install_finders():
+    """Find the modules of a program run in place as a build's mirror of the project holds them: a
+    path hook in front of python's that serves each project directory the build lays out (see
+    `_ByProjectFinder`), wherever `sys.path` holds it, and each `.by` run as a script by its path,
+    and `pkgutil`'s listing of them."""
 
     def finder(path):
         real = os.path.realpath(path or os.getcwd())
-        if os.path.isdir(real) and answers_for(real):
-            return _ByDirectoryFinder(path, real)
+        if os.path.isdir(real) and _laid_out_directory(real):
+            return _ByProjectFinder(path, real)
         key = _by_key(path or os.getcwd())
         if key in _BY_SOURCES:
             return _ByScriptFinder(path, key)
         raise ImportError("no basedpython module is in " + repr(path))
 
     sys.path_hooks.insert(0, finder)
-    # a finder python already made for a directory of the project, before there was the hook
+    # a finder python already made for a laid out directory, before there was the hook
     for entry in list(sys.path_importer_cache):
-        if isinstance(entry, str) and answers_for(os.path.realpath(entry or os.getcwd())):
+        if isinstance(entry, str) and os.path.realpath(entry or os.getcwd()) in _LAID_OUT:
             del sys.path_importer_cache[entry]
     # a `pkgutil` imported already, by what python ran as it started, is told now, and one imported
     # later as it is (see `_ByFinder`)
@@ -1454,77 +1699,67 @@ def _install_finders(installation):
         _tell_pkgutil(sys.modules["pkgutil"])
 
 
-def _install_in_place(search_path):
-    """Run the program in place: with `search_path`, the project's own directories, at the head
-    of `sys.path` where python put this file's, the project's extra paths and module roots where
-    the checker reads them (see `_add_module_roots`), and its `.by` modules found in them, by it
-    and by every python it starts.
+def _install_in_place(head):
+    """Run the program in place: with `head`, the directory python puts at the head of `sys.path`
+    for how the program starts, there where python put this file's, the project's search paths
+    where `by check` reads them, and its modules found as the build's mirror of the project holds
+    them, by it and by every python it starts (see `_install_finders`).
 
-    A python the program starts gets the import support through the `sitecustomize` in the run
-    directory's `boot`, which is at the head of its `PYTHONPATH`, and the extra paths and module
-    roots where the program has them, after what python puts at the head of its `sys.path` for how
-    it was started. A python started with `-E`, `-I` or `-S`, or with an environment that leaves
-    `PYTHONPATH` out, runs no `sitecustomize` of the run's, and gets nothing of the program's."""
+    The search paths are the extra paths of the project's configuration, the entries of the
+    `PYTHONPATH` the program was started with, and the module roots, in that order, after the
+    head and ahead of the standard library and the installed packages: a python the program starts
+    is given them through its `PYTHONPATH`, as the built program's launcher gives them, behind the
+    `boot` directory of the run, whose `sitecustomize` gives it the import support. A python started
+    with `-E`, `-I` or `-S` reads no `PYTHONPATH`, and gets nothing of the program's, as one the
+    built program starts so gets nothing of the project.
+
+    `by run` starts this python with that `boot` directory at the head of its `PYTHONPATH`, so
+    python's `site` runs the run's `sitecustomize` and no other, and once the import support is in
+    place this runs the next `sitecustomize` on `sys.path`, the project's where a module root holds
+    one, as the run's `sitecustomize` runs it in a python the program starts."""
     # the directory holding this file, which python put first, holds none of the program's
     if sys.path and os.path.realpath(sys.path[0] or os.getcwd()) == _RUN_DIR:
         sys.path_importer_cache.pop(sys.path.pop(0), None)
-    sys.path[0:0] = search_path
-    installation = _add_module_roots(len(search_path))
-    inherited = os.environ.get("PYTHONPATH")
-    os.environ["PYTHONPATH"] = os.pathsep.join(
-        [os.path.join(_RUN_DIR, "boot"), *([inherited] if inherited else [])]
-    )
-    _install_finders(installation)
-
-
-def _add_module_roots(head):
-    """Put the project's extra paths and module roots where the checker reads them, which are the
-    directories of the project it reads ahead of the standard library: after the `head` entries
-    at the head of `sys.path`, the extra paths ahead of the `PYTHONPATH`'s entries and the module
-    roots after them, each ahead of the installation's entries, the standard library and then the
-    environment's installed packages. One `sys.path` holds ahead of the installation's entries
-    stays where it is, and one python put among them, as an editable install's `.pth` file puts a
-    module root among the installed packages, is moved. So every process of the program imports
-    a module of the project where the checker reads it, from wherever it runs, one named as a
-    module of the standard library's among them.
-
-    The installation's entries are returned, but for those moved: the environment's, which python
-    put there, and the checker reads where python reads them, a virtual environment's kept in the
-    project among them."""
-    start = _BOOT.installation_start(head)
-    real = [os.path.realpath(entry or os.getcwd()) for entry in sys.path]
-    ahead = set(real[:start])
-    own = {path: os.path.realpath(path) for path in (*EXTRA_PATHS, *ROOTS)}
-
-    def missing(paths):
-        added = []
-        for path in paths:
-            if own[path] not in ahead:
-                ahead.add(own[path])
-                added.append(path)
-        return added
-
-    extra = missing(EXTRA_PATHS)
-    roots = missing(ROOTS)
-    moved = set(own.values())
-    installation = [
-        entry for entry, found in zip(sys.path[start:], real[start:]) if found not in moved
+    # under `-P` or `PYTHONSAFEPATH` python puts no directory at the head of `sys.path`
+    if getattr(sys.flags, "safe_path", False):
+        head = []
+    boot = os.path.join(_RUN_DIR, "boot")
+    given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
+    given = [entry for entry in given.split(os.pathsep) if entry]
+    # python put the entries of `PYTHONPATH` next, the run's `boot` and then the program's own, and
+    # then the installation's
+    rest = sys.path[len(given) :]
+    inherited = [
+        entry for entry in given if os.path.realpath(entry or os.getcwd()) != os.path.realpath(boot)
     ]
-    sys.path[:] = [*sys.path[:head], *extra, *sys.path[head:start], *roots, *installation]
+    os.environ.pop(_BOOT.RUNNER, None)
+    path = list(head)
+    seen = set(os.path.realpath(entry or os.getcwd()) for entry in path)
+    for entry in [*EXTRA_PATHS, *inherited, *ROOTS]:
+        real = os.path.realpath(entry or os.getcwd())
+        if real not in seen:
+            seen.add(real)
+            path.append(entry)
+    sys.path[:] = path + rest
+    os.environ["PYTHONPATH"] = os.pathsep.join([boot, *EXTRA_PATHS, *inherited, *ROOTS])
     global _INSTALLATION
-    _INSTALLATION = installation
-    return installation
+    _INSTALLATION = sys.path[_BOOT.installation_start(len(head)) :]
+    _install_finders()
+    # as python's `site` would have searched them, the head not being there yet
+    _BOOT.chain([*EXTRA_PATHS, *inherited, *ROOTS, *rest])
 
 
 def install_in_child():
     """Give a python the program run in place starts its import support, as `_install_in_place`
     gives the program's own: `_by_boot` calls this as python starts, before the python runs what it
     was started for. by's own modules, which the program's import, are found as they are in the
-    program, and nothing else of it changes: its `sys.path` is python's but for the extra paths and
-    module roots, and an exception it does not catch is reported by python, which names a `.by`
-    module's frames at its lines already."""
+    program, and nothing else of it changes: its `sys.path` is python's, which holds the project's
+    search paths where its `PYTHONPATH` puts them, and an exception it does not catch is reported by
+    python, which names a `.by` module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
-    _install_finders(_add_module_roots(_BOOT.HEAD))
+    global _INSTALLATION
+    _INSTALLATION = sys.path[_BOOT.installation_start() :]
+    _install_finders()
 
 
 # each `.by` and the digest of what it held that `by` could not transpile, with why: said once for
@@ -1535,7 +1770,10 @@ _SAID = set()
 
 
 def _held(by_path):
-    # the digest of what the file at `by_path` holds, `None` for one that cannot be read
+    # the digest of what the file at `by_path` holds, `None` for one that cannot be read, or on an
+    # installation with no sha-256, where no digest matches either
+    if _SHA256 is None:
+        return None
     try:
         with open(by_path, "rb") as handle:
             return _SHA256(handle.read()).hexdigest()
@@ -1574,13 +1812,20 @@ def _retranspiled(by_path, key):
     autoreloader starts one for each save, loads each of them in turn."""
     real = _by_key(by_path)
     attempt = (real, _held(by_path))
+    if _unparsed(by_path):
+        return key
     if attempt not in _UNTRANSPILABLE:
         # each named to `by` as the module was found, which a link out of the project can make
         # another path than the one it is kept under here
         asked, named = [attempt], [by_path]
         if key is not None:
             for other, other_key in list(_BY_SOURCES.items()):
-                if other == real or other_key in _STALE or _matches(other_key, other):
+                if (
+                    other == real
+                    or other_key in _STALE
+                    or _matches(other_key, other)
+                    or _unparsed(other)
+                ):
                     continue
                 saved = (other, _held(other))
                 if saved not in _UNTRANSPILABLE:
@@ -1590,6 +1835,9 @@ def _retranspiled(by_path, key):
         new = _BY_SOURCES.get(real)
         if new is not None and new != key:
             return new
+        # one whose source does not parse raises its `SyntaxError` as it is imported
+        if _unparsed(by_path):
+            return key
     failure = _UNTRANSPILABLE.get(attempt, "")
     if key is not None:
         _STALE.add(key)
@@ -1621,6 +1869,13 @@ def _ask_by(asked, paths):
         answers, failure = _retranspile_answers(result, len(paths))
     for index, attempt in enumerate(asked):
         answer = answers[index] if answers is not None else None
+        if answer is not None and "unparsed" in answer:
+            _UNPARSED[attempt[0]] = answer["unparsed"]
+            # why, should the file be saved again before it is imported
+            _UNTRANSPILABLE[attempt] = (
+                f"{answer['unparsed']['class']}: {answer['unparsed']['message']}"
+            )
+            continue
         if answer is not None and "key" in answer:
             new = answer["key"]
             SOURCEMAP[new] = (answer["byPath"], answer["lines"])
@@ -1709,20 +1964,22 @@ def _listing(directory):
     files = []
     directories = []
     try:
-        entries = list(os.scandir(directory))
+        names = _BOOT.native.listdir(directory)
     except OSError:
-        entries = []
-    if any(entry.name == BUILD_MANIFEST for entry in entries):
-        entries = []
-    for entry in entries:
+        names = []
+    if BUILD_MANIFEST in names:
+        names = []
+    # a name with a dot in it is a module's only with one of basedpython's suffixes, and a
+    # directory's never: only those are looked at, of what can be a directory of python's modules
+    for name in [name for name in names if "." not in name or name.endswith((".by", ".byi"))]:
+        path = os.path.join(directory, name)
+        stem, dot, _ = name.rpartition(".")
         try:
-            if entry.is_dir(follow_symlinks=False):
-                if entry.name.isidentifier():
-                    directories.append(entry.path)
-                continue
-            stem, dot, suffix = entry.name.rpartition(".")
-            if dot and suffix in ("by", "byi") and stem.isidentifier() and entry.is_file():
-                files.append(entry.path)
+            if dot:
+                if stem.isidentifier() and os.path.isfile(path):
+                    files.append(path)
+            elif name.isidentifier() and stat.S_ISDIR(_BOOT.native.lstat(path).st_mode):
+                directories.append(path)
         except OSError:
             continue
     _LISTINGS[directory] = (modified, tuple(files), tuple(directories))
@@ -1739,7 +1996,8 @@ def _retranspile_answers(result, count):
         if None not in answers:
             return answers, None
     stderr = stderr.decode("utf-8", "replace").strip()
-    return None, f"`{BY} retranspile` exited {returncode}: {stderr}"
+    ended = "with no status this python could read" if returncode is None else returncode
+    return None, f"`{BY} retranspile` exited {ended}: {stderr}"
 
 
 class _JsonDocument:
@@ -1776,83 +2034,172 @@ def _to_json(value):
 
 def _run_by(arguments):
     """Run `BY` with `arguments`, its standard input empty, and wait for it to end: its exit
-    status and what it wrote to its standard output and standard error.
+    status, `None` when this python cannot read it, and what it wrote to its standard output and
+    standard error.
 
     It is spawned with the calls `subprocess` spawns a program with, without `subprocess`, which
     imports `threading`, `signal`, `locale` and the rest, whose copies a program run in place would
-    otherwise hold two of, or have imported for it in place of its own. What it writes to standard
-    error is read on a thread of its own as what it writes to standard output is read, so neither
-    pipe fills while the other is waited on."""
-    import _thread
-
-    read_out, write_out = os.pipe()
-    read_err, write_err = os.pipe()
+    otherwise hold two of, or have imported for it in place of its own, and through the
+    interpreter's own calls (see `_by_boot.native`) rather than what the program has put in `os`
+    and `_thread`. It inherits no descriptor but its standard ones, as `subprocess` closes the rest.
+    What it writes to standard error is read on a thread of its own as what it writes to standard
+    output is read, so neither pipe fills while the other is waited on."""
+    native = _BOOT.native
+    read_out, write_out = native.pipe()
     try:
-        if os.name == "nt":
-            child = _spawn_windows([BY, *arguments], write_out, write_err)
-        else:
-            child = os.posix_spawn(
-                BY,
-                [BY, *arguments],
-                os.environ,
-                file_actions=[
-                    (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
-                    (os.POSIX_SPAWN_DUP2, write_out, 1),
-                    (os.POSIX_SPAWN_DUP2, write_err, 2),
-                ],
-            )
+        read_err, write_err = native.pipe()
     except BaseException:
-        os.close(read_out)
-        os.close(read_err)
+        native.close(read_out)
+        native.close(write_out)
+        raise
+    try:
+        child = _spawn([BY, *arguments], write_out, write_err)
+    except BaseException:
+        native.close(read_out)
+        native.close(read_err)
         raise
     finally:
-        os.close(write_out)
-        os.close(write_err)
+        native.close(write_out)
+        native.close(write_err)
     errors = []
-    read = _thread.allocate_lock()
+    read = native.allocate_lock()
     read.acquire()
 
     def read_errors():
         try:
             errors.append(_read_all(read_err))
         finally:
+            native.close(read_err)
             read.release()
 
-    _thread.start_new_thread(read_errors, ())
     try:
-        out = _read_all(read_out)
-    finally:
+        try:
+            native.start_new_thread(read_errors, ())
+        except BaseException:
+            native.close(read_err)
+            native.close(read_out)
+            raise
+        try:
+            out = _read_all(read_out)
+        finally:
+            native.close(read_out)
         read.acquire()
-        os.close(read_out)
-        os.close(read_err)
+    except BaseException:
+        # as `subprocess.run` does, on whatever interrupted it
+        _end(child)
+        _waited(child)
+        raise
+    return _waited(child), out, errors[0] if errors else b""
+
+
+def _spawn(arguments, write_out, write_err):
+    # `arguments` started, its standard output and standard error the pipes `write_out` and
+    # `write_err`, and its standard input empty, as `_run_by` starts `by`: its process id, or on
+    # windows its handle
+    if os.name == "nt":
+        return _spawn_windows(arguments, write_out, write_err)
+    import errno
+
+    native = _BOOT.native
+    standard = [
+        (native.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (native.POSIX_SPAWN_DUP2, write_out, 1),
+        (native.POSIX_SPAWN_DUP2, write_err, 2),
+    ]
+    # the environment this process has, `os.putenv`'s among it, as `subprocess` passes it on,
+    # which `posix_spawn` takes from python 3.13 on, and before it the program's `os.environ`
+    environment = None if sys.version_info >= (3, 13) else os.environ
+    # every descriptor past the standard ones closed in the program started, as `subprocess` closes
+    # them: in one action where python has it, and otherwise each the program would inherit
+    if hasattr(native, "POSIX_SPAWN_CLOSEFROM"):
+        return native.posix_spawn(
+            arguments[0],
+            arguments,
+            environment,
+            file_actions=[*standard, (native.POSIX_SPAWN_CLOSEFROM, 3)],
+        )
+    listed = None
+    while True:
+        closing = _inheritable_descriptors()
+        try:
+            return native.posix_spawn(
+                arguments[0],
+                arguments,
+                environment,
+                file_actions=[*standard, *((native.POSIX_SPAWN_CLOSE, fd) for fd in closing)],
+            )
+        except OSError as error:
+            # one of them was closed after they were listed, by another of the program's threads
+            # or a signal's handler, which `posix_spawn` refuses to close again: listed anew, until
+            # the listing is one it refused already, which listing again cannot change
+            if error.errno != errno.EBADF or closing == listed:
+                raise
+            listed = closing
+
+
+def _inheritable_descriptors():
+    # the descriptors past the standard ones that a program this process starts would inherit,
+    # which `subprocess` closes in it: those `/dev/fd` lists, or every one there can be where it
+    # lists none, as many as `subprocess` takes there can be where the system does not say
+    native = _BOOT.native
+    try:
+        found = [int(name) for name in native.listdir("/dev/fd") if name.isdigit()]
+    except OSError:
+        try:
+            most = native.sysconf("SC_OPEN_MAX")
+        except (OSError, ValueError):
+            most = -1
+        found = range(3, most if most > 0 else 256)
+    inheritable = []
+    for fd in found:
+        if fd < 3:
+            continue
+        try:
+            if native.get_inheritable(fd):
+                inheritable.append(fd)
+        except OSError:
+            continue
+    return inheritable
+
+
+def _end(child):
+    # end the process `_spawn` started, which may have ended already
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.TerminateProcess(child, 1)
+        else:
+            import _signal
+
+            _BOOT.native.kill(child, _signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _waited(child):
+    # the exit status of the process `_spawn` started once it has ended, `None` when this python
+    # cannot read it: another reaped it, as a handler of `SIGCHLD` can
     if os.name == "nt":
         import _winapi
 
-        _winapi.WaitForSingleObject(child, _winapi.INFINITE)
-        status = _winapi.GetExitCodeProcess(child)
-        _winapi.CloseHandle(child)
-    else:
-        status = os.waitstatus_to_exitcode(_waited(child))
-    return status, out, errors[0] if errors else b""
-
-
-def _waited(pid):
-    # the wait status of the process `pid` once it has ended, waited for through the signals that
-    # interrupt the wait
-    while True:
         try:
-            return os.waitpid(pid, 0)[1]
-        except ChildProcessError:
-            return 0
-        except InterruptedError:
-            continue
+            _winapi.WaitForSingleObject(child, _winapi.INFINITE)
+            return _winapi.GetExitCodeProcess(child)
+        finally:
+            _winapi.CloseHandle(child)
+    native = _BOOT.native
+    try:
+        return native.waitstatus_to_exitcode(native.waitpid(child, 0)[1])
+    except ChildProcessError:
+        return None
 
 
 def _read_all(fd):
     # what the pipe `fd` holds until its writers close it
     chunks = []
     while True:
-        chunk = os.read(fd, 65536)
+        chunk = _BOOT.native.read(fd, 65536)
         if not chunk:
             return b"".join(chunks)
         chunks.append(chunk)
@@ -1861,26 +2208,26 @@ def _read_all(fd):
 def _spawn_windows(arguments, write_out, write_err):
     """Start `arguments` on windows as `subprocess` does, its standard output and standard error
     the pipes `write_out` and `write_err` and its standard input empty, and the handle of the
-    process."""
+    process. It inherits those three handles, and no other."""
     import _winapi
     import msvcrt
 
+    native = _BOOT.native
     process = _winapi.GetCurrentProcess()
-
-    def inheritable(fd):
-        return _winapi.DuplicateHandle(
-            process, msvcrt.get_osfhandle(fd), process, 0, 1, _winapi.DUPLICATE_SAME_ACCESS
-        )
-
-    empty = os.open(os.devnull, os.O_RDONLY)
+    handles = []
     try:
-        handles = [inheritable(empty), inheritable(write_out), inheritable(write_err)]
-    finally:
-        os.close(empty)
-    startup = _StartupInfo(*handles)
-    try:
+        empty = native.open(os.devnull, os.O_RDONLY)
+        try:
+            for fd in (empty, write_out, write_err):
+                handles.append(
+                    _winapi.DuplicateHandle(
+                        process, msvcrt.get_osfhandle(fd), process, 0, 1, _winapi.DUPLICATE_SAME_ACCESS
+                    )
+                )
+        finally:
+            native.close(empty)
         child, thread, _, _ = _winapi.CreateProcess(
-            None, _command_line(arguments), None, None, True, 0, None, None, startup
+            None, _command_line(arguments), None, None, True, 0, None, None, _StartupInfo(*handles)
         )
     finally:
         for handle in handles:
@@ -2079,6 +2426,8 @@ def _coverage_started():
     """coverage.py measuring the program, started, or `None` when it cannot be imported."""
     try:
         import coverage
+        import warnings
+
         # what the report is read with, imported now so that what it imports is the
         # installation's too
         import coverage.python
