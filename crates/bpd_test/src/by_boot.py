@@ -58,40 +58,97 @@ _RUN = os.path.dirname(_BOOT)
 # of the file it was opened on, which it holds until it ends or closes the descriptor
 _HELD = None
 _BOOTED = False
-# how many entries python has put at the head of `sys.path` for how it was started, a script's own
-# directory or the working directory, ahead of the PYTHONPATH's: none while `site` runs the
-# `sitecustomize` beside this, since python puts them there once it has run. the runner, which
-# loads this itself where python runs it as a script, says how many python put for it
-HEAD = 0
+# the installation's directories, where by's own code imports from (see `installed`)
+INSTALLATION = None
 
 
-def installation_start(head=None):
-    """Where the installation's entries begin on `sys.path`, the standard library's and then the
-    environment's installed packages: after the `head` entries at its head, `HEAD` unless given,
-    and the PYTHONPATH's, which python puts after them."""
-    python_path = os.environ.get("PYTHONPATH")
-    given = set(
-        os.path.realpath(entry or os.curdir)
-        for entry in (python_path.split(os.pathsep) if python_path else [])
-    )
-    start = min(HEAD if head is None else head, len(sys.path))
-    for index in range(start, len(sys.path)):
-        if os.path.realpath(sys.path[index] or os.curdir) in given:
-            start = index + 1
-    return start
+def _real(path):
+    return os.path.normcase(os.path.realpath(path or os.curdir))
 
 
-def privately(*names):
+def python_path():
+    """The entries of the PYTHONPATH as python puts them on `sys.path`: absolute, an empty one the
+    working directory, and each once. None where python reads no PYTHONPATH, or it is empty."""
+    given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
+    entries = []
+    spelled = set()
+    for entry in given.split(os.pathsep) if given else []:
+        entry = os.path.abspath(entry)
+        if os.path.normcase(entry) not in spelled:
+            spelled.add(os.path.normcase(entry))
+            entries.append(entry)
+    return entries
+
+
+def _standard_library():
+    # where python has its own `os`, which it imports as it starts, and where it looks for the
+    # library's extension modules, whatever `sys.path` holds
+    source = os.path.dirname(os.__file__)
+    if os.name == "nt":
+        return [source, os.path.join(sys.base_exec_prefix, "DLLs")]
+    version = os.path.basename(source)
+    return [
+        source,
+        os.path.join(sys.base_exec_prefix, getattr(sys, "platlibdir", "lib"), version, "lib-dynload"),
+    ]
+
+
+def _site_packages():
+    # none under `-S`, with which python imports no `site`
+    site = sys.modules.get("site")
+    if site is None:
+        return []
+    directories = list(site.getsitepackages())
+    if site.ENABLE_USER_SITE:
+        directories.append(site.getusersitepackages())
+    return directories
+
+
+def installation(given):
+    """The directories of the installation, the standard library's first: those python says it has,
+    and what `sys.path` holds after the standard library's, where python and its `site` put the
+    installed packages, but for the entries `given`, which the program is given."""
+    library = _standard_library()
+    told = set(_real(entry) for entry in library)
+    packages = set(_real(entry) for entry in _site_packages())
+    given = set(_real(entry) for entry in given)
+    directories = dict((_real(entry), entry) for entry in library)
+    reached = False
+    for entry in sys.path:
+        real = _real(entry)
+        if real in told:
+            reached = True
+            # as python spells it, which is what python's finder of it is kept by
+            directories[real] = entry
+        elif real in packages or reached and real not in given:
+            directories.setdefault(real, entry)
+    return list(directories.values())
+
+
+def installed():
+    """The directories of the installation, as they were when by's code first asked: a program, a
+    `sitecustomize` or a debugger changes `sys.path` as it likes."""
+    global INSTALLATION
+    if INSTALLATION is None:
+        INSTALLATION = installation(python_path())
+    return INSTALLATION
+
+
+def privately_found(*names, within=None):
     """The standard library's modules `names`, for by's own code alone: imported from the
-    installation's entries of `sys.path`, and left out of `sys.modules` with every module they
+    installation's directories, and left out of `sys.modules` with every module they
     imported, so the program imports each of them as it would were there no `by`, as the project's
     own module where the checker reads one of that name. Each is one that holds none of the
     process's state, which a second copy is no different from the first in, and `None` for one the
     installation has none of. Asked before the program runs, when every module `sys.modules` holds
-    is one python imported as it started, or the interpreter's own."""
+    is one python imported as it started, or the interpreter's own.
+
+    `within`, given, is called with the modules while they are still imported, when all of them
+    are found, and what it returns stands in their place: what it does may import more of them,
+    which imported later would be another copy that knows nothing of these."""
     saved = sys.path[:]
     before = set(sys.modules)
-    sys.path[:] = saved[installation_start() :]
+    sys.path[:] = installed()
     modules = []
     try:
         for name in names:
@@ -101,11 +158,25 @@ def privately(*names):
                 modules.append(None)
             else:
                 modules.append(sys.modules[name])
+        if within is not None and None not in modules:
+            modules = within(*modules)
     finally:
         sys.path[:] = saved
         for name in set(sys.modules) - before:
             del sys.modules[name]
     return tuple(modules)
+
+
+def privately(*names, within=None):
+    """`privately_found`, of modules by's code cannot do without."""
+    modules = privately_found(*names, within=within)
+    missing = [name for name, module in zip(names, modules) if module is None]
+    if missing:
+        raise ImportError(
+            "by runs a program with " + ", ".join(missing) + " of the standard library, which is in "
+            "none of the installation's directories: " + os.pathsep.join(installed())
+        )
+    return modules
 
 
 # the modules the lock is taken with, imported by the first `hold()`, which is before the program
@@ -117,8 +188,44 @@ _LOCKING = None
 def _locking():
     global _LOCKING
     if _LOCKING is None:
-        _LOCKING = privately("ctypes", "ctypes.wintypes") if os.name == "nt" else privately("fcntl")
+        if os.name == "nt":
+            _LOCKING = privately("_ctypes", within=_lock_file_ex)
+        else:
+            _LOCKING = privately("fcntl")
     return _LOCKING
+
+
+def _lock_file_ex(_ctypes):
+    # `LockFileEx`, bound through `_ctypes` alone: `ctypes` imports `sysconfig`, and with it
+    # `threading` and `warnings`, whose private copies would be second copies of the process's state
+    class Pointer(_ctypes._SimpleCData):
+        _type_ = "P"
+
+    class Dword(_ctypes._SimpleCData):
+        _type_ = "L"
+
+    class Bool(_ctypes._SimpleCData):
+        _type_ = "i"
+
+    class Quad(_ctypes._SimpleCData):
+        _type_ = "Q"
+
+    # an `OVERLAPPED`, two pointer-sized integers, two `DWORD`s and a handle, all zero for a lock
+    # from the start of the file, held in quads so that it is aligned at least as its members are
+    class Overlapped(_ctypes.Array):
+        _type_ = Quad
+        _length_ = -(-(3 * _ctypes.sizeof(Pointer) + 2 * _ctypes.sizeof(Dword)) // 8)
+
+    class Kernel32:
+        _handle = _ctypes.LoadLibrary("kernel32")
+
+    class WinApi(_ctypes.CFuncPtr):
+        _flags_ = _ctypes.FUNCFLAG_STDCALL | _ctypes.FUNCFLAG_USE_LASTERROR
+        _restype_ = Bool
+
+    lock_file = WinApi(("LockFileEx", Kernel32))
+    lock_file.argtypes = [Pointer, Dword, Dword, Dword, Dword, Pointer]
+    return _ctypes, lock_file, Overlapped
 
 
 def _lock_shared(fd):
@@ -130,32 +237,12 @@ def _lock_shared(fd):
         return
     import msvcrt
 
-    ctypes, _ = _locking()
-    wintypes = ctypes.wintypes
-
-    class Overlapped(ctypes.Structure):
-        _fields_ = [
-            ("Internal", ctypes.c_void_p),
-            ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    lock_file = ctypes.windll.kernel32.LockFileEx
-    lock_file.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(Overlapped),
-    ]
-    lock_file.restype = wintypes.BOOL
+    _ctypes, lock_file, Overlapped = _locking()
     if not lock_file(
-        msvcrt.get_osfhandle(fd), 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(Overlapped())
+        msvcrt.get_osfhandle(fd), 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, _ctypes.byref(Overlapped())
     ):
-        raise ctypes.WinError()
+        code = _ctypes.get_last_error()
+        raise OSError(None, _ctypes.FormatError(code).strip(), None, code)
 
 
 def _still_held():

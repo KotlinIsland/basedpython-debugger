@@ -69,13 +69,13 @@ pub const RUNNER: &str = include_str!("by_runner.py");
 /// `_by_runner.py` as `by` writes it into the run directory of a program it
 /// runs in place, which is every program a `by` from `d44d1a86` on runs
 ///
-/// captured from `by` `bc964b2f` byte for byte as a `by run` wrote it, with the
+/// captured from `by` 0.0.4 (`6a45e8b3`) byte for byte as a `by run` wrote it, with the
 /// lines `by run` fills in filled. it has no staged mode: [`RUNNER`] is the
 /// runner of the last `by` that staged a program, which [`Build`] runs. it
 /// holds its run directory through [`BOOT`] before it reads anything out of it
 pub const RUNNER_IN_PLACE: &str = include_str!("by_runner_in_place.py");
 
-/// `boot/_by_boot.py` of a run directory, as `by` `bc964b2f` writes it
+/// `boot/_by_boot.py` of a run directory, as `by` 0.0.4 writes it
 ///
 /// what every python of a program run in place takes the run directory's lock
 /// through, the runner among them, and what a python the program starts gets
@@ -84,7 +84,7 @@ pub const RUNNER_IN_PLACE: &str = include_str!("by_runner_in_place.py");
 /// oldest python bpd debugs
 pub const BOOT: &str = include_str!("by_boot.py");
 
-/// `boot/sitecustomize.py` of a run directory, as `by` `bc964b2f` writes it
+/// `boot/sitecustomize.py` of a run directory, as `by` 0.0.4 writes it
 pub const BOOT_SITECUSTOMIZE: &str = include_str!("by_sitecustomize.py");
 
 /// a line table as `by` packs it into the map: each generated line's
@@ -586,6 +586,7 @@ impl InPlace {
                  PACKAGES = [{packages}]\n\
                  DIRECTORIES = [{directories}]\n\
                  MODULES = [{modules}]\n\
+                 LEFT_OUT = []\n\
                  TOP_LEVEL = [{top_level}]\n\
                  RUNTIME_PACKAGES = []\n\
                  EXTRA_PATHS = []\n\

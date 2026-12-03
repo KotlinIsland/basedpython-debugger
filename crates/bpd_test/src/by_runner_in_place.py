@@ -21,20 +21,12 @@ import stat
 import sys
 
 
-# the installation's entries of `sys.path` once the tree is put at its head (see
-# `_install_in_place`), and `None` before
-_INSTALLATION = None
-
-
 def _on_installation(call):
-    """What `call()` answers with `sys.path` holding only the installation's entries, the standard
-    library's and the environment's installed packages: what it imports is found there rather
-    than in a directory of the project's, which the checker reads a module of that name in."""
+    """What `call()` answers with `sys.path` holding only the installation's directories, the
+    standard library's and the environment's installed packages: what it imports is found there
+    rather than in a directory of the project's, which the checker reads a module of that name in."""
     saved = sys.path[:]
-    if _INSTALLATION is None:
-        sys.path[:] = saved[_BOOT.installation_start() :]
-    else:
-        sys.path[:] = _INSTALLATION
+    sys.path[:] = _BOOT.installed()
     try:
         return call()
     finally:
@@ -67,9 +59,6 @@ def _hold_run_directory():
         boot = _bootstrap.module_from_spec(spec)
         spec.loader.exec_module(boot)
         sys.modules["_by_boot"] = boot
-        # python runs this as a script, and puts its directory at the head of `sys.path`, but
-        # under `-P` or `PYTHONSAFEPATH`
-        boot.HEAD = 0 if getattr(sys.flags, "safe_path", False) else 1
     if not boot.hold():
         sys.stderr.write(
             f"by: the run cache no longer holds {boot._RUN}, which the program runs out of\n"
@@ -92,12 +81,13 @@ for _name in ("_by_project", "_by_sourcemap"):
 # as it starts: three leaves, each of which imports none but the interpreter's own modules, so
 # that what a child of the program costs to start is its own. a sha-256 is openssl's, as `hashlib`
 # makes it, and python's own on an installation without openssl
-_OPCODE, _JSON = _privately("opcode", "_json")
+(_OPCODE,) = _privately("opcode")
+(_JSON,) = _BOOT.privately_found("_json")
 
 
 def _sha256_maker():
     for name, maker in (("_hashlib", "openssl_sha256"), ("_sha2", "sha256"), ("_sha256", "sha256")):
-        (module,) = _privately(name)
+        (module,) = _BOOT.privately_found(name)
         if hasattr(module, maker):
             return getattr(module, maker)
     return None
@@ -107,8 +97,8 @@ _SHA256 = _sha256_maker()
 
 
 from _by_project import (
-    BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, MODULES, PACKAGES, ROOT, ROOTS,
-    RUNTIME_PACKAGES, TOP_LEVEL,
+    BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, LEFT_OUT, MODULES, PACKAGES, ROOT,
+    ROOTS, RUNTIME_PACKAGES, TOP_LEVEL,
 )
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
 
@@ -227,7 +217,7 @@ _SESSION_INPUT = "<by-input-"
 _RUN_DIR = os.path.dirname(_RUNNER)
 # the names of the files of by's own python at the top of the run directory, this one among them.
 # `by run` fills it in
-_MACHINERY_FILES = ["_by_runner.py","_by_repl.py","_by_pytest.py","_by_coverage_plugin.py","boot/_by_boot.py"]
+_MACHINERY_FILES = ["_by_runner.py","_by_repl.py","_by_pytest.py","_by_django.py","_by_teamcity.py","_by_coverage_plugin.py","_by_collect.py","boot/_by_boot.py"]
 # those files, whose frames run the program and are never its own: a traceback and a profile
 # leave them out
 _MACHINERY = {os.path.realpath(os.path.join(_RUN_DIR, name)) for name in _MACHINERY_FILES}
@@ -254,6 +244,9 @@ _LAID_OUT = set(map(os.path.realpath, DIRECTORIES))
 # these is one the build leaves out, which the program cannot import, but for a file added since
 # the run started, which `by` answers the build would lay out
 _MODULES = set(map(_by_key, MODULES))
+# what each of those directories holds that the build leaves out: the files named as modules, and the
+# directories that hold one
+_LEFT_OUT = set(map(_by_key, LEFT_OUT))
 # the project directories a build writes its copy of the runtime in, whose `_by_runtime` the
 # program run in place imports as the one beside the runner
 _RUNTIME_PACKAGES = frozenset(map(os.path.realpath, RUNTIME_PACKAGES))
@@ -1064,27 +1057,33 @@ class _no_warnings:
 
 
 class _ByFinder:
-    """Finds by's own modules and distributions wherever `sys.path` points, and has `pkgutil` list
-    the `.by` modules of a directory once the program imports it."""
+    """Finds by's own modules and distributions wherever `sys.path` points, and tells a module of
+    another's, once the program has imported it, what it cannot know: `pkgutil` and test discovery
+    the `.by` modules of a directory (see `_AS_BUILT`), and django's `test` command to report the
+    tests it runs, when `BY_TEST_REPORTER` asks for it."""
 
     def find_spec(self, fullname, path=None, target=None):
         own = _OWN_MODULES.get(fullname)
         if own is not None:
             return _bootstrap_external.spec_from_file_location(fullname, own)
         if fullname == "pkgutil" and path is None:
-            return self._telling_pkgutil(target)
+            return self._telling(_tell_pkgutil, fullname, path, target)
+        if fullname in _DISCOVERIES:
+            return self._telling(_tell_discovery, fullname, path, target)
+        if fullname == _DJANGO_TEST_COMMAND and os.environ.get("BY_TEST_REPORTER"):
+            return self._telling(_tell_django, fullname, path, target)
         return None
 
-    def _telling_pkgutil(self, target):
-        # the spec of `pkgutil` the finders after this one find, whose module is told, once it has
-        # run, how to list a `_ByDirectoryFinder`'s modules
+    def _telling(self, tell, fullname, path, target):
+        # the spec of `fullname` the finders after this one find, whose module is told, once it has
+        # run, by `tell`
         found = False
         for finder in list(sys.meta_path):
             if finder is self:
                 found = True
                 continue
             find = getattr(finder, "find_spec", None)
-            spec = find("pkgutil", None, target) if found and find is not None else None
+            spec = find(fullname, path, target) if found and find is not None else None
             if spec is not None:
                 break
         else:
@@ -1096,7 +1095,7 @@ class _ByFinder:
         def exec_module(module):
             del loader.exec_module
             loader.exec_module(module)
-            _tell_pkgutil(module)
+            tell(module)
 
         loader.exec_module = exec_module
         return spec
@@ -1144,6 +1143,149 @@ def _tell_pkgutil(module):
     if register is not None:
         register(_ByDirectoryFinder, _iter_by_directory_modules)
         register(_ByProjectFinder, _iter_project_modules)
+
+
+# the modules that look for test modules in the directories of a project: unittest's loader, whose
+# discovery django's runner, and any other runner, calls, its command line, which is given a file by
+# its path, and the runner of django's, which looks for the directory the packages holding the tests
+# are in
+_DISCOVERIES = frozenset(("unittest.loader", "unittest.main", "django.test.runner"))
+
+
+def _tell_discovery(module):
+    if module.__dict__.get("os") is os:
+        module.os = _AS_BUILT
+
+
+def _is_module_file(by_path):
+    # whether `by_path` is a `.by` the program imports a module from: one of the map, or one added
+    # since the run started, which `by` is asked about as an import of it asks
+    if not os.path.isfile(by_path) or _by_key(by_path) in _LEFT_OUT:
+        return False
+    if is_by_module(by_path) or _unparsed(by_path):
+        return True
+    directory = _real_directory(os.path.dirname(os.path.abspath(by_path)))
+    # one `by` finds does not parse is a module python finds and cannot import
+    return _laid_out_directory(directory) and (_added(by_path) or _unparsed(by_path))
+
+
+def _is_left_out(path):
+    # whether the project file or directory at `path` is one the build leaves out, whose modules the
+    # program does not import
+    key = _by_key(os.path.abspath(path))
+    if key in _LEFT_OUT:
+        return True
+    directory, name = os.path.split(key)
+    # a module made since the run started, which an import of it asks `by` about
+    return (
+        name.endswith(".py")
+        and directory in _LAID_OUT
+        and key not in _MODULES
+        and os.path.isfile(key)
+        and not _laid_out(key)
+    )
+
+
+def _is_below_left_out(path):
+    # whether `path`, or a directory above it, is left out
+    path = os.path.abspath(path)
+    while True:
+        if _is_left_out(path):
+            return True
+        above = os.path.dirname(path)
+        if above == path:
+            return False
+        path = above
+
+
+class _PathAsBuilt:
+    """`os.path`, where a build writes what it answers about a `.by` module, and leaves out what it
+    does: see `_OsAsBuilt`."""
+
+    def __getattr__(self, name):
+        return getattr(os.path, name)
+
+    def isfile(self, path):
+        if not isinstance(path, (str, os.PathLike)):
+            return os.path.isfile(path)
+        path = os.fspath(path)
+        if not isinstance(path, str) or not path.endswith(".py"):
+            return os.path.isfile(path)
+        if _is_below_left_out(os.path.dirname(path) or os.curdir):
+            return False
+        if os.path.isfile(path):
+            return not _is_left_out(path)
+        if _is_module_file(path[: -len(".py")] + ".by"):
+            return True
+        # the empty initializer of a directory the checker reads as a package without one
+        directory, name = os.path.split(os.path.abspath(path))
+        return name == "__init__.py" and (
+            is_package_in_place(directory) or _added_package(_real_directory(directory))
+        )
+
+    def isdir(self, path):
+        return os.path.isdir(path) and not (
+            isinstance(path, str) and _is_below_left_out(path)
+        )
+
+    def exists(self, path):
+        if isinstance(path, str) and path.endswith(".py"):
+            return self.isfile(path) or os.path.isdir(path)
+        return os.path.exists(path) and not (
+            isinstance(path, str) and os.path.isdir(path) and _is_below_left_out(path)
+        )
+
+    def abspath(self, path):
+        path = os.path.abspath(path)
+        if isinstance(path, str) and path.endswith(".by") and _is_module_file(path):
+            return path[: -len(".by")] + ".py"
+        return path
+
+
+class _OsAsBuilt:
+    """`os`, as code that looks for python modules by their files reads it in a program run in place.
+
+    Such code never asks python's import system what modules there are. It lists a directory, goes
+    by the suffix of each file, and takes a directory with an `__init__.py` for a package, none of
+    which a `.by` is or a directory without an initializer has, and all of which a file of the
+    project the build leaves out can be. So what it reads is answered as it is in a build: each `.by`
+    module is its `.py`, a package has its initializer, and what is left out is not there. What it
+    finds it imports by name, which finds the `.by`."""
+
+    path = _PathAsBuilt()
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def listdir(self, path="."):
+        names = os.listdir(path)
+        if isinstance(path, os.PathLike):
+            path = os.fspath(path)
+        if not isinstance(path, str):
+            return names
+        return [
+            name[: -len(".by")] + ".py"
+            if name.endswith(".by") and _is_module_file(os.path.join(path, name))
+            else name
+            for name in names
+        ]
+
+
+_AS_BUILT = _OsAsBuilt()
+
+
+# the module of the command `manage.py test` is
+_DJANGO_TEST_COMMAND = "django.core.management.commands.test"
+
+
+def _tell_django(module):
+    import django
+
+    # the runner of an older django is not the one `_by_django` reports
+    if django.VERSION >= (4, 0):
+        import _by_django
+
+        _by_django.report(module)
 
 
 # the types of loader that compile a module themselves, each with how it compiles one and
@@ -1232,6 +1374,12 @@ def _in_place_compiler(fullname, by_path):
 def is_by_module(path):
     """Whether `path` is a `.by` module of the program."""
     return _by_key(path) in _BY_SOURCES
+
+
+def is_project_module(path):
+    """Whether `path` is a module of the program's in the project, a `.by` or one of python's."""
+    key = _by_key(path)
+    return key in _BY_SOURCES or key in _MODULES or _unparsed(path)
 
 
 def transpile_of(path):
@@ -1423,6 +1571,10 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         # python's own answer first, which also reads the directory's entries afresh when it has
         # changed: what is in it is then known without looking again
         spec = super().find_spec(fullname, target)
+        # python looks a name up among the names the directory holds, none of which has a separator
+        # in it: a path is no module's name
+        if os.sep in tail or (os.altsep is not None and os.altsep in tail):
+            return spec
         listed = self._path_cache
         # the map keeps it with its directory's links resolved, and `by` is asked about it as found
         found = os.path.join(real_package_dir, "__init__.by")
@@ -1697,6 +1849,9 @@ def _install_finders():
     # later as it is (see `_ByFinder`)
     if "pkgutil" in sys.modules:
         _tell_pkgutil(sys.modules["pkgutil"])
+    for name in _DISCOVERIES:
+        if name in sys.modules:
+            _tell_discovery(sys.modules[name])
 
 
 def _install_in_place(head):
@@ -1724,14 +1879,18 @@ def _install_in_place(head):
     if getattr(sys.flags, "safe_path", False):
         head = []
     boot = os.path.join(_RUN_DIR, "boot")
-    given = "" if sys.flags.ignore_environment else os.environ.get("PYTHONPATH", "")
-    given = [entry for entry in given.split(os.pathsep) if entry]
-    # python put the entries of `PYTHONPATH` next, the run's `boot` and then the program's own, and
-    # then the installation's
-    rest = sys.path[len(given) :]
-    inherited = [
-        entry for entry in given if os.path.realpath(entry or os.getcwd()) != os.path.realpath(boot)
+    # the entries of `PYTHONPATH`, the run's `boot` and then the program's own, as python put them on
+    # `sys.path`, and what else it holds, the installation's
+    given = _BOOT.python_path()
+    spelled = set(os.path.normcase(entry) for entry in given)
+    rest = [
+        entry for entry in sys.path if os.path.normcase(os.path.abspath(entry)) not in spelled
     ]
+    inherited = [entry for entry in given if _BOOT._real(entry) != _BOOT._real(boot)]
+    # and as they are written, which a python the program starts reads: one that is empty, or
+    # relative, is in the directory that python starts in
+    written = os.environ["PYTHONPATH"].split(os.pathsep) if given else []
+    written = [entry for entry in written if _BOOT._real(entry) != _BOOT._real(boot)]
     os.environ.pop(_BOOT.RUNNER, None)
     path = list(head)
     seen = set(os.path.realpath(entry or os.getcwd()) for entry in path)
@@ -1741,9 +1900,10 @@ def _install_in_place(head):
             seen.add(real)
             path.append(entry)
     sys.path[:] = path + rest
-    os.environ["PYTHONPATH"] = os.pathsep.join([boot, *EXTRA_PATHS, *inherited, *ROOTS])
-    global _INSTALLATION
-    _INSTALLATION = sys.path[_BOOT.installation_start(len(head)) :]
+    os.environ["PYTHONPATH"] = os.pathsep.join([boot, *EXTRA_PATHS, *written, *ROOTS])
+    # which holds none of the search paths, one of which can be an installed one: an editable
+    # install puts a project's directory among the installed packages'
+    _BOOT.INSTALLATION = _BOOT.installation([*EXTRA_PATHS, *inherited, *ROOTS])
     _install_finders()
     # as python's `site` would have searched them, the head not being there yet
     _BOOT.chain([*EXTRA_PATHS, *inherited, *ROOTS, *rest])
@@ -1757,9 +1917,8 @@ def install_in_child():
     search paths where its `PYTHONPATH` puts them, and an exception it does not catch is reported by
     python, which names a `.by` module's frames at its lines already."""
     sys.meta_path.insert(0, _ByFinder())
-    global _INSTALLATION
-    _INSTALLATION = sys.path[_BOOT.installation_start() :]
     _install_finders()
+    _measure_child()
 
 
 # each `.by` and the digest of what it held that `by` could not transpile, with why: said once for
@@ -2402,10 +2561,25 @@ def _run_script(origin, file, argv0, profiler=None):
     exec(code, main_module.__dict__)
 
 
+# where each python the program starts writes what it measured, beside what the program's own
+# python measured, and the coverage.py configuration file the program's own python read, empty
+# for none: set in the program's environment under `by run --coverage`, which every python it
+# starts inherits, as coverage.py's own measuring of subprocesses has them inherit
+# `COVERAGE_PROCESS_START`
+_COVERAGE_INTO = "_BY_COVERAGE"
+_COVERAGE_CONFIG = "_BY_COVERAGE_CONFIG"
+# whether the configuration asks for the processes `multiprocessing` starts to be measured
+# (see `_measure_processes`), and the processes that have written what they measured
+_MEASURES_PROCESSES = False
+_WROTE = set()
+
+
 def _start_coverage(report):
     """Measure the program with coverage.py, and write what ran to `report` once the
     program has ended: after its other threads and its own `atexit` handlers, which
-    python runs before the ones registered ahead of them."""
+    python runs before the ones registered ahead of them. Every python the program starts
+    that imports its modules is measured too (see `_measure_child`), and writes what it ran
+    beside `report`."""
     # started `_on_installation`, so what it imports as it starts is the installation's too, and
     # kept in `sys.modules`, with all it imported: coverage.py imports itself by name as it runs and
     # as it reports, as the plugin does, and measures the program's threads through the
@@ -2419,11 +2593,82 @@ def _start_coverage(report):
             f"`{sys.executable} -m pip install coverage`\n"
         )
         sys.exit(2)
-    atexit.register(_write_coverage, measurement, report)
+    os.environ[_COVERAGE_INTO] = os.path.dirname(report)
+    os.environ[_COVERAGE_CONFIG] = measurement.config.config_file or ""
+    if _MEASURES_PROCESSES:
+        _measure_processes(measurement, os.path.dirname(report))
+    atexit.register(_write_coverage, measurement, report, os.getpid())
 
 
-def _coverage_started():
-    """coverage.py measuring the program, started, or `None` when it cannot be imported."""
+def _measure_child():
+    """Measure a python the program started, as the program is measured, when the program is:
+    with the coverage.py configuration the program read, and what ran written beside what the
+    program ran once this python has ended. One that cannot import coverage.py says so there,
+    for `by run` to note."""
+    into = os.environ.get(_COVERAGE_INTO)
+    if not into:
+        return
+    config = os.environ.get(_COVERAGE_CONFIG) or False
+    measurement = _on_installation(lambda: _coverage_started(config))
+    report = _beside(into)
+    if measurement is None:
+        _write_measured(report, {"files": {}, "unmeasured": sys.executable})
+        return
+    if _MEASURES_PROCESSES:
+        _measure_processes(measurement, into)
+    atexit.register(_write_coverage, measurement, report, os.getpid())
+
+
+def _measure_processes(measurement, into):
+    """Write what a process `multiprocessing` starts measured beside what the program measured,
+    as its run ends, as coverage.py's `concurrency = multiprocessing` has it written: a process
+    forked off one that is measured goes on measuring with it, and ends without running its
+    `atexit` handlers. coverage.py's own starts a second measurement in each such process,
+    which writes a data file of its own and leaves the first one paused, so the configuration
+    asks for it here and coverage.py is not asked (see `_coverage_started`). A process that is
+    a python of its own, as the spawn and forkserver methods start, is measured as every python
+    the program starts is."""
+    process = _on_installation(_process_class)
+    bootstrap = process._bootstrap
+
+    def _bootstrap(self, *args, **kwargs):
+        try:
+            return bootstrap(self, *args, **kwargs)
+        finally:
+            _write_coverage(measurement, _beside(into), os.getpid())
+
+    process._bootstrap = _bootstrap
+
+
+def _process_class():
+    import multiprocessing.process
+
+    return multiprocessing.process.BaseProcess
+
+
+def _beside(into):
+    # a file of its own in the directory `into`, for a python whose process id may be one an
+    # earlier python had
+    return os.path.join(into, f"{os.getpid()}-{os.urandom(8).hex()}.json")
+
+
+def _write_measured(report, measured):
+    # whole or not at all, for a python that ends as it writes
+    written = report + ".part"
+    try:
+        with open(written, "w", encoding="utf-8") as handle:
+            handle.write(_to_json(measured))
+        os.replace(written, report)
+    except FileNotFoundError:
+        # a python that outlived `by run`, which took the directory with it as it reported what
+        # the program ran
+        if os.path.isdir(os.path.dirname(report)):
+            raise
+
+
+def _coverage_started(config_file=True):
+    """coverage.py measuring the program, started with the configuration `config_file` names as
+    coverage.py's own `config_file` does, or `None` when it cannot be imported."""
     try:
         import coverage
         import warnings
@@ -2439,10 +2684,17 @@ def _coverage_started():
     # module runs as, and is read, and its relative paths resolved, in the directory the program
     # runs in, as coverage.py reads it. no data file: what was measured is read back below, and a
     # `.coverage` left in the directory the program ran in would be a second, unmapped report of it
-    measurement = coverage.Coverage(data_file=None)
+    measurement = coverage.Coverage(data_file=None, config_file=config_file)
     measurement.set_option(
         "run:plugins", [*measurement.get_option("run:plugins"), "_by_coverage_plugin"]
     )
+    global _MEASURES_PROCESSES
+    concurrency = measurement.get_option("run:concurrency") or []
+    _MEASURES_PROCESSES = "multiprocessing" in concurrency
+    if _MEASURES_PROCESSES:
+        measurement.set_option(
+            "run:concurrency", [kind for kind in concurrency if kind != "multiprocessing"]
+        )
     with warnings.catch_warnings():
         # a core that runs no plugin's tracer says so, and the plugin traces nothing: it only
         # lists the `.by` files, which coverage.py asks it for whatever the core
@@ -2482,8 +2734,10 @@ def _generated_analysis(measurement, filename, lines):
     return statements, reporter.translate_lines(lines) & statements
 
 
-def _write_coverage(measurement, report):
-    """What ran, with every line of a transpiled module moved to its `.by` line.
+def _write_coverage(measurement, report, measuring):
+    """What ran, with every line of a transpiled module moved to its `.by` line, written to
+    `report` by the python whose process id is `measuring`, and beside it by a python forked from
+    that one, which measured what that one ran before it forked as well.
 
     coverage.py records a module by the filename and lines of its code objects. one
     `_by_code` compiled is already the `.by` with its lines, and one compiled at the
@@ -2496,6 +2750,9 @@ def _write_coverage(measurement, report):
     every other file is reported as coverage.py measured it, and `by run` leaves out
     what is by's own once the run ends.
     """
+    if os.getpid() in _WROTE:
+        return
+    _WROTE.add(os.getpid())
     measurement.stop()
     data = measurement.get_data()
     ran = {}
@@ -2539,8 +2796,9 @@ def _write_coverage(measurement, report):
         entry = files.setdefault(by_path, {"statements": [], "executed": []})
         entry["statements"] = sorted(statements.union(entry["statements"]))
         entry["executed"] = sorted(executed.union(entry["executed"]))
-    with open(report, "w", encoding="utf-8") as handle:
-        handle.write(_to_json({"files": files}))
+    if os.getpid() != measuring:
+        report = _beside(os.path.dirname(report))
+    _write_measured(report, {"files": files})
 
 
 def _start_profile(snapshot):
