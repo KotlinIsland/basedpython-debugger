@@ -31,7 +31,10 @@ def on_term(signum, frame):
 
 
 signal.signal(signal.SIGTERM, on_term)
-(HERE / "ready").write_text(str(os.getpid()))
+# renamed into place: the test reads `ready` the moment it exists, and
+# `write_text` creates the file before it writes to it
+(HERE / "ready.tmp").write_text(str(os.getpid()))
+os.replace(HERE / "ready.tmp", HERE / "ready")
 while True:
     time.sleep(0.01)
 "#;
@@ -321,10 +324,12 @@ fn a_signal_bpd_was_started_ignoring_stays_ignored_by_it_and_its_program() {
     // across `exec`, but a handled signal goes back to its default there. so a
     // handler in bpd took away what `nohup` is for, and then bpd passed the
     // hangup on to a program with nothing protecting it
-    const SAYS_WHAT_IT_INHERITED: &str = r#"import pathlib, signal, time
+    const SAYS_WHAT_IT_INHERITED: &str = r#"import os, pathlib, signal, time
 
 HERE = pathlib.Path(__file__).parent
-(HERE / "ready").write_text(signal.getsignal(signal.SIGHUP).name)
+# renamed into place, as `ENDS_ON_SIGTERM` writes its pid
+(HERE / "ready.tmp").write_text(signal.getsignal(signal.SIGHUP).name)
+os.replace(HERE / "ready.tmp", HERE / "ready")
 while not (HERE / "go").exists():
     time.sleep(0.01)
 "#;
@@ -349,8 +354,6 @@ while not (HERE / "go").exists():
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    // written and then read: the file exists a moment before it has its text
-    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
         std::fs::read_to_string(fixture.directory().join("ready")).expect("the program wrote it"),
         "SIG_IGN"
