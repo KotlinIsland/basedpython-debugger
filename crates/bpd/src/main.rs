@@ -14,6 +14,7 @@ mod doctor;
 mod launch;
 mod mcp;
 mod signals;
+mod turns;
 
 use std::process::ExitCode;
 

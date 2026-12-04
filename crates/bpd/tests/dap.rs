@@ -5435,6 +5435,115 @@ fn a_forked_child_reaches_a_second_client_through_the_start_debugging_request() 
     client.finish();
 }
 
+/// how long a second connection's request may wait on a first connection that
+/// is waiting on a running program
+///
+/// one wait slice and the request's own work, with room for a loaded machine.
+/// a second connection that waited for the first's wait to be done instead
+/// waited seconds for each request, and longer than the client's patience on
+/// linux
+const SERVED_BESIDE_A_WAIT: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+#[test]
+fn a_held_child_is_answered_at_once_while_its_parent_waits_for_it() {
+    // the parent sits in `waitpid` for the child it forked, so its connection
+    // is waiting on a running program for as long as the child is held. that
+    // wait is sliced so the engine is free between slices, and free has to
+    // mean the other connection gets it: one that only ever found the engine
+    // taken back by the next slice answered the child's `attach` in eight to
+    // twenty three seconds on linux, measured, and the plugin's own client gave
+    // up on it
+    let fixture = Fixture::new("forker", A_FORK);
+    let mut client = Client::start(Transport::Loopback);
+
+    client.request(
+        "initialize",
+        &serde_json::json!({ "adapterID": "bpd", "supportsStartDebuggingRequest": true }),
+    );
+    client.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(),
+            "python": interpreter(),
+            "debugChildren": true,
+        }),
+    );
+    client.event("initialized");
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let asked = client.reverse_request("startDebugging");
+    let configuration = asked["arguments"]["configuration"].clone();
+    let session = configuration["bpdSession"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the configuration names the session: {configuration}"));
+    let (endpoint, token) = client.listening_at();
+
+    let mut took = Vec::new();
+    let mut second = Bystander::connect(endpoint);
+    let asking = Instant::now();
+    second.send(
+        &format!("X-Bpd-Token: {token}\r\n"),
+        &format!(
+            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":{session},"program":"{}"}}}}"#,
+            fixture.path().display()
+        ),
+    );
+    let answered = second.next_message();
+    took.push(("attach".to_string(), asking.elapsed()));
+    assert_eq!(answered["success"], true, "{answered}");
+
+    let asking = Instant::now();
+    second.send(
+        "",
+        r#"{"seq":2,"type":"request","command":"configurationDone","arguments":{}}"#,
+    );
+    loop {
+        let message = second.next_message();
+        if message["type"] == "event" && message["event"] == "stopped" {
+            break;
+        }
+    }
+    took.push(("the child's stop".to_string(), asking.elapsed()));
+
+    // one after another, each sent once the last was answered, so every one of
+    // them meets the parent's wait afresh
+    for seq in 3..23 {
+        let asking = Instant::now();
+        second.send(
+            "",
+            &format!(r#"{{"seq":{seq},"type":"request","command":"threads","arguments":{{}}}}"#),
+        );
+        let answered = loop {
+            let message = second.next_message();
+            if message["type"] == "response" && message["request_seq"] == seq {
+                break message;
+            }
+        };
+        took.push((format!("threads {seq}"), asking.elapsed()));
+        assert_eq!(answered["success"], true, "{answered}");
+    }
+
+    second.send(
+        "",
+        r#"{"seq":23,"type":"request","command":"continue","arguments":{"threadId":1}}"#,
+    );
+    let exited = client.event("exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+
+    let slow: Vec<_> = took
+        .iter()
+        .filter(|(_, took)| *took > SERVED_BESIDE_A_WAIT)
+        .collect();
+    assert!(
+        slow.is_empty(),
+        "the child's connection waited on its parent's wait, past {SERVED_BESIDE_A_WAIT:?}: \
+         {slow:?}, of {took:?}"
+    );
+}
+
 /// one raw connection that presents this listener's token, and its `initialize`
 ///
 /// enough to establish that a connection was **served** rather than turned away,

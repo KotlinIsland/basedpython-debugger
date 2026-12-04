@@ -38,6 +38,7 @@ use bpd_dap::{
 use bpd_engine::{Debuggee, Forwarders, Launched, Program};
 
 use crate::report_error;
+use crate::turns::{Turn, Turns};
 
 /// `bpd dap` arguments
 ///
@@ -195,11 +196,11 @@ fn listen(port: u16) -> Result<Option<std::process::ExitStatus>, bpd_dap::listen
 ///
 /// it holds the debuggee rather than handing one out and forgetting it, because
 /// a debugged fork is a second **session of the same debuggee** — two DAP
-/// connections, one engine. the mutex is what the two share it through, and
+/// connections, one engine. [`Turns`] is what the two share it through, and
 /// [`Attached`] is one connection's view of one session of it
 #[derive(Default)]
 struct Engine {
-    debuggee: Mutex<Option<Arc<Mutex<Debuggee>>>>,
+    debuggee: Mutex<Option<Arc<Turns<Debuggee>>>>,
 }
 
 /// what a lock on the engine's own field is only ever held to do
@@ -229,7 +230,7 @@ impl Engine {
         Ok(match launched {
             Launched::Stopped(debuggee) => {
                 let session = only_session_of(&debuggee)?;
-                let held = Arc::new(Mutex::new(debuggee));
+                let held = Arc::new(Turns::new(debuggee));
                 *self.debuggee.lock().expect(HOLDING) = Some(Arc::clone(&held));
                 Started::Stopped(Box::new(Attached {
                     debuggee: held,
@@ -245,7 +246,7 @@ impl Engine {
     }
 
     /// the debuggee, once something has launched one
-    fn held(&self) -> Result<Arc<Mutex<Debuggee>>, Failed> {
+    fn held(&self) -> Result<Arc<Turns<Debuggee>>, Failed> {
         self.debuggee
             .lock()
             .expect(HOLDING)
@@ -320,7 +321,7 @@ impl Launcher for Engine {
             .map(SessionId::new)
             .ok_or_else(|| Failed::from("sessions are numbered from one, and 0 is not one"))?;
         {
-            let debuggee = held.lock().expect(HOLDING);
+            let debuggee = held.take();
             // refused rather than resolved to the nearest, which is the rule
             // every request naming a session already follows
             bpd_core::only_session(&debuggee.sessions(), Some(named), "taking up a session")?;
@@ -437,13 +438,13 @@ fn forward(
 /// connection's session rather than "whichever there is": with a debugged fork
 /// open there are two, and the only-session rule would refuse rather than pick
 struct Attached {
-    debuggee: Arc<Mutex<Debuggee>>,
+    debuggee: Arc<Turns<Debuggee>>,
     session: SessionId,
 }
 
 impl Attached {
-    fn debuggee(&self) -> std::sync::MutexGuard<'_, Debuggee> {
-        self.debuggee.lock().expect(HOLDING)
+    fn debuggee(&self) -> Turn<'_, Debuggee> {
+        self.debuggee.take()
     }
 }
 

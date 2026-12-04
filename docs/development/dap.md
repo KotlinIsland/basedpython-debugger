@@ -734,6 +734,15 @@ waits again. it changes what is held rather than what is done — the engine
 already polls its listener from inside a wait, which is how a session that
 arrives while the program runs arrives at all
 
+a slice ending is only worth something if the other connection then gets the
+engine, and the next slice asks for it straight away. so the engine is held in
+**turns** (`crates/bpd/src/turns.rs`): a lock handed to whoever asked first,
+where `std`'s mutex hands it to whoever asks fastest — which is the loop that
+just let go of it. behind a mutex, a held child's `attach` waited eight to
+twenty three seconds on linux for a parent sitting in `waitpid`, measured, and
+up to most of a second a request on macos. in turns, a request from the other
+connection waits at most the rest of one slice each time it needs the engine
+
 ### a reference is not a frame id
 
 DAP hands a client an opaque number and expects it back later, and that number
