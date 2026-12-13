@@ -728,3 +728,59 @@ fn a_keyboard_interrupt_that_arrives_during_the_attach_is_named_by_the_refusal()
     target.until("never interrupted", Duration::from_mins(1));
     assert!(target.ended().success());
 }
+
+/// a program with subinterpreters made after its main one, so the runtime's
+/// list of interpreters starts with one that is not the main: one idle and one
+/// running on a thread of its own
+#[cfg(unix)]
+const SUBINTERPRETERS: &str = r#"import os, threading, time
+from concurrent import interpreters
+idle = interpreters.create()
+busy = interpreters.create()
+code = """
+import os, time
+while not os.path.exists("go"):
+    time.sleep(0.005)
+"""
+worker = threading.Thread(target=busy.exec, args=(code,))
+worker.start()
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n += 1
+    time.sleep(0.005)
+worker.join()
+busy.close()
+idle.close()
+print("done", flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_program_with_subinterpreters_is_attached_to_in_its_main_interpreter() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        SUBINTERPRETERS,
+        &[],
+        |_| {},
+    );
+    let output = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+    let (stdout, stderr) = said(&output);
+    assert!(
+        output.status.success(),
+        "the newest interpreter is not the program's main one: {stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("target.py:16 in <module>"),
+        "the main thread is the main interpreter's, in its loop: {stdout}"
+    );
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+}

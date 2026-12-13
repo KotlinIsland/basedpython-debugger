@@ -86,6 +86,8 @@ struct Layout {
     runtime_size: usize,
     interpreters_head: usize,
     interpreter_size: usize,
+    interpreter_id: usize,
+    interpreter_next: usize,
     threads_main: usize,
     thread_size: usize,
     eval_breaker: usize,
@@ -103,6 +105,8 @@ const THREE_FOURTEEN: Layout = Layout {
     runtime_size: 3,
     interpreters_head: 5,
     interpreter_size: 6,
+    interpreter_id: 7,
+    interpreter_next: 8,
     threads_main: 10,
     thread_size: 22,
     eval_breaker: 89,
@@ -120,6 +124,8 @@ const THREE_FIFTEEN: Layout = Layout {
     runtime_size: 3,
     interpreters_head: 5,
     interpreter_size: 6,
+    interpreter_id: 7,
+    interpreter_next: 8,
     threads_main: 10,
     thread_size: 22,
     eval_breaker: 105,
@@ -173,6 +179,10 @@ impl Prefix {
 pub(crate) struct Offsets {
     /// `runtime_state.interpreters_head`, from the start of `_PyRuntime`
     pub(crate) interpreters_head: u64,
+    /// `interpreter_state.id`, an `int64_t`: 0 is the main interpreter
+    pub(crate) interpreter_id: u64,
+    /// `interpreter_state.next`, the interpreter made before this one
+    pub(crate) interpreter_next: u64,
     /// `interpreter_state.threads_main`, from the start of an interpreter
     pub(crate) threads_main: u64,
     /// `interpreter_state` `config.remote_debug`, an `int`
@@ -215,6 +225,8 @@ impl Offsets {
 
         let read = Self {
             interpreters_head: at(layout.interpreters_head),
+            interpreter_id: at(layout.interpreter_id),
+            interpreter_next: at(layout.interpreter_next),
             threads_main: at(layout.threads_main),
             remote_debugging_enabled: at(layout.remote_debugging_enabled),
             eval_breaker: at(layout.eval_breaker),
@@ -268,6 +280,20 @@ impl Offsets {
             8,
             runtime_size,
             "`_PyRuntimeState`",
+        )?;
+        inside(
+            "interpreter_state.id",
+            self.interpreter_id,
+            8,
+            interpreter_size,
+            "`PyInterpreterState`",
+        )?;
+        inside(
+            "interpreter_state.next",
+            self.interpreter_next,
+            8,
+            interpreter_size,
+            "`PyInterpreterState`",
         )?;
         inside(
             "interpreter_state.threads_main",

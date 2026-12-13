@@ -64,6 +64,15 @@ use crate::Listener;
 use crate::launch::Debuggee;
 use crate::{Error, Result};
 
+/// how many interpreters the runtime's list is walked through before it is
+/// taken to be read wrongly
+///
+/// interpreters are created by the program and each costs megabytes, so a list
+/// this long is a table of bpd's pointing at the wrong field, or a list read
+/// while it was being changed, and not a program
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const INTERPRETERS_AT_MOST: u32 = 65_536;
+
 /// how long the main thread is given to reach the script
 ///
 /// the same patience a launch gives an agent to connect. a program whose main
@@ -675,6 +684,48 @@ fn open(pid: i32) -> Result<Handle, Refused> {
     return macos::open(pid);
 }
 
+/// the main interpreter's state, found by walking the runtime's list of them
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn main_interpreter(
+    pid: u32,
+    spelled: &str,
+    runtime: u64,
+    offsets: &Offsets,
+    word: &dyn Fn(u64, &'static str) -> Result<u64, Refused>,
+) -> Result<u64, Refused> {
+    // the runtime's list starts with the **newest** interpreter, and the
+    // script has to run in the main one: a subinterpreter is not the
+    // program bpd debugs, and the agent cannot load into one. cpython's own
+    // `sys.remote_exec` writes into the head, and so reaches a
+    // subinterpreter the program made last — measured, "module bpd_agent
+    // does not support loading in subinterpreters". the main interpreter
+    // is the one whose id is 0, and it is the last made of all
+    let mut interpreter = word(runtime + offsets.interpreters_head, "interpreter state")?;
+    let mut walked = 0_u32;
+    loop {
+        if interpreter == 0 {
+            return Err(Refused::NoMainThread { pid });
+        }
+        if word(interpreter + offsets.interpreter_id, "interpreter id")? == 0 {
+            return Ok(interpreter);
+        }
+        walked += 1;
+        if walked > INTERPRETERS_AT_MOST {
+            return Err(Refused::Inconsistent {
+                pid,
+                version: spelled.to_owned(),
+                field: "interpreter_state.next",
+                value: interpreter,
+                bound: format!(
+                    "a list that reaches the main interpreter within \
+                     {INTERPRETERS_AT_MOST} steps"
+                ),
+            });
+        }
+        interpreter = word(interpreter + offsets.interpreter_next, "interpreter list")?;
+    }
+}
+
 /// what was read out of the target, before anything is written to it
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Target {
@@ -769,10 +820,7 @@ impl Target {
             read(address, &mut bytes, what)?;
             Ok(u64::from_ne_bytes(bytes))
         };
-        let interpreter = word(runtime + offsets.interpreters_head, "interpreter state")?;
-        if interpreter == 0 {
-            return Err(Refused::NoMainThread { pid });
-        }
+        let interpreter = main_interpreter(pid, &spelled, runtime, &offsets, &word)?;
 
         let mut enabled = [0_u8; 4];
         read(
