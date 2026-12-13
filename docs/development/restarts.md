@@ -178,7 +178,8 @@ on promises it makes
 
 the frames an exception leaves run their own cleanup, which is program code,
 and a breakpoint in a `finally` is ordinary. so is an exception stop raised
-from one, or a pause. any of them holds the thread before the exception has
+from one, a pause, a data breakpoint on something the cleanup writes and a
+catchpoint on something it does, such as opening a file. any of them holds the thread before the exception has
 reached the caller, and the retry cannot outlive the hold: at that stop the
 client may step, jump or ask for another restart, and a retry left armed under
 any of them would be carried out against a program it no longer describes. so it
@@ -203,6 +204,15 @@ no stop of that thread's to say so on
 `a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`
 are the two, and both failed before this: the first stop carried nothing, and
 the parked retry never landed
+
+every hold reaches the thread through `left_armed_here` in the agent, and what
+that took off is a value the compiler will not let a hold drop: the stop that
+holds the thread has to be given it. a data breakpoint's stop and a catch are
+holds like a breakpoint's, and
+`a_retry_a_data_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`
+and `a_retry_a_catchpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`
+pin each — both failed, carrying nothing, before their stops were given what
+was taken off
 
 ### the two things the move does besides moving, put back
 
@@ -310,3 +320,5 @@ nothing was added to `parity.rs` because no capability was
 | `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`     | the cpython behaviour the put back answers                      |
 | `a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`               | `taken_off` on the stop, and the exception goes on              |
 | `a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`          | parking leaves the retry armed                                  |
+| `a_retry_a_data_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`          | a write in the `finally`: `taken_off` on its stop               |
+| `a_retry_a_catchpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`               | an `open` in the `finally`: `taken_off` on the catch            |

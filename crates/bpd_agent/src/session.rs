@@ -435,7 +435,7 @@ fn restarting(
 /// on return, the interpreter's instrumentation matches whatever breakpoint set
 /// the engine left behind
 pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyResult<()> {
-    stop_taking_off(python, None, thread, reason)
+    stop_taking_off(python, crate::Disarmed::nothing(), thread, reason)
 }
 
 /// [`stop`], for a hold that took off a restart an earlier stop arranged
@@ -445,7 +445,7 @@ pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyRes
 /// [`bpd_core::TakenOff`]
 pub(crate) fn stop_taking_off(
     python: Python<'_>,
-    taken_off: Option<bpd_core::TakenOff>,
+    taken_off: crate::Disarmed,
     thread: u64,
     reason: StopReason,
 ) -> PyResult<()> {
@@ -467,7 +467,12 @@ pub(crate) fn stop_taking_off(
     // requests — an evaluation, a `setVariable` — and what that writes is not
     // the program writing
     let _bpds = watches::bpds_own();
-    let ticket = stops::enter(thread, reason, frames::holding(python)?, taken_off);
+    let ticket = stops::enter(
+        thread,
+        reason,
+        frames::holding(python)?,
+        taken_off.into_taken_off(),
+    );
     let mut stopped = frames::begin(python, ticket.stop);
     let mut stepping = None;
     let mut restarting = false;

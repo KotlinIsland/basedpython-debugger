@@ -790,7 +790,7 @@ fn on_instruction<'py>(
 /// about to be held in carries — see [`bpd_core::TakenOff`]. a thread carries
 /// out one restart or one unwind at a time, never both: each is armed only at
 /// the end of a stop, and the hold that made that stop took the other off
-pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<Option<bpd_core::TakenOff>> {
+pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<Disarmed> {
     steps::cancel(python)?;
     let restart = restarts::cancel(python)?;
     let unwind = unwinds::cancel(python)?;
@@ -799,7 +799,29 @@ pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<Option<bpd_core::T
         "a thread was carrying out a restart and an unwind at once: {restart:?} \
          and {unwind:?}"
     );
-    Ok(restart.or(unwind))
+    Ok(Disarmed(restart.or(unwind)))
+}
+
+/// what [`left_armed_here`] took off a thread, for the stop that holds it
+///
+/// a type of its own rather than an `Option` so that dropping it is refused by
+/// the compiler: the client was told a restart was arranged, and a hold that
+/// took it off and said nothing leaves the client waiting for one that will
+/// never come
+#[must_use = "the stop that holds this thread has to carry what was taken off \
+              it: pass it to `session::stop_taking_off`"]
+pub(crate) struct Disarmed(Option<bpd_core::TakenOff>);
+
+impl Disarmed {
+    /// a hold that took nothing off
+    pub(crate) const fn nothing() -> Self {
+        Self(None)
+    }
+
+    /// the restart or the unwind that was taken off, if one was
+    pub(crate) fn into_taken_off(self) -> Option<bpd_core::TakenOff> {
+        self.0
+    }
 }
 
 /// hold this thread if the frame that is running wrote a watched place
@@ -809,8 +831,8 @@ pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<Option<bpd_core::T
 fn written_here(python: Python<'_>) -> PyResult<()> {
     let thread = events::thread_ident(python)?;
     if let Some(reason) = watches::reached(python, thread)? {
-        left_armed_here(python)?;
-        session::stop(python, thread, reason)?;
+        let taken_off = left_armed_here(python)?;
+        session::stop_taking_off(python, taken_off, thread, reason)?;
     }
     Ok(())
 }

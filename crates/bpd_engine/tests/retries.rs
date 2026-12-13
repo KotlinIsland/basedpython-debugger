@@ -14,9 +14,9 @@ use std::ffi::OsString;
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Abandoned, Again, Binding, Blocked, ExceptionClass, HeldIn, Midway, Refusal, Restarted,
-    Retrying, Running, SourceBreakpoint, Stack, StepKind, Stop, StopReason, TakenOff,
-    Unrestartable,
+    Abandoned, Again, Arming, Binding, Blocked, Catchpoint, DataBreakpoint, ExceptionClass,
+    FrameId, HeldIn, Midway, Refusal, Restarted, Retrying, Running, SourceBreakpoint, Stack,
+    StepKind, Stop, StopReason, TakenOff, Target, Unrestartable, Watchable,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -216,7 +216,7 @@ fn launch(fixture: &Fixture, case: &str) -> Debuggee {
 /// is what lets a retry meet an exception nobody was stopped for
 fn raised_in(fixture: &Fixture, case: &str) -> (Debuggee, Stop) {
     let mut debuggee = launch(fixture, case);
-    let ready = line_of(PROGRAM, "ready = 1");
+    let ready = line_of(fixture.source(), "ready = 1");
     let resolved = debuggee
         .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), ready)])
         .expect("the breakpoint request was answered");
@@ -837,6 +837,157 @@ fn a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so() {
         "nothing was retried: the exception went on to the caller's `except`, \
          which is what the stop said would happen"
     );
+}
+
+/// a retry whose exception runs a `finally` that writes a global and opens a
+/// file — a data breakpoint's write and a catchpoint's event, each of them a
+/// hold made on the way to the caller
+const CLEANS_UP: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+# spelled out before anything is stopped for: `str` of a path raises and
+# catches an `AttributeError` of its own the first time, which is a raise
+CLEANED_TO = str(HERE / "cleaned.txt")
+RAN = []
+FAILS = [1]
+CLEANED = 0
+
+
+def flaky(value):
+    global CLEANED
+    RAN.append(("flaky", value))
+    try:
+        if FAILS[0]:
+            FAILS[0] -= 1
+            raise ValueError("first time")
+    finally:
+        CLEANED += 1
+        open(CLEANED_TO, "w").close()
+        RAN.append("callee finally")
+    return value * 10
+
+
+def caller():
+    try:
+        got = flaky(3)
+    except ValueError:
+        got = "caught"
+    RAN.append(("caller", got))
+
+
+ready = 1
+caller()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+/// a retry of `flaky` arranged at its raise, with `hold` set first, and the
+/// stop that hold made on the way
+fn retried_into(fixture: &Fixture, hold: impl FnOnce(&mut Debuggee, u64)) -> (Debuggee, u64, Stop) {
+    let (mut debuggee, raised) = raised_in(fixture, "unused");
+    hold(&mut debuggee, raised.stop);
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    retrying(
+        debuggee
+            .restart_frame(stack.frames[0].id, Again::Either)
+            .expect("the retry was arranged"),
+    );
+    let stop = landed(&mut debuggee);
+    (debuggee, raised.stop, stop)
+}
+
+/// that `stop` says it took off the retry arranged at `arranged_at`
+fn says_the_retry_was_taken_off(stop: &Stop, arranged_at: u64) {
+    let taken_off = stop
+        .taken_off
+        .as_deref()
+        .unwrap_or_else(|| panic!("the stop that took the retry off says nothing of it: {stop:?}"));
+    assert_eq!(
+        *taken_off,
+        TakenOff {
+            arranged_at,
+            function: "flaky".to_string(),
+            midway: Midway::Propagating,
+        }
+    );
+}
+
+/// the program ran on as the stop said it would: nothing retried, and the
+/// exception reached the caller's `except`
+fn ran_without_the_retry(debuggee: &mut Debuggee, fixture: &Fixture) {
+    to_exit(debuggee);
+    assert_eq!(
+        recorded(fixture),
+        "[('flaky', 3), 'callee finally', ('caller', 'caught')]",
+        "nothing was retried: the exception went on to the caller's `except`"
+    );
+}
+
+#[test]
+fn a_retry_a_data_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so() {
+    // a data breakpoint's stop is a hold like a breakpoint's, made on the
+    // writing frame's next instruction, and a write in a `finally` the retry's
+    // exception runs is as ordinary as a breakpoint there
+    let fixture = Fixture::new("retry_taken_off_by_a_write", CLEANS_UP);
+    let (mut debuggee, arranged_at, stop) = retried_into(&fixture, |debuggee, stop| {
+        let Watchable::Place { place } = debuggee
+            .data_breakpoint_info(
+                FrameId { stop, depth: 0 },
+                Target::Expression {
+                    expression: "CLEANED".to_string(),
+                },
+            )
+            .expect("the question was answered")
+        else {
+            panic!("the global `CLEANED` could not be watched")
+        };
+        let resolved = debuggee
+            .set_data_breakpoints(vec![DataBreakpoint::on(1, place.id)])
+            .expect("the data breakpoints were answered");
+        assert!(
+            matches!(resolved[0].binding, Binding::Watching { .. }),
+            "{resolved:?}"
+        );
+    });
+    assert!(
+        matches!(stop.reason, StopReason::DataBreakpoint { .. }),
+        "expected the write in the `finally`, got {:?}",
+        stop.reason
+    );
+    says_the_retry_was_taken_off(&stop, arranged_at);
+
+    debuggee
+        .set_data_breakpoints(Vec::new())
+        .expect("the data breakpoints were cleared");
+    ran_without_the_retry(&mut debuggee, &fixture);
+}
+
+#[test]
+fn a_retry_a_catchpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so() {
+    // a catch is made inside the audit hook rather than in a monitoring
+    // callback, and it holds the thread all the same
+    let fixture = Fixture::new("retry_taken_off_by_a_catch", CLEANS_UP);
+    let (mut debuggee, arranged_at, stop) = retried_into(&fixture, |debuggee, _| {
+        let resolved = debuggee
+            .set_catchpoints(vec![
+                Catchpoint::on(1, "open").when("str(args[0]).endswith('cleaned.txt')"),
+            ])
+            .expect("the catchpoints were answered");
+        assert!(
+            matches!(resolved[0].arming, Arming::Armed { .. }),
+            "{resolved:?}"
+        );
+    });
+    assert!(
+        matches!(stop.reason, StopReason::Caught { .. }),
+        "expected the `open` in the `finally`, got {:?}",
+        stop.reason
+    );
+    says_the_retry_was_taken_off(&stop, arranged_at);
+
+    debuggee
+        .set_catchpoints(Vec::new())
+        .expect("the catchpoints were cleared");
+    ran_without_the_retry(&mut debuggee, &fixture);
 }
 
 /// a retry whose exception runs a `finally` that waits for the main thread
