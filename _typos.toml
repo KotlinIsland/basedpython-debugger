@@ -1,2 +1,9 @@
 [files]
 extend-exclude = ["uv.lock", "Cargo.lock"]
+
+# misspelt on purpose: a catchpoint on an event cpython does not raise, and a
+# field a catchpoint does not have, are refused, and the tests and docs say so
+# with the misspelling a person would make
+[default.extend-words]
+conect = "conect"
+conditon = "conditon"

@@ -1373,7 +1373,11 @@ that is not in any file
   "command": "bpd/setCatchpoints",
   "arguments": {
     "catchpoints": [
-      { "id": 1, "event": "open", "condition": "str(args[0]).endswith('.json')" }
+      {
+        "id": 1,
+        "event": "open",
+        "condition": "str(args[0]).endswith('.json')"
+      }
     ]
   }
 }

@@ -21,10 +21,19 @@ the whole set at once, as breakpoints are. DAP:
   "command": "bpd/setCatchpoints",
   "arguments": {
     "catchpoints": [
-      { "id": 1, "event": "open", "condition": "str(args[0]).endswith('.json')" },
+      {
+        "id": 1,
+        "event": "open",
+        "condition": "str(args[0]).endswith('.json')"
+      },
       { "id": 2, "event": "socket.*" },
       { "id": 3, "event": "subprocess.Popen", "suspend": "all" },
-      { "id": 4, "event": "myapp.charged", "custom": true, "log": "charged {args[0]}" }
+      {
+        "id": 4,
+        "event": "myapp.charged",
+        "custom": true,
+        "log": "charged {args[0]}"
+      }
     ]
   }
 }
@@ -35,26 +44,26 @@ exactly a `bpd_core::Catchpoint`, and a field it does not have — `conditon` �
 is refused rather than read as absent, because an ignored condition is a
 catchpoint that stops on everything it was meant to filter
 
-| field       | what it is                                                                         |
-| ----------- | ---------------------------------------------------------------------------------- |
-| `id`        | the client's, echoed in every stop and log record. numbered apart from breakpoints |
+| field       | what it is                                                                            |
+| ----------- | ------------------------------------------------------------------------------------- |
+| `id`        | the client's, echoed in every stop and log record. numbered apart from breakpoints    |
 | `event`     | an event's whole name, `family.*` for every event whose name begins `family.`, or `*` |
-| `custom`    | the program raises this event itself through `sys.audit`                           |
-| `condition` | a python expression over `event` and `args` — see below                            |
-| `hits`      | which qualifying events to act on, typed as a breakpoint's are                      |
-| `log`       | write a log record instead of stopping                                              |
-| `suspend`   | `thread`, `all` or `none`, as a breakpoint's                                        |
+| `custom`    | the program raises this event itself through `sys.audit`                              |
+| `condition` | a python expression over `event` and `args` — see below                               |
+| `hits`      | which qualifying events to act on, typed as a breakpoint's are                        |
+| `log`       | write a log record instead of stopping                                                |
+| `suspend`   | `thread`, `all` or `none`, as a breakpoint's                                          |
 
 the answer is one entry per catchpoint, in the order asked:
 
 - **armed**, with `covers` — every event of the running release it reaches, so a
-  family's reach is said rather than implied — and the release it was checked
-  against
+    family's reach is said rather than implied — and the release it was checked
+    against
 - **unchecked**, for a `custom` one: armed, and saying that nothing could check
-  the program raises it
+    the program raises it
 - **refused**, with the reason. DAP gives it a `verified`, a `message` and a
-  `reason` of `pending` — there is no program yet, and it is checked when one
-  starts — or `failed`
+    `reason` of `pending` — there is no program yet, and it is checked when one
+    starts — or `failed`
 
 before there is a program DAP answers every one `pending` and holds the set,
 and sends it when the program starts — the configuration phase is before there
@@ -100,14 +109,14 @@ three more refusals, each a catchpoint that would be reported set and never
 fire:
 
 - a release the table was not read from, which is refused for every name not
-  `custom`. the nearest release's table would be a guess about this one
+    `custom`. the nearest release's table would be a guess about this one
 - an event raised only while the interpreter starts or finalises —
-  `cpython.run_command`, `cpython.run_file`, `cpython.run_module`,
-  `cpython.run_startup`, `cpython.run_stdin`, `cpython.run_interactivehook` and
-  `cpython._PySys_ClearAuditHooks` — even as `custom`: there is no program to
-  stop before the first or after the last. a family covers the rest of itself
+    `cpython.run_command`, `cpython.run_file`, `cpython.run_module`,
+    `cpython.run_startup`, `cpython.run_stdin`, `cpython.run_interactivehook` and
+    `cpython._PySys_ClearAuditHooks` — even as `custom`: there is no program to
+    stop before the first or after the last. a family covers the rest of itself
 - two catchpoints of one set with the same id, because a stop names the
-  catchpoints that decided it by id
+    catchpoints that decided it by id
 
 `every_event_a_program_raises_is_one_the_table_holds_for_its_release` runs a
 program that opens, renames, removes, lists, resolves an address, `exec`s,
@@ -126,11 +135,11 @@ a hold inside the hook holds exactly what the python frame below it already
 holds. measured on 3.13.18, 3.14.10 and 3.14.10t with a thread held in a hook
 while others imported, collected, compiled and read every thread's frames:
 
-| held at                               | importing that module | another import | gc | `compile` | `sys._current_frames` |
-| ------------------------------------- | --------------------- | -------------- | -- | --------- | --------------------- |
+| held at                                 | importing that module | another import | gc  | `compile` | `sys._current_frames` |
+| --------------------------------------- | --------------------- | -------------- | --- | --------- | --------------------- |
 | `import pkg.b` inside `pkg/a.py`'s body | **blocked**           | ran            | ran | ran       | ran                   |
-| `open` of `pkg/b.py`, in its import   | **blocked**           | ran            | ran | ran       | ran                   |
-| `compile`, `exec`                     | ran                   | ran            | ran | ran       | ran                   |
+| `open` of `pkg/b.py`, in its import     | **blocked**           | ran            | ran | ran       | ran                   |
+| `compile`, `exec`                       | ran                   | ran            | ran | ran       | ran                   |
 
 and every blocked one finished once the thread was let go. what blocked is the
 module lock of the module being imported, which is what a breakpoint in a
@@ -217,13 +226,13 @@ without one firing
 and three places where there is no program to hold:
 
 - **no python frame** on the thread. measured with a native hook on 3.13.18,
-  3.14.10 and 3.15.2: the only frameless events came after the program's body
-  had ended, during finalisation
+    3.14.10 and 3.15.2: the only frameless events came after the program's body
+    had ended, during finalisation
 - an innermost frame that is **bpd's bootstrap**, or the launcher running the
-  program — that is how the program was started rather than something it did
+    program — that is how the program was started rather than something it did
 - a **subinterpreter**. a native audit hook is the runtime's, so another
-  interpreter's events reach it, and bpd's monitoring, frames and objects are
-  the main interpreter's
+    interpreter's events reach it, and bpd's monitoring, frames and objects are
+    the main interpreter's
 
 and none after the interpreter stops calling itself initialised, when cpython
 still raises `cpython._PySys_ClearAuditHooks` and there is no interpreter left
@@ -261,11 +270,11 @@ how often the program does the thing it names, as a breakpoint on a hot line is
 event. 3.14.10 on an arm64 mac shared with three other builds, so the intervals
 are wide:
 
-| row             | per event                  |
-| --------------- | -------------------------- |
-| bare            | 49 ns (41–56)              |
-| bpd, none set   | 86 ns (75–95)              |
-| unrelated       | 115 ns (108–121)           |
+| row                                     | per event           |
+| --------------------------------------- | ------------------- |
+| bare                                    | 49 ns (41–56)       |
+| bpd, none set                           | 86 ns (75–95)       |
+| unrelated                               | 115 ns (108–121)    |
 | `object.__getattr__`, condition `False` | 1.27 µs (1.12–1.39) |
 | `object.*`, condition `False`           | 1.08 µs (1.02–1.16) |
 
@@ -285,10 +294,10 @@ cargo bench -p bpd_engine --bench catchpoints
 ## what is not built
 
 - **saying that a hold keeps the collector busy.** a catch inside a finaliser
-  the collector ran holds the collection, and `gc.collect()` on another thread
-  collects nothing until it is let go — 0 of 1000 cycles, measured on 3.13.18,
-  3.13.18t, 3.14.10, 3.14.10t and 3.15.2. cpython exposes no flag that says a
-  collection is running, so the stop cannot say it the way it says a module
-  lock, and it is not claimed. a breakpoint in a `__del__` has the same property
+    the collector ran holds the collection, and `gc.collect()` on another thread
+    collects nothing until it is let go — 0 of 1000 cycles, measured on 3.13.18,
+    3.13.18t, 3.14.10, 3.14.10t and 3.15.2. cpython exposes no flag that says a
+    collection is running, so the stop cannot say it the way it says a module
+    lock, and it is not claimed. a breakpoint in a `__del__` has the same property
 - `after`, for the reason above
 - a command line surface, as for breakpoints

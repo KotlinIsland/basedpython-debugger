@@ -98,33 +98,33 @@ shape of what bpd can see from here
 
 ## the tools
 
-| tool                               | what it is                                                           |
-| ---------------------------------- | -------------------------------------------------------------------- |
-| `launch`                           | start a program and hold it before its first statement               |
-| `set_breakpoints`                  | replace the whole breakpoint set                                     |
-| `set_exception_breakpoints`        | stop where an exception is raised, or leaves the program             |
+| tool                               | what it is                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------ |
+| `launch`                           | start a program and hold it before its first statement                   |
+| `set_breakpoints`                  | replace the whole breakpoint set                                         |
+| `set_exception_breakpoints`        | stop where an exception is raised, or leaves the program                 |
 | `set_catchpoints`                  | stop when the program does something — see [catchpoints](catchpoints.md) |
-| `continue_`                        | let every held thread go, and return the next stop                   |
-| `step_over`, `step_in`, `step_out` | step one thread, and return where it landed                          |
-| `wait`                             | wait without touching the program                                    |
-| `pause`                            | hold the next thread that reaches a line                             |
-| `resume`                           | let held threads go without waiting                                  |
-| `stack`                            | one held thread's frame chain                                        |
-| `variables`                        | one scope of one frame                                               |
-| `evaluate`                         | a python expression, in a frame                                      |
-| `set_variable`                     | write a name of a frame's scope                                      |
-| `set_next_statement`               | move the held frame to another line of the code it is running        |
-| `restart_frame`                    | re-enter the held frame from the top                                 |
-| `replace_code`                     | make the running process run the code a file holds on disk           |
-| `recompositions`                   | why the ui recomposed — the basedpython-ui runtime's own trace ring  |
-| `watch_recompositions`             | forward every trace record the ui runtime writes, on the next answer |
-| `just_my_code`                     | stop and step only in the program's own code, naming what is library |
-| `threads`                          | what every thread is doing, as a sample                              |
-| `stop_the_world`                   | hold every thread that can be held                                   |
-| `state`                            | describe a whole stop in one call, and keep the answer               |
-| `diff`                             | what changed between two of those answers                            |
-| `run_script`                       | run a whole investigation, and return what happened at every step    |
-| `terminate`                        | end the debuggee, or with `graceful` ask it to                       |
+| `continue_`                        | let every held thread go, and return the next stop                       |
+| `step_over`, `step_in`, `step_out` | step one thread, and return where it landed                              |
+| `wait`                             | wait without touching the program                                        |
+| `pause`                            | hold the next thread that reaches a line                                 |
+| `resume`                           | let held threads go without waiting                                      |
+| `stack`                            | one held thread's frame chain                                            |
+| `variables`                        | one scope of one frame                                                   |
+| `evaluate`                         | a python expression, in a frame                                          |
+| `set_variable`                     | write a name of a frame's scope                                          |
+| `set_next_statement`               | move the held frame to another line of the code it is running            |
+| `restart_frame`                    | re-enter the held frame from the top                                     |
+| `replace_code`                     | make the running process run the code a file holds on disk               |
+| `recompositions`                   | why the ui recomposed — the basedpython-ui runtime's own trace ring      |
+| `watch_recompositions`             | forward every trace record the ui runtime writes, on the next answer     |
+| `just_my_code`                     | stop and step only in the program's own code, naming what is library     |
+| `threads`                          | what every thread is doing, as a sample                                  |
+| `stop_the_world`                   | hold every thread that can be held                                       |
+| `state`                            | describe a whole stop in one call, and keep the answer                   |
+| `diff`                             | what changed between two of those answers                                |
+| `run_script`                       | run a whole investigation, and return what happened at every step        |
+| `terminate`                        | end the debuggee, or with `graceful` ask it to                           |
 
 ### the schema of a script is its documentation
 
