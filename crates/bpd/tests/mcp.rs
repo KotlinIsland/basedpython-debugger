@@ -1387,6 +1387,114 @@ fn an_attached_program_stops_in_code_it_loaded_before_and_is_given_back_running(
     client.finish();
 }
 
+/// a program that writes a global and opens a file on every turn of its loop
+#[cfg(unix)]
+const TOUCHING: &str = r#"import os, time
+ticks = 0
+print("ready", flush=True)
+while not os.path.exists("go"):
+    ticks += 1
+    open("touched", "w").close()
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_detach_gives_the_program_back_with_none_of_its_catchpoints_or_data_breakpoints() {
+    // a give back puts every setting a session can change back to what a fresh
+    // one has. a catchpoint or a data breakpoint left armed would hold a thread
+    // in the next session to attach, for a set that session never asked for
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        TOUCHING,
+        &[],
+        |_| {},
+    );
+    let script = directory
+        .path()
+        .canonicalize()
+        .expect("the directory exists")
+        .join("target.py");
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+    client.call(
+        "set_breakpoints",
+        &serde_json::json!({
+            "breakpoints": [{ "file": script, "line": line_of(TOUCHING, "ticks += 1") }],
+        }),
+    );
+    let held = client.call("wait", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(held["outcome"], "stopped", "{held}");
+    client.call("set_breakpoints", &serde_json::json!({ "breakpoints": [] }));
+
+    let ticks = client.call(
+        "data_breakpoint_info",
+        &serde_json::json!({ "scope": "global", "name": "ticks" }),
+    );
+    assert_eq!(ticks["watchable"], true, "{ticks}");
+    let watched = client.call(
+        "set_data_breakpoints",
+        &serde_json::json!({ "breakpoints": [{ "place": ticks["place"]["id"] }] }),
+    );
+    assert_eq!(
+        watched["data_breakpoints"][0]["watching"], true,
+        "{watched}"
+    );
+    let caught = client.call(
+        "set_catchpoints",
+        &serde_json::json!({ "catchpoints": [
+            { "id": 1, "event": "open", "condition": "str(args[0]).endswith('touched')" },
+        ] }),
+    );
+    assert!(caught.to_string().contains("armed on `open`"), "{caught}");
+
+    // both are armed in this session: each holds the loop once
+    let mut seen = (false, false);
+    for _ in 0..4 {
+        let stop = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+        assert_eq!(stop["outcome"], "stopped", "{stop}");
+        seen.0 |= stop["reason"].get("data_breakpoint").is_some();
+        seen.1 |= stop["reason"].get("caught").is_some();
+    }
+    assert_eq!(seen, (true, true), "both were armed in the first session");
+
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+    assert!(target.running(), "the program did not survive the detach");
+
+    let again = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(again["outcome"], "attached", "{again}");
+    let quiet = client.call("wait", &serde_json::json!({ "deadline_ms": 500 }));
+    assert_eq!(
+        quiet["outcome"], "timed_out",
+        "the second session set nothing, and was held by what the first left: {quiet}"
+    );
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    let status = target.ended();
+    assert!(
+        status.success(),
+        "the program bpd gave back exited with {status}"
+    );
+    client.finish();
+}
+
 /// a main thread looping in its own module, and a worker looping in a function
 /// it entered before bpd arrived and never calls again
 #[cfg(unix)]

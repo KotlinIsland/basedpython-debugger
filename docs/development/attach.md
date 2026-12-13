@@ -171,17 +171,21 @@ because bpd went away
 giving back, in this order:
 
 1. every setting is put back to a fresh session's: no breakpoint, no exception
-    breakpoint, no recording, no watch, no pause, no child debugging. nothing new
-    can stop, and a thread on its way into a stop goes on as though nothing had
-    stopped it
+    breakpoint, no catchpoint, no data breakpoint, no recording, no watch, no
+    pause, no child debugging. nothing new can stop, and a thread on its way into
+    a stop goes on as though nothing had stopped it. a catchpoint left armed was
+    measured killing the program it was given back with: the next `open` raised
+    `ValueError: tool 0 is not in use` out of the audit hook
 2. every held thread is let go
 3. bpd waits for every thread that is inside one of its callbacks to leave it.
     a thread let go from a stop puts the instrumentation back on its way out, and
     one that did that after the tool id was freed would have cpython raise
     `ValueError: tool 0 is not in use` **into the program**, at the line it was
-    on — measured, the first time an editor disconnected with a thread held. a
-    callback that begins once the give back has is told so on entry and returns
-    at once. a thread still inside one after 10 s is said, and the tool id is
+    on — measured, the first time an editor disconnected with a thread held.
+    the audit hook's catches and the dict watcher are counted as callbacks too,
+    since a catch is a stop and a write arms its landing through
+    `sys.monitoring`. a callback that begins once the give back has is told so
+    on entry and returns at once. a thread still inside one after 10 s is said, and the tool id is
     left held rather than freed under it
 4. every code object's events come off, the callbacks are unregistered, and the
     tool id is freed
@@ -306,7 +310,9 @@ unsigned bpd and the hardened interpreter; on linux the program that did not opt
 in. `crates/bpd/tests/mcp.rs` attaches over MCP: a breakpoint in a function
 imported before bpd arrived binds and fires, a module body's line is refused, a
 value is read and evaluated, the program runs on, is detached and attached to
-again; and a function a thread is already inside, the main script's running
+again; a catchpoint and a data breakpoint left set by one session, which the
+program survives being given back with and the next session is not held by;
+and a function a thread is already inside, the main script's running
 loop, an edited file, a second attach while one holds it, a `terminate` refused
 and a client that hangs up. `crates/bpd/tests/dap.rs` attaches with
 `processId`, stops, reads a stack with no frame of bpd's in it, and disconnects

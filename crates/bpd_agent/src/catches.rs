@@ -247,6 +247,12 @@ pub(crate) fn saw(
     if matching.is_empty() {
         return Ok(());
     }
+    // counted as a monitoring callback is, because a catch is a stop and a
+    // thread let go from one puts the instrumentation back on its way out: a
+    // detach that freed the tool id under it would raise into the program
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(());
+    };
 
     let _ours = ours();
     decide(python, event, arguments, &matching)

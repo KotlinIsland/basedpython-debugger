@@ -322,6 +322,11 @@ unsafe extern "C" fn written(
     if INSIDE.with(Cell::get) {
         return 0;
     }
+    // a write arms its landing through `sys.monitoring`, so this is waited out
+    // by a detach the way a monitoring callback is — see [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return 0;
+    };
     INSIDE.with(|inside| inside.set(true));
     Python::attach(|python| {
         // SAFETY: cpython calls the watcher with the interpreter attached, and

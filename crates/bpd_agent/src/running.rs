@@ -138,7 +138,8 @@ pub(crate) fn engine_gone() {
 /// hand `sys.monitoring` back
 ///
 /// in that order. the settings first, so that nothing new can stop: with no
-/// breakpoint, no exception breakpoint, no recording and no watch, the only
+/// breakpoint, no exception breakpoint, no catchpoint, no data breakpoint, no
+/// recording and no watch, the only
 /// thing that holds a thread is one already on its way into a stop, and
 /// [`DETACHING`] lets that one through. then the held threads, which are the
 /// engine's to have resumed first and are resumed here for the one that raced
@@ -215,6 +216,8 @@ fn callbacks_left() -> Result<(), usize> {
 /// every setting a session can change, put back to what a fresh one has
 fn reset(python: Python<'_>) -> PyResult<()> {
     crate::breakpoints::apply(python, Vec::new())?;
+    crate::catches::set(python, Vec::new());
+    crate::watches::apply(python, Vec::new())?;
     crate::exceptions::watch(false, false, Vec::new());
     crate::trail::record(python, false, bpd_core::Depth::default())?;
     crate::ui_trace::watch(false)?;
