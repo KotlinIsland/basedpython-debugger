@@ -1098,12 +1098,15 @@ impl Files {
 /// everything raised goes into the refusal file, and nothing leaves the
 /// script: cpython reports an exception that does as an unraisable error on
 /// the program's stderr and drops it, measured. a refusal file that cannot be
-/// written is one whose bpd has gone, and nobody is left to read why. a
-/// `KeyboardInterrupt` is the program's own — its `SIGINT` arriving while the
-/// script ran — and is delivered to it again with `_thread.interrupt_main`,
-/// which runs its `SIGINT` handler once the script has returned. any other
-/// exception a handler of the program's raises in the script is dropped by
-/// cpython whatever the script does, and the refusal says which it was
+/// written is one whose bpd has gone, and nobody is left to read why
+///
+/// that includes what a signal handler of the program's raises while the
+/// script runs — a `KeyboardInterrupt` from its `SIGINT`, a `SystemExit` from
+/// its `SIGTERM` handler. the program does not get it back, and cannot: cpython
+/// drops whatever leaves a debugger's script, and a signal raised again from
+/// inside it is handled inside it too — measured, neither
+/// `_thread.interrupt_main()` nor `signal.raise_signal(SIGINT)` in a script
+/// `sys.remote_exec` ran reached the program. the attach is refused naming it
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
     let literal = |path: &Path| python_string(&path.display().to_string());
@@ -1135,9 +1138,6 @@ fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
         \x20               refused.write(type(error).__name__ + \": \" + str(error))\n\
         \x20       except OSError:\n\
         \x20           pass\n\
-        \x20       if isinstance(error, KeyboardInterrupt):\n\
-        \x20           import _thread\n\
-        \x20           _thread.interrupt_main()\n\
         _bpd_attach()\n",
         agent = literal(agent),
         handoff = literal(handoff),

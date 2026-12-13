@@ -676,3 +676,55 @@ fn an_interrupted_attach_takes_its_request_back_and_leaves_nothing_in_the_progra
         "bpd said nothing on the program's stderr, and it said {printed:?}"
     );
 }
+
+/// a program whose `SIGINT` arrives while bpd's attach script runs, made
+/// certain rather than raced for: an audit hook of its own raises the
+/// `KeyboardInterrupt` a `SIGINT` handler would, inside the script
+#[cfg(unix)]
+const INTERRUPTED_DURING_THE_ATTACH: &str = r#"import os, sys, time
+fired = []
+
+def hook(event, args):
+    if event == "import" and args[0] == "bpd_agent" and not fired:
+        fired.append(event)
+        raise KeyboardInterrupt
+
+sys.addaudithook(hook)
+print("ready", flush=True)
+try:
+    while not os.path.exists("go"):
+        time.sleep(0.005)
+    print("never interrupted", flush=True)
+except KeyboardInterrupt:
+    print("interrupted", flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_keyboard_interrupt_that_arrives_during_the_attach_is_named_by_the_refusal() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        INTERRUPTED_DURING_THE_ATTACH,
+        &[],
+        |_| {},
+    );
+    let output = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+    let (stdout, stderr) = said(&output);
+    assert!(
+        !output.status.success() && stderr.contains("KeyboardInterrupt"),
+        "the attach says it was interrupted: {stdout}{stderr}"
+    );
+    // cpython drops what leaves a debugger's script and handles a signal
+    // raised again inside it there too, so the interrupt is not the program's
+    // any more. the refusal is where it is said, and the program goes on
+    assert!(target.running(), "the interrupt ended the program");
+    go(directory.path());
+    target.until("never interrupted", Duration::from_mins(1));
+    assert!(target.ended().success());
+}
