@@ -717,6 +717,28 @@ pub enum Request {
         /// whether to stop and step only in the program's own code
         on: bool,
     },
+
+    /// whether a variable or an expression of a held frame names a place a
+    /// write can be watched at, and which place
+    ///
+    /// the target is resolved **now**, once, and the answer names the dict and
+    /// the key it resolved to with an id a data breakpoint is set with. see
+    /// [`crate::watch`] for what can be watched and why the rest is refused
+    DataBreakpointInfo {
+        /// the frame the target is named from
+        frame: FrameId,
+        /// the variable or the expression
+        target: crate::watch::Target,
+    },
+
+    /// replace the whole set of data breakpoints, and say how each resolved
+    ///
+    /// the complete set, for the reason [`Request::SetBreakpoints`] is. the two
+    /// sets are separate: one does not replace the other
+    SetDataBreakpoints {
+        /// every data breakpoint that should be armed after this request
+        breakpoints: Vec<crate::watch::DataBreakpoint>,
+    },
 }
 
 impl Request {
@@ -745,7 +767,7 @@ impl Request {
     /// four variants, and every parity assertion that iterates it — the
     /// comparison between the two front ends, the `JUSTIFIED` check, the
     /// "says what stands in the way" check — silently skipped those four
-    pub const KINDS: usize = 29;
+    pub const KINDS: usize = 31;
 
     /// where this variant sits in the enumeration
     ///
@@ -784,6 +806,8 @@ impl Request {
             Self::WatchRecompositions { .. } => 26,
             Self::JustMyCode { .. } => 27,
             Self::StepInTargets { .. } => 28,
+            Self::DataBreakpointInfo { .. } => 29,
+            Self::SetDataBreakpoints { .. } => 30,
         }
     }
 
@@ -824,6 +848,8 @@ impl Request {
             Self::WatchRecompositions { .. } => "watching the ui recompose",
             Self::JustMyCode { .. } => "stopping and stepping only in the program's own code",
             Self::StepInTargets { .. } => "the calls a step in can choose between",
+            Self::DataBreakpointInfo { .. } => "what a data breakpoint could watch",
+            Self::SetDataBreakpoints { .. } => "setting the data breakpoints",
         }
     }
 
@@ -863,6 +889,9 @@ impl Request {
             | Self::WatchRecompositions { .. }
             // a setting of the process, which every thread reads
             | Self::JustMyCode { .. }
+            // the data breakpoint table is the process's, as the breakpoint
+            // table is
+            | Self::SetDataBreakpoints { .. }
             | Self::Diff { .. } => None,
 
             Self::Step { stop, .. }
@@ -879,7 +908,8 @@ impl Request {
             | Self::Facts { frame, .. }
             | Self::Retainers { frame, .. }
             | Self::RestartFrame { frame, .. }
-            | Self::StepInTargets { frame } => Some(frame.stop),
+            | Self::StepInTargets { frame }
+            | Self::DataBreakpointInfo { frame, .. } => Some(frame.stop),
         }
     }
 }
@@ -1084,6 +1114,15 @@ pub enum Response {
 
     /// the calls a step in can choose between, in the order the line makes them
     StepInTargets(Vec<StepInTarget>),
+
+    /// whether the target names a place a write can be watched at
+    DataBreakpointInfo(crate::watch::Watchable),
+
+    /// how every data breakpoint of the requested set resolved
+    DataBreakpointsResolved {
+        /// one entry per data breakpoint in the request
+        resolved: Vec<Resolved>,
+    },
 }
 
 /// one call the held line is still to make
@@ -1891,6 +1930,7 @@ mod tests {
                 "what is provable about a frame's names",
                 "what is holding an object",
                 "the calls a step in can choose between",
+                "what a data breakpoint could watch",
             ]
         );
 

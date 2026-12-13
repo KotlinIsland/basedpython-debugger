@@ -302,11 +302,20 @@ pub enum Facet {
     /// it goes through the engine's `Interrupt` — and a capability all the same:
     /// a front end without it can only kill, and a program's cleanup never runs
     GracefulEnd,
+
+    /// asking what an **expression** names as a place to watch —
+    /// [`crate::watch::Target::Expression`] on [`Request::DataBreakpointInfo`]
+    ///
+    /// the surface asks about a variable, which is the other target. a front
+    /// end that carried only that one could watch what a variables view lists
+    /// and not `config["timeout"]` or `self.state`, which is how a person and
+    /// an agent both name a place they have not opened yet
+    WatchExpression,
 }
 
 impl Facet {
     /// every facet, for a test that has to cover all of them
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::HitCondition,
         Self::ValueBounds,
         Self::Session,
@@ -330,6 +339,7 @@ impl Facet {
         Self::Suspend,
         Self::ScopeSelection,
         Self::GracefulEnd,
+        Self::WatchExpression,
     ];
 
     /// what to call this capability in a message about it
@@ -361,6 +371,7 @@ impl Facet {
             Self::Suspend => "what a breakpoint's hit holds",
             Self::ScopeSelection => "reading some of a scope's names, and objects only so far down",
             Self::GracefulEnd => "asking the program to end the way it can handle",
+            Self::WatchExpression => "watching the place an expression names",
             Self::ExceptionClassLibraries => {
                 "a class's exception rule ignoring library files on its own"
             }
@@ -980,6 +991,20 @@ fn asked_about_a_program(frame: FrameId) -> Vec<Request> {
         Request::WatchRecompositions { on: true },
         Request::JustMyCode { on: true },
         Request::StepInTargets { frame },
+        // a variable down a path rather than a name of the scope, because the
+        // path is the half a front end can drop with a data breakpoint still
+        // settable: on a global, and never on an attribute it has open
+        Request::DataBreakpointInfo {
+            frame,
+            target: crate::watch::Target::Variable {
+                scope: Scope::Global,
+                name: "config".to_string(),
+                path: vec![crate::watch::Hop::Attribute("timeout".to_string())],
+            },
+        },
+        Request::SetDataBreakpoints {
+            breakpoints: vec![crate::watch::DataBreakpoint::on(1, "place-1").when("x")],
+        },
     ]
 }
 

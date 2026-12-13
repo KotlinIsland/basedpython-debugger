@@ -37,6 +37,7 @@ mod libraries;
 mod linetable;
 mod own_thread;
 mod pause;
+mod places;
 mod replace;
 mod restarts;
 mod retainers;
@@ -59,6 +60,7 @@ mod ui_trace;
 mod unheld;
 mod unwinds;
 mod values;
+mod watches;
 mod world;
 
 use bpd_core::StopReason;
@@ -499,6 +501,14 @@ fn on_line<'py>(
         return Ok(python.None().into_bound(python));
     }
 
+    // a write this frame made is reported before anything on the line it
+    // lands on is decided, because it happened first: `LINE` is delivered
+    // ahead of `INSTRUCTION` for the instruction that starts a line, so this
+    // is the first event of the thread's after the write
+    if watches::landing_here() {
+        written_here(python)?;
+    }
+
     // where the program went, before anything decides whether to stop. it is
     // the one mode that turns off the `DISABLE` this whole design rests on, so
     // it is asked for rather than assumed — see `crate::trail`
@@ -653,6 +663,12 @@ fn on_instruction<'py>(
     code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // the landing of a data breakpoint's write, which is armed the same way: on
+    // the writing frame's code, for its next instruction. an expression of
+    // bpd's running on this thread is not that frame going on
+    if watches::landing_here() && !conditions::evaluating() {
+        written_here(python)?;
+    }
     if !steps::armed_here() {
         return Ok(python.None().into_bound(python));
     }
@@ -696,6 +712,19 @@ fn left_armed_here(python: Python<'_>) -> PyResult<()> {
     steps::cancel(python)?;
     restarts::cancel(python)?;
     unwinds::cancel(python)
+}
+
+/// hold this thread if the frame that is running wrote a watched place
+///
+/// the thread is held the way a breakpoint holds it, so whatever else it had
+/// armed — a step being made over the line that wrote — is taken off first
+fn written_here(python: Python<'_>) -> PyResult<()> {
+    let thread = events::thread_ident(python)?;
+    if let Some(reason) = watches::reached(python, thread)? {
+        left_armed_here(python)?;
+        session::stop(python, thread, reason)?;
+    }
+    Ok(())
 }
 
 /// whether an unwind took this line, so that nothing else on it decides anything
@@ -982,6 +1011,12 @@ fn on_py_unwind<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
+    }
+    // a frame that wrote a watched place and is left by an exception before it
+    // runs another instruction is held as it is left, while it is still there
+    // to be shown. first, because the write came before the exception did
+    if watches::landing_here() {
+        written_here(python)?;
     }
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Unwound)?;

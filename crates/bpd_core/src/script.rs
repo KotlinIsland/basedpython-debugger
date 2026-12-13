@@ -432,7 +432,8 @@ fn place_of(reason: &StopReason) -> Option<Place> {
         | StopReason::EvaluationFailed { file, line, .. }
         | StopReason::Restarted { file, line, .. }
         | StopReason::RestartAbandoned { file, line, .. }
-        | StopReason::Forked { file, line, .. } => (file, line),
+        | StopReason::Forked { file, line, .. }
+        | StopReason::DataBreakpoint { file, line, .. } => (file, line),
         // its line lives on the `Where` the reset carries, rather than beside it
         StopReason::FrameReset(reset) => (&reset.frame.file, &reset.frame.line),
     };

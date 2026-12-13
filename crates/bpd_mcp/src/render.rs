@@ -11,6 +11,7 @@
 //!   beside it is the core type's own `Display`, so there is one wording rather
 //!   than one per front end
 
+use bpd_core::watch::DataBreakpoint;
 use bpd_core::{
     Binding, Difference, Evaluated, Jump, Jumped, LogRecord, Replacement, Replacements, Resolved,
     Restarted, Snapshot, Source, SourceBreakpoint, Stack, Stop, Threads, Transcript, Variables,
@@ -529,6 +530,11 @@ pub fn replaced(replacement: &Replacements) -> serde_json::Value {
             Binding::Unbound { reason } => {
                 format!("breakpoint {} is **unbound** now: {reason}", one.id)
             }
+            Binding::Watching { .. } => unreachable!(
+                "breakpoint {} was rebound by a code replacement, which rebinds \
+                 source breakpoints, and only a data breakpoint watches a place",
+                one.id
+            ),
         });
     }
 
@@ -663,6 +669,48 @@ pub fn breakpoints(
                     rendered["unbound"] = serde_json::json!(reason);
                     rendered["says"] = reason.to_string().into();
                 }
+                Binding::Watching { .. } => unreachable!(
+                    "breakpoint {} is a source breakpoint, and only a data \
+                     breakpoint is answered as watching a place",
+                    entry.id
+                ),
+            }
+            rendered
+        })
+        .collect()
+}
+
+/// how every data breakpoint of a set resolved
+///
+/// the place it watches when it is watching one, and the core's own words for
+/// why when it is not — never "set"
+pub fn data_breakpoints(
+    resolved: &[Resolved],
+    requested: &[DataBreakpoint],
+) -> Vec<serde_json::Value> {
+    resolved
+        .iter()
+        .map(|entry| {
+            let mut rendered = serde_json::json!({ "id": entry.id });
+            if let Some(asked) = requested.iter().find(|wanted| wanted.id == entry.id) {
+                rendered["place"] = asked.place.clone().into();
+            }
+            match &entry.binding {
+                Binding::Watching { place, evaluation } => {
+                    rendered["watching"] = true.into();
+                    rendered["evaluation"] = serde_json::json!(evaluation);
+                    rendered["says"] = format!("watching {place} for a write").into();
+                }
+                Binding::Unbound { reason } => {
+                    rendered["watching"] = false.into();
+                    rendered["unbound"] = serde_json::json!(reason);
+                    rendered["says"] = reason.to_string().into();
+                }
+                other => unreachable!(
+                    "data breakpoint {} is answered as watching a place or as \
+                     unbound, and was answered {other:?}",
+                    entry.id
+                ),
             }
             rendered
         })

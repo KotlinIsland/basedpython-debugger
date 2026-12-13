@@ -295,6 +295,19 @@ pub enum Binding {
         evaluation: Evaluation,
     },
 
+    /// a write of one key of one dict will stop the thread that makes it
+    ///
+    /// a data breakpoint's binding, and a separate variant for the reason
+    /// [`Binding::BoundInTemplate`] is one: there is no line and no code object
+    /// behind it. what is behind it is a dict cpython has been told to report
+    /// the mutations of, and the key it is watched for
+    Watching {
+        /// the key and the dict
+        place: crate::watch::Place,
+        /// how the condition will be answered on every hit
+        evaluation: Evaluation,
+    },
+
     /// nothing will stop, and this is why
     Unbound {
         /// what stood in the way
@@ -573,6 +586,38 @@ pub enum Unbound {
         reason: crate::source_map::Unmapped,
     },
 
+    /// a data breakpoint named a place this program has no such name for
+    ///
+    /// a place is named by asking about a variable or an expression of a held
+    /// frame, and the name lives in the process that minted it until a set of
+    /// data breakpoints leaves it out or its dict is freed. one from another
+    /// program, from before a restart, or made up is none of those
+    NoSuchPlace {
+        /// the id as the client gave it
+        place: String,
+    },
+
+    /// the dict a data breakpoint watched has been freed
+    ///
+    /// told unprompted, the moment it happens: a watch on a dict that no
+    /// longer exists can never fire, and leaving it reported as set would be a
+    /// breakpoint bound for ever to nothing. bpd keeps no reference to a
+    /// watched dict, so watching one does not keep it alive
+    PlaceFreed {
+        /// the place it was watching
+        place: crate::watch::Place,
+    },
+
+    /// a data breakpoint asked to stop on a read
+    ///
+    /// cpython's dict watchers are told about mutations and never about reads,
+    /// so a read cannot be seen. it is refused rather than set as a write
+    /// breakpoint, which would stop on something other than what was asked
+    ReadsAreNotSeen {
+        /// what was asked for
+        access: crate::watch::WatchAccess,
+    },
+
     /// the log message cannot be used
     LogMessageInvalid {
         /// the template as the client wrote it
@@ -653,6 +698,15 @@ impl Unbound {
             Self::Unmappable { .. } => false,
             // the log message is malformed
             Self::LogMessageInvalid { .. } => false,
+            // a place is minted by asking about one, and nothing the program
+            // does later makes an id it never minted into one
+            Self::NoSuchPlace { .. } => false,
+            // a freed dict is not coming back, and a new dict at the same
+            // address is a different dict
+            Self::PlaceFreed { .. } => false,
+            // reads are not something a dict watcher is told about, and that
+            // does not change while the program runs
+            Self::ReadsAreNotSeen { .. } => false,
         }
     }
 }
@@ -875,6 +929,37 @@ impl std::fmt::Display for Unbound {
                     None => write!(formatter, ": {reason}"),
                 }
             }
+            Self::NoSuchPlace { .. } | Self::PlaceFreed { .. } | Self::ReadsAreNotSeen { .. } => {
+                self.about_a_watch(formatter)
+            }
+        }
+    }
+}
+
+impl Unbound {
+    /// the reasons only a data breakpoint has, said apart from the rest so
+    /// that each list stays one a reader can hold
+    fn about_a_watch(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSuchPlace { place } => write!(
+                formatter,
+                "this program has no place named `{place}`. a place is named by \
+                 asking about a variable or an expression of a stopped program, \
+                 and its name lasts until a set of data breakpoints leaves it out \
+                 or its dict is freed"
+            ),
+            Self::PlaceFreed { place } => write!(
+                formatter,
+                "the dict it watched, holding {place}, has been freed, so nothing \
+                 can write it any more and the breakpoint can never fire"
+            ),
+            Self::ReadsAreNotSeen { access } => write!(
+                formatter,
+                "it asks to stop on a {access}, and only a write can be watched: \
+                 cpython's dict watchers are told about mutations and never about \
+                 reads. set it to stop on a write"
+            ),
+            other => unreachable!("`{other:?}` is not a reason only a data breakpoint has"),
         }
     }
 }
@@ -1013,6 +1098,11 @@ mod tests {
 
     /// every `Unbound` this test knows how to build, so the sweep below is
     /// about the enum rather than about three variants somebody picked
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one entry per variant, which is the point: a variant left out \
+                  of the list is a reason the sweep never checks"
+    )]
     fn every_reason() -> Vec<(Unbound, bool)> {
         use std::path::PathBuf;
         // every variant, not six of eleven. the comment used to say this and the
@@ -1093,6 +1183,31 @@ mod tests {
                     log: "{x".to_string(),
                     expression: None,
                     reason: "unbalanced brace".to_string(),
+                },
+                false,
+            ),
+            (
+                Unbound::NoSuchPlace {
+                    place: "place-9".to_string(),
+                },
+                false,
+            ),
+            (
+                Unbound::PlaceFreed {
+                    place: crate::watch::Place {
+                        id: "place-1".to_string(),
+                        key: "x".to_string(),
+                        holder: crate::watch::Holder::Dict {
+                            kind: "dict".to_string(),
+                            address: 0x10,
+                        },
+                    },
+                },
+                false,
+            ),
+            (
+                Unbound::ReadsAreNotSeen {
+                    access: crate::watch::WatchAccess::Read,
                 },
                 false,
             ),

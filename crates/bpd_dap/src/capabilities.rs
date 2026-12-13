@@ -20,8 +20,14 @@
 //!   changing the program by accident, so evaluation stays where the user asked
 //!   for it
 //! - **`supportsSetExpression`**, **`supportsFunctionBreakpoints`**,
-//!   **`supportsDataBreakpoints`**, **`supportsStepBack`**,
-//!   **`supportsRestartRequest`** — no capability behind them exists yet
+//!   **`supportsStepBack`**, **`supportsRestartRequest`** — no capability
+//!   behind them exists yet
+//! - **`supportsDataBreakpointBytes`** and **`supportsDataBreakpointModes`** —
+//!   a data breakpoint watches a key of a dict, through cpython's dict
+//!   watchers, and never a range of memory: an address in a cpython process
+//!   names an object's header, and a write to the object is not a write there.
+//!   the one access a breakpoint can have is a write, so there is no mode to
+//!   choose
 //! - **`supportsDelayedStackTraceLoading`** — [`bpd_core::Request::Stack`]
 //!   bounds a walk by how many frames from the top, and has no way to start
 //!   part way down. a client that paged from the middle would be answered from
@@ -105,6 +111,13 @@ pub fn capabilities() -> serde_json::Value {
         // chosen that goes through the others
         "supportsStepInTargetsRequest": true,
 
+        // `Request::DataBreakpointInfo` and `Request::SetDataBreakpoints`: a
+        // key of a dict, watched with cpython's dict watchers, holds the thread
+        // that wrote it. `accessTypes` is only ever `write` — a dict watcher is
+        // told about mutations and never about reads — and `canPersist` is
+        // false, because a place is one dict of one process
+        "supportsDataBreakpoints": true,
+
         "exceptionBreakpointFilters": [
             {
                 "filter": "raised",
@@ -150,6 +163,7 @@ mod tests {
             "supportTerminateDebuggee",
             "supportsConditionalBreakpoints",
             "supportsConfigurationDoneRequest",
+            "supportsDataBreakpoints",
             "supportsExceptionInfoRequest",
             "supportsExceptionOptions",
             "supportsGotoTargetsRequest",

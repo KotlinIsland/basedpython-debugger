@@ -96,6 +96,10 @@ struct Recorder {
     classes: Vec<bpd_core::ExceptionClass>,
     /// whether each launch said the program reads the adapter's stdin
     stdins: Vec<bool>,
+    /// what each data breakpoint question asked about
+    watched: Vec<bpd_core::watch::Target>,
+    /// the data breakpoint set as it really arrived
+    data: Vec<bpd_core::watch::DataBreakpoint>,
     /// what every request was addressed to, beside what it asked for
     ///
     /// naming the session is a capability like any other, and one the adapter
@@ -410,6 +414,49 @@ fn a_step_into_a_target_reaches_the_session_with_the_call_it_named() {
         .targets
         .clone();
     assert!(targets.contains(&Some(42)), "{targets:?}");
+}
+
+#[test]
+fn a_data_breakpoint_reaches_the_session_both_ways_dap_names_one() {
+    // the claim `reach_of_facet` makes about `Facet::WatchExpression`, and the
+    // other way beside it: a child of the locals the client was handed is a
+    // variable of the scope that holds it, and a name with no container is an
+    // expression of the frame
+    let asked = Asked::default();
+    drive(&asked);
+    let recorded = asked.lock().expect("the recorder is not poisoned");
+    assert_eq!(
+        recorded.watched,
+        [
+            bpd_core::watch::Target::Variable {
+                scope: bpd_core::Scope::Local,
+                name: "total".to_string(),
+                path: Vec::new(),
+            },
+            bpd_core::watch::Target::Expression {
+                expression: "config.timeout".to_string(),
+            },
+        ],
+        "`{}` did not reach the session as it was asked",
+        Facet::WatchExpression.name()
+    );
+    // the `dataId` the answer minted is what the set carried, with its
+    // condition, and under an id no source breakpoint holds
+    assert_eq!(recorded.data.len(), 1, "{:?}", recorded.data);
+    let watch = &recorded.data[0];
+    assert_eq!(
+        (watch.place.as_str(), watch.condition.as_deref()),
+        ("place-1", Some("total > 1"))
+    );
+    assert!(
+        recorded
+            .breakpoints
+            .iter()
+            .all(|breakpoint| breakpoint.id != watch.id),
+        "data breakpoint {} shares its id with a source breakpoint: {:?}",
+        watch.id,
+        recorded.breakpoints
+    );
 }
 
 #[test]
@@ -1204,6 +1251,28 @@ fn drive_until(asked: &Asked, ending: Told) -> Transcript {
         "evaluate",
         serde_json::json!({ "expression": "total + 1", "frameId": frame }),
     );
+    // a data breakpoint both ways DAP names one: a child of a container the
+    // client was handed, and an expression in a frame
+    answer(
+        &mut client_writes,
+        &mut reader,
+        "dataBreakpointInfo",
+        serde_json::json!({ "variablesReference": local, "name": "total" }),
+    );
+    let info = answer(
+        &mut client_writes,
+        &mut reader,
+        "dataBreakpointInfo",
+        serde_json::json!({ "name": "config.timeout", "frameId": frame }),
+    );
+    answer(
+        &mut client_writes,
+        &mut reader,
+        "setDataBreakpoints",
+        serde_json::json!({ "breakpoints": [
+            { "dataId": info["body"]["dataId"], "condition": "total > 1" },
+        ] }),
+    );
     // moving where the program will carry on from. `goto` carries a target
     // rather than a line, and `gotoTargets` is where one comes from — so the
     // two are driven together, and the target is used against the thread it
@@ -1772,6 +1841,17 @@ impl Launcher for Fake {
     }
 }
 
+/// the one place this fake can watch
+fn watched_place() -> bpd_core::watch::Place {
+    bpd_core::watch::Place {
+        id: "place-1".to_string(),
+        key: "total".to_string(),
+        holder: bpd_core::watch::Holder::Module {
+            name: "fake".to_string(),
+        },
+    }
+}
+
 fn stop_at(number: u64, reason: StopReason) -> Stop {
     Reported {
         stop: number,
@@ -1920,6 +2000,12 @@ impl Session for FakeSession {
             }
             if let Request::Step { target, .. } = &request {
                 recorder.targets.push(*target);
+            }
+            if let Request::DataBreakpointInfo { target, .. } = &request {
+                recorder.watched.push(target.clone());
+            }
+            if let Request::SetDataBreakpoints { breakpoints } = &request {
+                recorder.data.clone_from(breakpoints);
             }
             match &request {
                 Request::Evaluate {
@@ -2239,6 +2325,24 @@ impl Session for FakeSession {
                 mode: Mode::NonStop,
             }),
             Request::WatchRecompositions { on } => Response::WatchingRecompositions { on },
+            Request::DataBreakpointInfo { .. } => {
+                Response::DataBreakpointInfo(bpd_core::watch::Watchable::Place {
+                    place: watched_place(),
+                })
+            }
+            Request::SetDataBreakpoints { breakpoints } => Response::DataBreakpointsResolved {
+                resolved: breakpoints
+                    .iter()
+                    .map(|breakpoint| Resolved {
+                        id: breakpoint.id,
+                        binding: Binding::Watching {
+                            place: watched_place(),
+                            evaluation: Evaluation::Expression,
+                        },
+                        waiting_for: None,
+                    })
+                    .collect(),
+            },
             Request::StepInTargets { .. } => {
                 Response::StepInTargets(vec![bpd_core::StepInTarget {
                     offset: 42,

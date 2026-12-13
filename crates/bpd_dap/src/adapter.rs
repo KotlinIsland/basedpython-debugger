@@ -78,6 +78,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bpd_core::watch::{
+    DataBreakpoint, Held as Kept, Hop, Target, WatchAccess, Watchable, Write as Written,
+};
 use bpd_core::{
     Addressed, Binding, Detail, Evaluated, Forwarded, FrameId, LogRecord, Progress, Reporting,
     Request, Resolved, Response, Running, Scope, Selection, SessionId, SourceBreakpoint, StepKind,
@@ -569,6 +572,13 @@ struct Adapter {
     /// asks before there is a program: refused there, the stream began at the
     /// first stop, after the frames it was asked for
     watch: Option<bool>,
+    /// the data breakpoints the last `setDataBreakpoints` asked for, under the
+    /// ids this adapter minted them with
+    ///
+    /// not held for a program that does not exist yet, and not sent again to
+    /// one that starts later: a `dataId` names one dict of one process, and
+    /// there is no place in a program that has not run
+    data: Vec<DataBreakpoint>,
 }
 
 /// how a connection's session came to it
@@ -617,6 +627,7 @@ impl Adapter {
             unarmed: BTreeSet::new(),
             exceptions: Exceptions::default(),
             watch: None,
+            data: Vec::new(),
         }
     }
 
@@ -930,6 +941,8 @@ impl Adapter {
             Some("next") => self.step(message, StepKind::Over),
             Some("stepIn") => self.step(message, StepKind::In),
             Some("stepInTargets") => self.step_in_targets(message),
+            Some("dataBreakpointInfo") => self.data_breakpoint_info(message),
+            Some("setDataBreakpoints") => self.set_data_breakpoints(message),
             Some("stepOut") => self.step(message, StepKind::Out),
             Some("gotoTargets") => self.goto_targets(message),
             Some("goto") => self.goto(message),
@@ -1606,13 +1619,7 @@ impl Adapter {
         let requested = arguments["breakpoints"].as_array().unwrap_or(&empty);
         for requested in requested {
             if !requested["hitCondition"].is_null() {
-                return Err(Aborted::Refuse(
-                    "this client sent a `hitCondition`. DAP carries one as a string whose \
-                     meaning is a per-client convention — `>5`, `=5`, `%5` and a bare `5` \
-                     are read differently by different debuggers — so bpd does not \
-                     advertise the capability and will not guess which was meant"
-                        .to_string(),
-                ));
+                return Err(Aborted::Refuse(HIT_CONDITION.to_string()));
             }
             let line = requested["line"]
                 .as_u64()
@@ -2875,53 +2882,10 @@ impl Adapter {
         scope: Scope,
         path: &[Step],
     ) -> Result<Vec<serde_json::Value>, Aborted> {
-        // read to the depth the configuration asks for **below** the level being
-        // listed, and at least one: a variable's line shows what it holds, and
-        // what a container holds is one level below it. reading to exactly the
-        // level listed — which this used to — left every container's line as
-        // the depth notice and nothing of the program's
-        let below = self.configuration().variables.depth.max(1);
-        let detail = Detail {
-            depth: u32::try_from(path.len())
-                .ok()
-                .and_then(|listed| listed.checked_add(below))
-                .ok_or_else(|| {
-                    Aborted::from("a value cannot be expanded four billion levels down")
-                })?,
-            ..self.configuration().variables
-        };
-
-        let read = match self.ask(Request::Variables {
-            frame,
-            scope,
-            detail,
-            selection: selecting(path)?,
-        })? {
-            Response::Variables(read) => read,
-            other => unreachable!("a scope read was answered with {other:?}"),
-        };
-
-        let mut listed = Vec::new();
-
+        let read = self.read_at(frame, scope, path)?;
         if let Some((name, rest)) = path.split_first() {
-            let Step::Attribute(name) = name else {
-                unreachable!("the first step into a scope is one of its names, and was {name}")
-            };
-            let entry = read
-                .entries
-                .iter()
-                .find(|entry| entry.name == *name)
-                .ok_or_else(|| {
-                    Aborted::Refuse(format!(
-                        "the {scope} scope of {frame} no longer holds `{name}`. the \
-                         value was read again to open it and the program has \
-                         changed since — every thread but the held one keeps \
-                         running"
-                    ))
-                })?;
-            let node = crate::handles::walk(&entry.value, rest)
-                .map_err(|lost| Aborted::Refuse(lost.to_string()))?;
-
+            let node = opened(&read, frame, scope, name, rest)?;
+            let mut listed = Vec::new();
             for child in crate::handles::children(node) {
                 let mut deeper = path.to_vec();
                 deeper.push(child.step);
@@ -2942,7 +2906,51 @@ impl Adapter {
             listed.extend(crate::render::left_out(node).map(left_out));
             return Ok(listed);
         }
+        Ok(self.listed_scope(frame, scope, &read))
+    }
 
+    /// what a scope read finds at `path`, read again to open it
+    fn read_at(
+        &mut self,
+        frame: FrameId,
+        scope: Scope,
+        path: &[Step],
+    ) -> Result<bpd_core::Variables, Aborted> {
+        // read to the depth the configuration asks for **below** the level being
+        // listed, and at least one: a variable's line shows what it holds, and
+        // what a container holds is one level below it. reading to exactly the
+        // level listed — which this used to — left every container's line as
+        // the depth notice and nothing of the program's
+        let below = self.configuration().variables.depth.max(1);
+        let detail = Detail {
+            depth: u32::try_from(path.len())
+                .ok()
+                .and_then(|listed| listed.checked_add(below))
+                .ok_or_else(|| {
+                    Aborted::from("a value cannot be expanded four billion levels down")
+                })?,
+            ..self.configuration().variables
+        };
+
+        match self.ask(Request::Variables {
+            frame,
+            scope,
+            detail,
+            selection: selecting(path)?,
+        })? {
+            Response::Variables(read) => Ok(read),
+            other => unreachable!("a scope read was answered with {other:?}"),
+        }
+    }
+
+    /// a scope's own names, as `variables` lists them
+    fn listed_scope(
+        &mut self,
+        frame: FrameId,
+        scope: Scope,
+        read: &bpd_core::Variables,
+    ) -> Vec<serde_json::Value> {
+        let mut listed = Vec::new();
         for entry in &read.entries {
             let reference = if expandable(&entry.value) {
                 self.handles.add(Handle::Nested {
@@ -2976,8 +2984,7 @@ impl Adapter {
             }));
         }
         listed.extend(read.omitted.iter().map(left_out));
-
-        Ok(listed)
+        listed
     }
 
     fn set_variable(&mut self, message: &Incoming) -> Answered {
@@ -3342,6 +3349,234 @@ impl Adapter {
             })
             .collect();
         self.respond(message, Some(serde_json::json!({ "targets": listed })))?;
+        Ok(())
+    }
+
+    /// what a data breakpoint could watch: a child of a container the client
+    /// was handed, or an expression resolved in a frame
+    ///
+    /// a refusal is an answer here rather than an error: DAP's own shape for
+    /// "nothing can be watched" is a `dataId` of null and the reason as the
+    /// `description`, which is what a client shows the user
+    fn data_breakpoint_info(&mut self, message: &Incoming) -> Answered {
+        let arguments = &message.arguments;
+        if arguments["asAddress"] == true || !arguments["bytes"].is_null() {
+            return Err(Aborted::Refuse(
+                "this client asked about an address. a data breakpoint in bpd \
+                 watches a key of a dict — a global, an attribute or a dict \
+                 entry — through cpython's dict watchers, and never memory: an \
+                 address in a cpython process names an object's header, and a \
+                 write to the object is not a write there"
+                    .to_string(),
+            ));
+        }
+        if !arguments["mode"].is_null() {
+            return Err(Aborted::Refuse(
+                "this client sent a `mode`, and bpd advertises no data breakpoint \
+                 modes: the one access a data breakpoint can have is a write"
+                    .to_string(),
+            ));
+        }
+        let name = arguments["name"]
+            .as_str()
+            .ok_or("a `dataBreakpointInfo` request arrived with no `name`")?;
+        let (frame, target) = match arguments["variablesReference"].as_i64() {
+            Some(reference) => self.child_named(reference, name)?,
+            None => (
+                self.frame_of_an_expression(arguments)?,
+                Target::Expression {
+                    expression: name.to_string(),
+                },
+            ),
+        };
+        let body = match self.ask(Request::DataBreakpointInfo { frame, target })? {
+            Response::DataBreakpointInfo(Watchable::Place { place }) => serde_json::json!({
+                "dataId": place.id,
+                "description": place.to_string(),
+                "accessTypes": ["write"],
+                // a place is one dict of one process, and a session that
+                // restored it into another would be watching nothing
+                "canPersist": false,
+            }),
+            Response::DataBreakpointInfo(Watchable::Refused { reason }) => serde_json::json!({
+                "dataId": serde_json::Value::Null,
+                "description": reason.to_string(),
+            }),
+            other => unreachable!("a data breakpoint question was answered with {other:?}"),
+        };
+        self.respond(message, Some(body))?;
+        Ok(())
+    }
+
+    /// the frame a `dataBreakpointInfo` names an expression in
+    fn frame_of_an_expression(&self, arguments: &serde_json::Value) -> Result<FrameId, Aborted> {
+        let reference = arguments["frameId"].as_i64().ok_or(
+            "a `dataBreakpointInfo` with no `variablesReference` names an \
+             expression, and it arrived with no `frameId`. bpd resolves an \
+             expression **in a frame**: which dict a name is stored in is the \
+             frame's answer, and there is no frameless global scope to ask \
+             instead",
+        )?;
+        match self.handles.get(reference) {
+            Some(Handle::Frame(frame)) => Ok(*frame),
+            Some(Handle::TemplateFrame(_)) => Err(Aborted::Refuse(format!(
+                "{reference} is a django template frame, where an expression is \
+                 template syntax and names no place a python write is stored. \
+                 ask from the python frame that renders it"
+            ))),
+            Some(other) => Err(Aborted::Refuse(format!(
+                "{reference} names {other:?}, not a frame"
+            ))),
+            None => Err(stale(reference)),
+        }
+    }
+
+    /// the target a child of a variables container names
+    ///
+    /// a scope's own name is that name, and anything deeper is the path the
+    /// container was opened down: the agent walks the same steps again in the
+    /// program as it is now, and says so when one no longer lands
+    fn child_named(&mut self, reference: i64, name: &str) -> Result<(FrameId, Target), Aborted> {
+        let (frame, scope, path) = match self.handles.get(reference).cloned() {
+            Some(Handle::Scope { frame, scope }) => (frame, scope, Vec::new()),
+            Some(Handle::Locals { frame }) => (frame, self.scope_holding(frame, name)?, Vec::new()),
+            Some(Handle::Nested { frame, scope, path }) => {
+                let read = self.read_at(frame, scope, &path)?;
+                let (root, rest) = path
+                    .split_first()
+                    .expect("a nested reference is minted with the name it opens");
+                let node = opened(&read, frame, scope, root, rest)?;
+                let step = crate::handles::children(node)
+                    .into_iter()
+                    .find(|child| child.name == name)
+                    .map(|child| child.step)
+                    .ok_or_else(|| {
+                        Aborted::Refuse(format!(
+                            "{reference} no longer holds a `{name}`. the value was \
+                             read again to find it and the program has changed \
+                             since — every thread but the held one keeps running"
+                        ))
+                    })?;
+                let mut path = path;
+                path.push(step);
+                (frame, scope, path)
+            }
+            Some(Handle::Stored { .. }) => {
+                return Err(Aborted::Refuse(format!(
+                    "{reference} is inside a value an evaluation produced, which is \
+                     kept nowhere a write could be seen from: finding it again \
+                     would mean running the expression again. ask about the \
+                     expression itself, with `frameId`, and bpd resolves it to \
+                     where it is stored"
+                )));
+            }
+            Some(other) => {
+                return Err(Aborted::Refuse(format!(
+                    "{reference} names {other:?}, which is not a python scope or \
+                     a value in one, so nothing in it is a place a data \
+                     breakpoint can watch"
+                )));
+            }
+            None => return Err(stale(reference)),
+        };
+        let Some((root, rest)) = path.split_first() else {
+            return Ok((
+                frame,
+                Target::Variable {
+                    scope,
+                    name: name.to_string(),
+                    path: Vec::new(),
+                },
+            ));
+        };
+        let Step::Attribute(root) = root else {
+            unreachable!("the first step into a scope is one of its names, and was {root}")
+        };
+        let path = rest.iter().map(hop_of).collect::<Result<_, _>>()?;
+        Ok((
+            frame,
+            Target::Variable {
+                scope,
+                name: root.clone(),
+                path,
+            },
+        ))
+    }
+
+    /// the data breakpoints to set, replacing the last set
+    fn set_data_breakpoints(&mut self, message: &Incoming) -> Answered {
+        let requested = message.arguments["breakpoints"]
+            .as_array()
+            .ok_or("a `setDataBreakpoints` request arrived with no `breakpoints`")?;
+        let mut wanted: Vec<DataBreakpoint> = Vec::with_capacity(requested.len());
+        for requested in requested {
+            if !requested["hitCondition"].is_null() {
+                return Err(Aborted::Refuse(HIT_CONDITION.to_string()));
+            }
+            let place = requested["dataId"]
+                .as_str()
+                .ok_or("a data breakpoint arrived with no `dataId`")?;
+            let access = match requested["accessType"].as_str() {
+                None | Some("write") => WatchAccess::Write,
+                Some("read") => WatchAccess::Read,
+                Some("readWrite") => WatchAccess::ReadWrite,
+                Some(other) => {
+                    return Err(Aborted::Refuse(format!(
+                        "`{other}` is not an access type DAP defines, which are \
+                         `read`, `write` and `readWrite`"
+                    )));
+                }
+            };
+            let condition = requested["condition"].as_str().map(ToString::to_string);
+            // the id of the one asked for before, when it is asked for again
+            // unchanged: a client sends the whole list on every change, and the
+            // breakpoint it did not touch is the same breakpoint, hits and all
+            let kept = self
+                .data
+                .iter()
+                .find(|old| {
+                    old.place == place
+                        && old.access == access
+                        && old.condition == condition
+                        && !wanted.iter().any(|new| new.id == old.id)
+                })
+                .map(|old| old.id);
+            let id = kept.unwrap_or_else(|| self.breakpoints.mint());
+            let mut breakpoint = DataBreakpoint::on(id, place).accessing(access);
+            breakpoint.condition = condition;
+            wanted.push(breakpoint);
+        }
+
+        let resolved = if self.session.is_none() {
+            wanted
+                .iter()
+                .map(DataBreakpoint::without_a_program)
+                .collect()
+        } else {
+            match self.ask(Request::SetDataBreakpoints {
+                breakpoints: wanted.clone(),
+            })? {
+                Response::DataBreakpointsResolved { resolved } => resolved,
+                other => unreachable!("a data breakpoint set was answered with {other:?}"),
+            }
+        };
+        let answers: Vec<serde_json::Value> = wanted
+            .iter()
+            .map(|breakpoint| {
+                let found = resolved
+                    .iter()
+                    .find(|entry| entry.id == breakpoint.id)
+                    .unwrap_or_else(|| {
+                        unreachable!(
+                            "data breakpoint {} was set and the agent said nothing about it",
+                            breakpoint.id
+                        )
+                    });
+                rendered_watch(found)
+            })
+            .collect();
+        self.data = wanted;
+        self.respond(message, Some(serde_json::json!({ "breakpoints": answers })))?;
         Ok(())
     }
 
@@ -3980,6 +4215,15 @@ impl Adapter {
     /// say what loading a file changed about the breakpoint set
     fn rebound(&mut self, rebound: &[Resolved]) -> Answered {
         for resolved in rebound {
+            // a data breakpoint whose dict was freed, said when it happened.
+            // the ids are one counter, so an id is one kind or the other
+            if self.data.iter().any(|watched| watched.id == resolved.id) {
+                self.event(
+                    "breakpoint",
+                    &serde_json::json!({ "reason": "changed", "breakpoint": rendered_watch(resolved) }),
+                )?;
+                continue;
+            }
             let requested = self.breakpoints.requested(resolved.id);
             let Some(requested) = requested else {
                 continue;
@@ -4581,6 +4825,23 @@ fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
             ),
             Vec::new(),
         ),
+        // DAP's own reason. the stop is made after the write, in the frame
+        // that made it, so where the thread is held is the instruction after
+        // the store and each write says the line it was made on
+        StopReason::DataBreakpoint {
+            breakpoints,
+            writes,
+            file,
+            line,
+        } => (
+            "data breakpoint",
+            format!(
+                "{} — held at {}, after the write",
+                writes.iter().map(said_of).collect::<Vec<_>>().join("; "),
+                bpd_core::place(file, *line)
+            ),
+            breakpoints.clone(),
+        ),
         // `StopReason` is `#[non_exhaustive]`: a reason this adapter has not
         // been taught is reported as itself rather than as one it knows
         other => ("pause", format!("{other:?}"), Vec::new()),
@@ -4746,7 +5007,99 @@ fn rendered_binding(resolved: &Resolved, requested: &SourceBreakpoint) -> serde_
             // bind on import
             "reason": if reason.will_bind_later() { "pending" } else { "failed" },
         }),
+        Binding::Watching { .. } => unreachable!(
+            "breakpoint {} is a source breakpoint, and only a data breakpoint is \
+             answered as watching a place",
+            resolved.id
+        ),
     }
+}
+
+/// a data breakpoint as the client is told it
+fn rendered_watch(resolved: &Resolved) -> serde_json::Value {
+    match &resolved.binding {
+        Binding::Watching { place, .. } => serde_json::json!({
+            "id": resolved.id,
+            "verified": true,
+            "message": format!("watching {place} for a write"),
+        }),
+        Binding::Unbound { reason } => serde_json::json!({
+            "id": resolved.id,
+            "verified": false,
+            "message": reason.to_string(),
+            "reason": if reason.will_bind_later() { "pending" } else { "failed" },
+        }),
+        other => unreachable!(
+            "data breakpoint {} is answered as watching a place or as unbound, and \
+             was answered {other:?}",
+            resolved.id
+        ),
+    }
+}
+
+/// one write, as the sentence a `stopped` event carries
+fn said_of(write: &Written) -> String {
+    let held = |held: &Kept| match held {
+        Kept::Absent => "nothing".to_string(),
+        Kept::Value { value } => summary(value),
+        Kept::Unread { kind } => {
+            format!("unread — looking the key up raised `{kind}`")
+        }
+    };
+    format!(
+        "{} {} by `{}` at {}: {} before, {} after",
+        write.place,
+        write.change,
+        write.function,
+        bpd_core::place(&write.file, write.line),
+        held(&write.before),
+        held(&write.after),
+    )
+}
+
+/// one step of a variables path, as a data breakpoint's target carries it
+fn hop_of(step: &Step) -> Result<Hop, Aborted> {
+    let position = |index: usize| {
+        u32::try_from(index).map_err(|_| {
+            Aborted::from("a position past four billion is not one a data breakpoint can name")
+        })
+    };
+    Ok(match step {
+        Step::Attribute(name) => Hop::Attribute(name.clone()),
+        Step::Item(index) => Hop::Item(position(*index)?),
+        Step::Key(index) => Hop::Key(position(*index)?),
+        Step::Value(index) => Hop::Value(position(*index)?),
+    })
+}
+
+/// the value a path into a scope names, in a read of that scope
+///
+/// the path was recorded against an earlier read, and the read is a new one:
+/// a name the scope no longer holds, or a step that no longer lands, is said
+/// rather than answered about whatever is there now
+fn opened<'v>(
+    read: &'v bpd_core::Variables,
+    frame: FrameId,
+    scope: Scope,
+    name: &Step,
+    rest: &[Step],
+) -> Result<&'v Value, Aborted> {
+    let Step::Attribute(name) = name else {
+        unreachable!("the first step into a scope is one of its names, and was {name}")
+    };
+    let entry = read
+        .entries
+        .iter()
+        .find(|entry| entry.name == *name)
+        .ok_or_else(|| {
+            Aborted::Refuse(format!(
+                "the {scope} scope of {frame} no longer holds `{name}`. the \
+                 value was read again to open it and the program has \
+                 changed since — every thread but the held one keeps \
+                 running"
+            ))
+        })?;
+    crate::handles::walk(&entry.value, rest).map_err(|lost| Aborted::Refuse(lost.to_string()))
 }
 
 /// what a scope read covers to list what is at `path` in it
@@ -5089,6 +5442,12 @@ impl Reporting for Events<'_> {
     }
 }
 
+/// why a `hitCondition` is refused, on a breakpoint of either kind
+const HIT_CONDITION: &str = "this client sent a `hitCondition`. DAP carries one as a string whose \
+     meaning is a per-client convention — `>5`, `=5`, `%5` and a bare `5` \
+     are read differently by different debuggers — so bpd does not \
+     advertise the capability and will not guess which was meant";
+
 /// what one DAP `setBreakpoints` asked for, for one line
 struct Wanted {
     line: u32,
@@ -5128,14 +5487,22 @@ struct FileBreakpoints {
 }
 
 impl FileBreakpoints {
+    /// a breakpoint id nothing else holds
+    ///
+    /// one counter for both kinds: DAP's `breakpoint` event names a breakpoint
+    /// by id alone, so a data breakpoint and a source one must never share one
+    const fn mint(&mut self) -> u32 {
+        self.next += 1;
+        self.next
+    }
+
     /// replace one file's breakpoints, and return the file's new set
     fn replace(&mut self, file: &Path, wanted: &[Wanted]) -> Vec<SourceBreakpoint> {
         let mine: Vec<SourceBreakpoint> = wanted
             .iter()
             .map(|wanted| {
-                self.next += 1;
                 let mut breakpoint =
-                    SourceBreakpoint::at(self.next, file.to_path_buf(), wanted.line);
+                    SourceBreakpoint::at(self.mint(), file.to_path_buf(), wanted.line);
                 breakpoint.condition.clone_from(&wanted.condition);
                 breakpoint.log.clone_from(&wanted.log);
                 breakpoint.after.clone_from(&None);

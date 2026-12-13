@@ -216,6 +216,31 @@ pub enum StopReason {
         line: u32,
     },
 
+    /// a thread wrote a place a data breakpoint watches
+    ///
+    /// the stop is made **after** the write, never inside it: cpython reports
+    /// a dict's mutation from the middle of making it, and a thread held there
+    /// would let every other thread change a dict whose own change was half
+    /// done. so the write is recorded where it happens and the thread is held
+    /// at the next instruction it runs in the frame that made it — or, if that
+    /// frame was left first, in the frame it came back to. the line here is
+    /// where the thread is held; the line each write was made on is in the
+    /// write
+    DataBreakpoint {
+        /// every data breakpoint that decided to stop here, smallest id first
+        breakpoints: Vec<u32>,
+        /// what each of them saw written, in the order the writes were made
+        ///
+        /// more than one when one call wrote more than once — an `update` of
+        /// two watched keys — because the thread runs no instruction of the
+        /// frame between them
+        writes: Vec<crate::watch::Write>,
+        /// the `co_filename` of the code object the thread is held in
+        file: String,
+        /// the line it is held on
+        line: u32,
+    },
+
     /// a step the debugger asked for completed
     ///
     /// this says what **one thread** did. every other thread in the process

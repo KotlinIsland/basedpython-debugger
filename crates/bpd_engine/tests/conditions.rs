@@ -125,6 +125,9 @@ fn evaluation(resolved: &Resolved) -> Evaluation {
         Binding::Unbound { reason } => {
             panic!("breakpoint {} did not bind: {reason}", resolved.id)
         }
+        Binding::Watching { .. } => {
+            unreachable!("breakpoint {} is a source breakpoint", resolved.id)
+        }
     }
 }
 
@@ -136,6 +139,9 @@ fn unbound(resolved: &Resolved) -> &Unbound {
             "breakpoint {} bound to line {line}, and was not supposed to",
             resolved.id
         ),
+        Binding::Watching { .. } => {
+            unreachable!("breakpoint {} is a source breakpoint", resolved.id)
+        }
     }
 }
 

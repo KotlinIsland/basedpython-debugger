@@ -325,6 +325,35 @@ fn step(name: &'static str, title: &'static str, what: &str) -> Tool {
     }
 }
 
+/// which of a breakpoint's qualifying hits act, as either kind of breakpoint
+/// takes it
+fn hits() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "which of the qualifying hits \
+            to act on. a hit qualifies when the \
+            condition was true, or when there is no \
+            condition; one whose condition raised \
+            does not count. this is typed rather \
+            than a string, because `>5`, `=5`, `%5` \
+            and a bare `5` mean different things in \
+            different debuggers and a debugger that \
+            guessed would stop on the wrong pass",
+        "properties": {
+            "hits": { "type": "string",
+                "enum": ["exactly", "at_least", "every"],
+                "description":
+                    "`exactly` the nth hit and \
+                     nothing after it, `at_least` the \
+                     nth and every one after, `every` \
+                     nth hit" },
+            "count": { "type": "integer", "minimum": 1 },
+        },
+        "required": ["hits", "count"],
+        "additionalProperties": false,
+    })
+}
+
 /// every tool this server offers, in the order an agent meets them
 #[expect(
     clippy::too_many_lines,
@@ -414,30 +443,7 @@ pub fn tools() -> Vec<Tool> {
                                      rather than failing later. one that raises \
                                      **stops**, carrying the exception — it has \
                                      not said `false`" },
-                                "hits": {
-                                    "type": "object",
-                                    "description": "which of the qualifying hits \
-                                        to act on. a hit qualifies when the \
-                                        condition was true, or when there is no \
-                                        condition; one whose condition raised \
-                                        does not count. this is typed rather \
-                                        than a string, because `>5`, `=5`, `%5` \
-                                        and a bare `5` mean different things in \
-                                        different debuggers and a debugger that \
-                                        guessed would stop on the wrong pass",
-                                    "properties": {
-                                        "hits": { "type": "string",
-                                            "enum": ["exactly", "at_least", "every"],
-                                            "description":
-                                                "`exactly` the nth hit and \
-                                                 nothing after it, `at_least` the \
-                                                 nth and every one after, `every` \
-                                                 nth hit" },
-                                        "count": { "type": "integer", "minimum": 1 },
-                                    },
-                                    "required": ["hits", "count"],
-                                    "additionalProperties": false,
-                                },
+                                "hits": hits(),
                                 "log": { "type": "string", "description":
                                     "produce a log record instead of stopping. \
                                      `{...}` is a python expression evaluated in \
@@ -474,6 +480,131 @@ pub fn tools() -> Vec<Tool> {
                                 },
                             }),
                             &["file", "line"],
+                        ),
+                    },
+                }),
+                &["breakpoints"],
+            ),
+        },
+        Tool {
+            name: "data_breakpoint_info",
+            title: "find the place a write to a variable would be stored",
+            description: "resolve what to watch, in a frame of a held thread, to \
+                a **place** — one key of one dict — and answer its `id`, which is \
+                what `set_data_breakpoints` takes. the place is fixed now: `a.b.c` \
+                watches `c` in the dict `a.b` is at this moment, whatever `a.b` \
+                comes to mean later.\n\n\
+                name it either by `expression` — a name, `value.attribute` or \
+                `mapping[key]`, everything before the last step evaluated as the \
+                program's own code — or by `scope` and `name`, with `path` the \
+                steps a `variables` answer was opened down. what cpython's dict \
+                watchers cannot see is refused with the reason rather than \
+                watched hollowly: a function's local (since PEP 667 a slot of \
+                its frame, not a key of a dict), a `__slots__` member or a \
+                property, an attribute of a builtin type, a list element, a key \
+                that is not a `str`."
+                .to_string(),
+            schema: {
+                // no `detail`: a place is a key and a dict, and nothing of a
+                // value is read to answer one
+                let mut properties = serde_json::json!({
+                    "session": integer(SESSION),
+                    "stop": integer(STOP),
+                    "frame": integer(FRAME),
+                });
+                properties["expression"] = serde_json::json!({
+                    "type": "string",
+                    "description": "what to watch, as python: a name, \
+                                    `value.attribute` or `mapping[key]`. not with \
+                                    `scope` and `name`",
+                });
+                properties["scope"] = serde_json::json!({
+                    "type": "string",
+                    "enum": ["local", "cell", "free", "global"],
+                    "description": "the scope `name` is in. with `name`, and not \
+                                    with `expression`",
+                });
+                properties["name"] = serde_json::json!({
+                    "type": "string",
+                    "description": "a name of `scope`, as `variables` lists it",
+                });
+                properties["path"] = serde_json::json!({
+                    "type": "array",
+                    "description": "the steps from `name`'s value to what to watch, \
+                                    as a variables view opens them. walked again on \
+                                    the program as it is now, and a step that no \
+                                    longer lands is said rather than guessed past",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "hop": {
+                                "type": "string",
+                                "enum": ["attribute", "item", "key", "value"],
+                                "description": "`attribute` by name, `item` of a \
+                                                list or tuple by position, and the \
+                                                `key` or the `value` of a \
+                                                mapping's nth entry",
+                            },
+                            "at": {
+                                "description": "the attribute's name, or the \
+                                                position counting from 0",
+                            },
+                        },
+                        "required": ["hop", "at"],
+                        "additionalProperties": false,
+                    },
+                });
+                object(properties, &[])
+            },
+        },
+        Tool {
+            name: "set_data_breakpoints",
+            title: "replace the whole data breakpoint set",
+            description: "replace **every** data breakpoint with this set — not a \
+                delta. each names a `place` by the id `data_breakpoint_info` \
+                answered, and stops the thread that **writes** it: an assignment, \
+                a `del`, a `setattr`, a `clear()`, the key copied in by an update \
+                of an empty dict. storing the object a key already holds is not a \
+                write. ids are the position in this list, counting from one, and \
+                apart from the source breakpoints' ids.\n\n\
+                the stop is made **after** the write, in the frame that made it, \
+                at its next instruction — so the program already holds the new \
+                value and the answer carries what the key held before and after. \
+                writes bpd itself makes for a client are not the program's and \
+                stop nothing. only a write can be watched: cpython's dict \
+                watchers are never told about a read, so `access: read` is \
+                refused when it is set. a place whose dict is freed is reported \
+                in `rebound_data_breakpoints` on the next answer about the \
+                program."
+                .to_string(),
+            schema: object(
+                serde_json::json!({
+                    "session": integer(SESSION),
+                    "breakpoints": {
+                        "type": "array",
+                        "description": "the whole set. an empty array clears them all",
+                        "items": object(
+                            serde_json::json!({
+                                "place": { "type": "string", "description":
+                                    "the `id` of a place `data_breakpoint_info` \
+                                     answered in this process" },
+                                "access": {
+                                    "type": "string",
+                                    "enum": ["write", "read", "read_write"],
+                                    "default": "write",
+                                    "description": "what stops. only `write` can \
+                                        be watched, and the other two are refused \
+                                        with the reason",
+                                },
+                                "condition": { "type": "string", "description":
+                                    "a python expression that has to be true, \
+                                     evaluated in the frame that wrote, after the \
+                                     write. one that does not compile leaves the \
+                                     breakpoint unbound. one that raises **stops**, \
+                                     carrying the exception" },
+                                "hits": hits(),
+                            }),
+                            &["place"],
                         ),
                     },
                 }),

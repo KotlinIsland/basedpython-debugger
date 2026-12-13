@@ -124,6 +124,9 @@ fn bound(resolved: &[Resolved]) {
             Binding::Unbound { reason } => {
                 panic!("breakpoint {} did not bind: {reason}", resolution.id)
             }
+            Binding::Watching { .. } => {
+                unreachable!("breakpoint {} is a source breakpoint", resolution.id)
+            }
         }
     }
 }
