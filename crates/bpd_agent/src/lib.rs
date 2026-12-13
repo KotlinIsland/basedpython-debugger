@@ -13,6 +13,7 @@ mod armed;
 mod attach;
 mod breakpoints;
 mod bytecode;
+mod catches;
 mod cells;
 // the `sitecustomize` a child is entered through is portable, but what decides
 // whether children are debugged at all is `debugChildren` — and that is refused
@@ -413,6 +414,7 @@ fn on_py_start<'py>(
     code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     // the one code object this event is armed *locally* on, and the one place
     // in the agent where deciding needs the frame — the question is which
     // django node is about to render, and the node is only reachable there.
@@ -492,6 +494,7 @@ fn on_line<'py>(
     code: &Bound<'py, PyAny>,
     line: u32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     // this line is being run by a condition or a log message of ours, not by
     // the program. it is not a hit, and it must not be disabled either — the
     // program will reach it for real later and has to be offered it then
@@ -653,6 +656,7 @@ fn on_instruction<'py>(
     code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     if !steps::armed_here() {
         return Ok(python.None().into_bound(python));
     }
@@ -692,7 +696,7 @@ fn on_instruction<'py>(
 /// held in — and worse, it keeps `armed::armed_anywhere()` true, which is what
 /// stops the interpreter being told to forget a location. one leaked that way
 /// costs the whole process its `DISABLE` for the rest of the run
-fn left_armed_here(python: Python<'_>) -> PyResult<()> {
+pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<()> {
     steps::cancel(python)?;
     restarts::cancel(python)?;
     unwinds::cancel(python)
@@ -910,6 +914,7 @@ fn on_py_return<'py>(
     _offset: i32,
     returned: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Returned)?;
     }
@@ -943,6 +948,7 @@ fn on_py_resume<'py>(
     _code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
@@ -961,6 +967,7 @@ fn on_py_throw<'py>(
     _offset: i32,
     _thrown: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
@@ -980,6 +987,7 @@ fn on_py_unwind<'py>(
     _offset: i32,
     exception: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
     }
@@ -1046,6 +1054,7 @@ fn on_raise<'py>(
     offset: i32,
     exception: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let _ours = catches::ours();
     // a library raising is not the program raising. it is reported where it
     // first arrives in the program's own code, which is the `RAISE` cpython
     // raises again in that frame — so it is left unrecorded here, and that

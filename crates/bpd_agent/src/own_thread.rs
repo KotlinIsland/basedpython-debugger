@@ -61,6 +61,9 @@ where
                 rustix::thread::gettid().as_raw_nonzero().get(),
                 Ordering::SeqCst,
             );
+            // a thread of the agent's own runs nothing of the program's, so no
+            // event it raises is one a catchpoint is for
+            let _ours = crate::catches::ours();
             work()
         })?;
 

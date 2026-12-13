@@ -562,6 +562,22 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
             "classes": [{ "name": "KeyError", "raised": true, "uncaught": false, "libraries": false }],
         }),
     );
+    // with every half a front end could drop while still setting it. the fake
+    // checks what arrives against the surface's catchpoint
+    let catchpoints = client.call(
+        "set_catchpoints",
+        &serde_json::json!({ "catchpoints": [{
+            "id": 1,
+            "event": "open",
+            "condition": "args[0].endswith('.json')",
+            "hits": { "hits": "at_least", "count": 2 },
+            "log": "opened {args[0]}",
+        }] }),
+    );
+    assert!(
+        catchpoints.to_string().contains("armed on `open`"),
+        "the session armed the catchpoint and the agent was not told: {catchpoints}"
+    );
 
     // what a forked child of the program does, and the tool that makes a second
     // session learnable. both name the session explicitly, which is what puts
@@ -894,6 +910,7 @@ fn tool_order() -> Vec<&'static str> {
         "launch",
         "set_breakpoints",
         "set_exception_breakpoints",
+        "set_catchpoints",
         "debug_children",
         "sessions",
         "threads",
@@ -1505,6 +1522,32 @@ impl Session for FakeSession {
                     })
                     .collect(),
             },
+            // armed, on the one event it names. that a real interpreter
+            // checks the name and holds the program is
+            // `crates/bpd_engine/tests/catchpoints.rs`
+            Request::SetCatchpoints { catchpoints } => {
+                assert_eq!(
+                    Some(&catchpoints),
+                    surface().iter().find_map(|request| match request {
+                        Request::SetCatchpoints { catchpoints } => Some(catchpoints),
+                        _ => None,
+                    }),
+                    "the catchpoint reached the session with less than the agent sent"
+                );
+                Response::CatchpointsSet {
+                    resolved: catchpoints
+                        .iter()
+                        .map(|catchpoint| bpd_core::CatchResolved {
+                            id: catchpoint.id,
+                            arming: bpd_core::Arming::Armed {
+                                covers: vec![catchpoint.event.clone()],
+                                interpreter: "3.14".to_string(),
+                                evaluation: Evaluation::Expression,
+                            },
+                        })
+                        .collect(),
+                }
+            }
             Request::SetExceptionBreakpoints {
                 raised,
                 uncaught,

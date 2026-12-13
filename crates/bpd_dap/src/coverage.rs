@@ -32,6 +32,11 @@ pub const fn reach_of(request: &Request) -> Reach {
     match request {
         Request::SetBreakpoints { .. } => Reach::Direct("setBreakpoints"),
         Request::SetExceptionBreakpoints { .. } => Reach::Direct("setExceptionBreakpoints"),
+        // DAP's breakpoints are places in source, and its function and data
+        // breakpoints are a call and a variable. a catchpoint is none of them —
+        // it is the program doing something — so it is an extension rather than
+        // one of those bent into carrying an audit event's name
+        Request::SetCatchpoints { .. } => Reach::Direct("bpd/setCatchpoints, a custom request"),
 
         // DAP has no request for it and does not need one: it is a property of
         // the session rather than something asked mid-flight, and the launch

@@ -409,6 +409,54 @@ pub enum StopReason {
         /// what the interpreter raised
         error: PythonError,
     },
+
+    /// the program raised an audit event a catchpoint names, and has not done
+    /// the thing yet
+    ///
+    /// held **inside** the audit hook, which cpython calls before the
+    /// operation: the file is not open, the child does not exist, the module's
+    /// body has not run. the location is the innermost python frame — the one
+    /// that asked — which for most events is a library's: `open` from
+    /// `pathlib`, `socket.connect` from `http.client`, `open` and `exec` from
+    /// the import system. the stack below it is the program's way there
+    Caught {
+        /// every catchpoint that decided to stop here, smallest id first
+        catchpoints: Vec<u32>,
+        /// the event cpython raised
+        event: String,
+        /// its arguments, read the way a variable is read — through each
+        /// object's storage, running no code of the program's — at the default
+        /// [`crate::Detail`]
+        arguments: Vec<crate::value::Value>,
+        /// the `co_filename` of the innermost python frame
+        file: String,
+        /// the line of it that raised the event
+        line: u32,
+    },
+
+    /// a catchpoint's condition or log message raised
+    ///
+    /// the program is held, for the reason [`StopReason::EvaluationFailed`]
+    /// holds it: an expression that raised said nothing, and carrying on as
+    /// though it had said "false" is the quiet wrongness this project refuses.
+    /// a variant of its own rather than that one, because that one names a
+    /// breakpoint and catchpoints are numbered apart
+    CatchFailed {
+        /// the catchpoint whose expression raised
+        catchpoint: u32,
+        /// whether it was the condition or the log message
+        part: Part,
+        /// the expression as the client wrote it
+        expression: String,
+        /// the event it was deciding about
+        event: String,
+        /// the `co_filename` of the innermost python frame
+        file: String,
+        /// the line of it that raised the event
+        line: u32,
+        /// what the interpreter raised
+        error: PythonError,
+    },
 }
 
 /// why a restart did not finish, after the frame had already been forced out

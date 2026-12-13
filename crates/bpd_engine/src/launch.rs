@@ -597,6 +597,9 @@ impl Debuggee {
             } => Ok(Response::ExceptionBreakpoints(
                 self.attached[at].arm_exceptions(raised, uncaught, classes, reporting)?,
             )),
+            Request::SetCatchpoints { catchpoints } => Ok(Response::CatchpointsSet {
+                resolved: self.attached[at].arm_catchpoints(catchpoints, reporting)?,
+            }),
             Request::Run { deadline } => {
                 // the deadline bounds the wait rather than the whole request:
                 // the resume is answered on a thread that is already held, so
@@ -1128,6 +1131,22 @@ impl Debuggee {
         match self.ask_for(Request::Recompositions)? {
             Response::Recompositions(recompositions) => Ok(recompositions),
             other => unreachable!("the trace ring was answered with {other:?}"),
+        }
+    }
+
+    /// replace the catchpoint set, and say how every one of them was armed —
+    /// see [`Request::SetCatchpoints`]
+    ///
+    /// # errors
+    ///
+    /// when the session cannot be reached
+    pub fn set_catchpoints(
+        &mut self,
+        catchpoints: Vec<bpd_core::Catchpoint>,
+    ) -> Result<Vec<bpd_core::CatchResolved>> {
+        match self.ask_for(Request::SetCatchpoints { catchpoints })? {
+            Response::CatchpointsSet { resolved } => Ok(resolved),
+            other => unreachable!("a catchpoint set was answered with {other:?}"),
         }
     }
 
@@ -2118,6 +2137,29 @@ impl Attached {
     ///
     /// when the session cannot be reached, when the agent refuses by name, or
     /// when it answers with something else
+    /// replace the catchpoint set the agent holds
+    ///
+    /// # errors
+    ///
+    /// when the session cannot be reached, or the agent answers with something
+    /// else
+    fn arm_catchpoints(
+        &mut self,
+        catchpoints: Vec<bpd_core::Catchpoint>,
+        reporting: &mut dyn Reporting,
+    ) -> Result<Vec<bpd_core::CatchResolved>> {
+        const EXPECTED: &str = "how the catchpoints were armed";
+
+        match self.ask(
+            &FromEngine::SetCatchpoints { catchpoints },
+            EXPECTED,
+            reporting,
+        )? {
+            FromAgent::CatchpointsSet { resolved } => Ok(resolved),
+            other => Err(unexpected(&other, EXPECTED)),
+        }
+    }
+
     fn just_my_code(
         &mut self,
         on: bool,

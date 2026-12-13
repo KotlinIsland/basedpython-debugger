@@ -526,6 +526,69 @@ fn a_breakpoint_that_holds_everything_answers_with_the_world_it_held() {
     client.finish();
 }
 
+/// a program that makes two files, the second of them the one a catchpoint is
+/// about
+const OPENS: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+(HERE / "first").write_text("x")
+(HERE / "second").write_text("x")
+"#;
+
+#[test]
+fn a_catchpoint_holds_the_program_before_the_file_it_opens_exists() {
+    // the agent's side of `bpd/setCatchpoints`: the set is armed against the
+    // running release, a misspelt name is refused with the one it meant, and a
+    // logging catchpoint's record says which catchpoint and which event
+    let fixture = Fixture::new("opens", OPENS);
+    let mut client = Client::start();
+    client.ask("initialize", &serde_json::json!({}));
+    client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    let set = client.call(
+        "set_catchpoints",
+        &serde_json::json!({ "catchpoints": [
+            { "id": 1, "event": "open", "condition": "str(args[0]).endswith('second')" },
+            { "id": 2, "event": "open", "condition": "str(args[0]).endswith('first')",
+              "log": "made {args[0]}" },
+            { "id": 3, "event": "socket.conect" },
+        ] }),
+    );
+    let said = set.to_string();
+    assert!(said.contains("armed on `open`"), "{set}");
+    assert!(
+        said.contains("raises no audit event `socket.conect`") && said.contains("socket.connect"),
+        "{set}"
+    );
+
+    let hit = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(hit["outcome"], "stopped", "continue_ gave {hit}");
+    assert_eq!(hit["reason"]["caught"]["event"], "open", "{hit}");
+    assert_eq!(
+        hit["reason"]["caught"]["catchpoints"],
+        serde_json::json!([1]),
+        "{hit}"
+    );
+    assert!(fixture.directory().join("first").exists());
+    assert!(
+        !fixture.directory().join("second").exists(),
+        "the file existed while the program was held at the event that opens it"
+    );
+    let logged = &hit["logged"];
+    assert!(
+        logged.to_string().contains("\"catchpoint\":2")
+            && logged.to_string().contains("\"caught\":\"open\""),
+        "the logpoint's record names its catchpoint and the event: {hit}"
+    );
+
+    let ended = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(ended["outcome"], "exited", "continue_ gave {ended}");
+    assert!(fixture.directory().join("second").exists());
+    client.finish();
+}
+
 /// a program that charges five amounts, three of them negative, writing a
 /// marker from inside each call
 const CHARGES: &str = r#"import pathlib

@@ -186,6 +186,11 @@ struct Server<'a> {
     /// kept so that a rebinding arriving later can be reported against what was
     /// asked for. it is what the *client* said and nothing about the program
     requested: Vec<SourceBreakpoint>,
+    /// the catchpoints the last `set_catchpoints` the session took asked for
+    ///
+    /// kept for what a catch stop holds, which is the catchpoint's own policy
+    /// and is not on the stop
+    catching: Vec<bpd_core::Catchpoint>,
 }
 
 impl<'a> Server<'a> {
@@ -196,6 +201,7 @@ impl<'a> Server<'a> {
             program: Arc::new(Captured::default()),
             said: Said::default(),
             requested: Vec::new(),
+            catching: Vec::new(),
         }
     }
 
@@ -309,6 +315,24 @@ impl<'a> Server<'a> {
                         "classes": armed.classes,
                     })),
                     other => unreachable!("exception breakpoints were answered with {other:?}"),
+                }
+            }
+            "set_catchpoints" => {
+                let args: CatchpointArgs = parse(name, arguments)?;
+                let asked = args.catchpoints.clone();
+                match self.ask_in(
+                    args.session,
+                    Request::SetCatchpoints {
+                        catchpoints: args.catchpoints,
+                    },
+                )? {
+                    Response::CatchpointsSet { resolved } => {
+                        self.catching = asked;
+                        Ok(serde_json::json!({
+                            "catchpoints": render::catchpoints(&resolved),
+                        }))
+                    }
+                    other => unreachable!("a catchpoint set was answered with {other:?}"),
                 }
             }
             "debug_children" => {
@@ -1035,6 +1059,11 @@ impl<'a> Server<'a> {
     /// whether a stop was made by a breakpoint whose policy is to hold every
     /// thread
     fn suspends_all(&self, reason: &bpd_core::StopReason) -> bool {
+        if let bpd_core::StopReason::Caught { catchpoints, .. } = reason {
+            return self.catching.iter().any(|catchpoint| {
+                catchpoints.contains(&catchpoint.id) && catchpoint.suspend == bpd_core::Suspend::All
+            });
+        }
         let bpd_core::StopReason::Breakpoint { breakpoints, .. } = reason else {
             return false;
         };
@@ -1799,6 +1828,14 @@ struct ExceptionArgs {
     classes: Vec<bpd_core::ExceptionClass>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatchpointArgs {
+    #[serde(default)]
+    session: Option<u64>,
+    catchpoints: Vec<bpd_core::Catchpoint>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Waiting {
@@ -2293,6 +2330,7 @@ mod tests {
                 thread: 3,
                 hit,
                 message: "x".to_string(),
+                caught: None,
             });
         }
 
@@ -2454,6 +2492,7 @@ mod tests {
         "launch" => Launch,
         "set_breakpoints" => SetBreakpoints,
         "set_exception_breakpoints" => ExceptionArgs,
+        "set_catchpoints" => CatchpointArgs,
         "debug_children" => DebugChildrenArgs,
         "sessions" => Empty,
         "continue_" => Waiting,

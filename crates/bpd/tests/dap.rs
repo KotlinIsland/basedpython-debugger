@@ -92,6 +92,7 @@ over_each_transport!(
     an_editor_can_ask_what_changed_between_two_stops,
     an_editor_can_ask_why_the_ui_recomposed_and_be_handed_the_next_record_as_data,
     a_recomposition_watch_asked_for_before_the_launch_sees_the_first_record,
+    a_catchpoint_set_before_the_launch_is_checked_when_the_program_starts_and_holds_it,
     a_launch_that_says_what_the_client_reads_needs_nothing_sent_ahead_of_it,
     an_editor_can_move_where_the_program_carries_on_from,
     a_frame_a_thread_is_executing_is_restarted_where_it_stands,
@@ -1596,6 +1597,72 @@ fn a_recomposition_watch_asked_for_before_the_launch_sees_the_first_record(trans
         "the watch going on is said where it always is: {}",
         client.output()
     );
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+fn a_catchpoint_set_before_the_launch_is_checked_when_the_program_starts_and_holds_it(
+    transport: Transport,
+) {
+    // a client configures before it launches, so the set arrives before there
+    // is an interpreter to check a name against. it is answered `pending`,
+    // held, and sent when the program starts — and the one the program then
+    // refuses is said, because its `pending` is no longer true
+    let source = "import pathlib\n\
+                  target = pathlib.Path(__file__).with_name('made')\n\
+                  handle = open(target, 'w')\n\
+                  handle.close()\n";
+    let fixture = Fixture::new("opens", source);
+    let mut client = Client::start(transport);
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    client.event("initialized");
+
+    let set = client.request(
+        "bpd/setCatchpoints",
+        &serde_json::json!({ "catchpoints": [
+            { "id": 1, "event": "open", "condition": "str(args[0]).endswith('made')" },
+            { "id": 2, "event": "socket.conect" },
+        ] }),
+    );
+    assert_eq!(set["success"], true, "{set}");
+    for answer in set["body"]["catchpoints"]
+        .as_array()
+        .expect("one per catchpoint")
+    {
+        assert_eq!(answer["verified"], false, "{set}");
+        assert_eq!(answer["reason"], "pending", "{set}");
+    }
+
+    client.request("configurationDone", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+
+    let stopped = client.event("stopped");
+    assert_eq!(stopped["body"]["reason"], "catchpoint", "{stopped}");
+    let said = stopped["body"]["description"]
+        .as_str()
+        .expect("a stop is described");
+    assert!(said.contains("`open(") && said.contains("made"), "{said}");
+    assert!(
+        !fixture.directory().join("made").exists(),
+        "the file existed while the program was held at the event that opens it"
+    );
+    assert!(
+        client
+            .output()
+            .contains("catchpoint 2 was set before the program started")
+            && client.output().contains("socket.connect"),
+        "the refusal of a catchpoint answered `pending` has to be said: {}",
+        client.output()
+    );
+
+    let thread = stopped["body"]["threadId"].clone();
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
+    assert!(fixture.directory().join("made").exists());
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
 }

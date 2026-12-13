@@ -82,6 +82,8 @@ pub(crate) fn request() {
 
 /// arm the instrumentation and say who was running when it went on
 fn arm() {
+    // a thread of the agent's own, which `own_thread` would have marked
+    let _ours = crate::catches::ours();
     // the interpreter is gone or going: the program has ended, and there is
     // nothing left to hold. saying nothing is right — the engine is about to
     // see the connection close

@@ -561,6 +561,13 @@ struct Adapter {
     /// other would be a debugger that stops on breakpoints and not on
     /// exceptions depending on which client asked
     exceptions: Exceptions,
+    /// what `bpd/setCatchpoints` last asked for, and whether it is still to be
+    /// sent because there was no program to send it to
+    ///
+    /// held for the reason the exception filters are: a client sets them in the
+    /// configuration phase, before there is an interpreter to check a name
+    /// against
+    catchpoints: (Vec<bpd_core::Catchpoint>, bool),
     /// whether the recomposition stream was last asked on or off while there
     /// was no program, if it was asked at all
     ///
@@ -616,6 +623,7 @@ impl Adapter {
             breakpoints: FileBreakpoints::default(),
             unarmed: BTreeSet::new(),
             exceptions: Exceptions::default(),
+            catchpoints: (Vec::new(), false),
             watch: None,
         }
     }
@@ -942,6 +950,10 @@ impl Adapter {
             // `SourceBreakpoint` has no field for it, and an IDE's DAP layer
             // owns `setBreakpoints`
             Some("bpd/setSuspendPolicies") => self.set_suspend_policies(message),
+            // DAP's breakpoints are places in source, and a catchpoint is a thing
+            // the program does — its function and data breakpoints are both
+            // something else again, so neither is bent to carry it
+            Some("bpd/setCatchpoints") => self.set_catchpoints(message),
             Some("restartFrame") => self.restart_frame(message),
             Some("exceptionInfo") => self.exception_info(message),
             // DAP has no request for a debug script and never will, so this is
@@ -1388,6 +1400,9 @@ impl Adapter {
     fn arm_what_was_held(&mut self) -> Answered {
         if std::mem::take(&mut self.exceptions.held) {
             self.arm_exception_filters()?;
+        }
+        if std::mem::take(&mut self.catchpoints.1) {
+            self.arm_held_catchpoints()?;
         }
         // off is the agent's own default, so a watch asked off has nothing to
         // arm and a round trip to say so would be a round trip for nothing
@@ -1877,6 +1892,73 @@ impl Adapter {
             })
             .collect();
         self.respond(message, Some(serde_json::json!({ "classes": answers })))
+    }
+
+    /// replace the whole catchpoint set, and answer how each one was armed
+    ///
+    /// before there is a program each is answered `pending`, because nothing
+    /// can check a name against an interpreter that does not exist — and held,
+    /// to be sent when there is one
+    fn set_catchpoints(&mut self, message: &Incoming) -> Answered {
+        let catchpoints: Vec<bpd_core::Catchpoint> =
+            serde_json::from_value(message.arguments["catchpoints"].clone()).map_err(|error| {
+                Aborted::Refuse(format!(
+                    "`bpd/setCatchpoints` takes `catchpoints`, a list each with `id` and \
+                     `event` — an audit event's name, or `family.*` — and optionally \
+                     `custom`, `condition`, `hits`, `log` and `suspend`: {error}"
+                ))
+            })?;
+        let resolved = if self.session.is_none() {
+            self.catchpoints = (catchpoints.clone(), true);
+            catchpoints
+                .iter()
+                .map(bpd_core::CatchResolved::without_a_program)
+                .collect()
+        } else {
+            self.catchpoints = (catchpoints.clone(), false);
+            self.ask_for_catchpoints(catchpoints)?
+        };
+        let answers: Vec<serde_json::Value> = resolved.iter().map(rendered_catchpoint).collect();
+        self.respond(message, Some(serde_json::json!({ "catchpoints": answers })))
+    }
+
+    /// send the catchpoint set to the session, and read back how it took it
+    fn ask_for_catchpoints(
+        &mut self,
+        catchpoints: Vec<bpd_core::Catchpoint>,
+    ) -> Result<Vec<bpd_core::CatchResolved>, Aborted> {
+        match self.ask(Request::SetCatchpoints { catchpoints })? {
+            Response::CatchpointsSet { resolved } => Ok(resolved),
+            other => unreachable!("a catchpoint set was answered with {other:?}"),
+        }
+    }
+
+    /// arm the catchpoints a client set before there was a program
+    ///
+    /// DAP has no event for a correction to anything that is not a source
+    /// breakpoint, so one that the program refused is said on the console —
+    /// the `pending` it was answered with is no longer true, and this is the
+    /// only channel left that reaches the person
+    fn arm_held_catchpoints(&mut self) -> Answered {
+        let resolved = self.ask_for_catchpoints(self.catchpoints.0.clone())?;
+        for catchpoint in resolved {
+            if let bpd_core::Arming::Refused { reason } = &catchpoint.arming {
+                self.say(&format!(
+                    "catchpoint {} was set before the program started and is not armed: \
+                     {reason}\n",
+                    catchpoint.id
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// whether a stop the catchpoints `ids` made holds the whole program
+    fn catch_holds_everything(&self, ids: &[u32]) -> bool {
+        self.catchpoints
+            .0
+            .iter()
+            .any(|catchpoint| ids.contains(&catchpoint.id) && catchpoint.suspend == Suspend::All)
     }
 
     /// replace every location's suspend policy
@@ -3751,6 +3833,20 @@ impl Adapter {
                 "always",
                 format!("the {part} `{expression}` of breakpoint {breakpoint} raised"),
             ),
+            StopReason::CatchFailed {
+                catchpoint,
+                part,
+                expression,
+                event,
+                error,
+                ..
+            } => (
+                error,
+                "always",
+                format!(
+                    "the {part} `{expression}` of catchpoint {catchpoint} raised, deciding `{event}`"
+                ),
+            ),
             other => {
                 return Err(Aborted::Refuse(format!(
                     "that thread did not stop for an exception — it stopped for \
@@ -3908,6 +4004,9 @@ impl Adapter {
             let all = match &stop.reason {
                 StopReason::Breakpoint { breakpoints, .. } => {
                     self.breakpoints.holds_everything(breakpoints)
+                }
+                StopReason::Caught { catchpoints, .. } => {
+                    self.catch_holds_everything(catchpoints) || self.configuration().stop_the_world
                 }
                 _ => self.configuration().stop_the_world,
             };
@@ -4581,10 +4680,86 @@ fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
             ),
             Vec::new(),
         ),
+        StopReason::Caught { .. } | StopReason::CatchFailed { .. } => caught(reason),
         // `StopReason` is `#[non_exhaustive]`: a reason this adapter has not
         // been taught is reported as itself rather than as one it knows
         other => ("pause", format!("{other:?}"), Vec::new()),
     }
+}
+
+/// what a client is told about a stop a catchpoint made
+///
+/// `catchpoint` rather than `breakpoint`, which a client reads as a place in
+/// source with `hitBreakpointIds` naming it — a catchpoint has neither, and its
+/// ids are numbered apart from the breakpoints', so naming them there would
+/// name whichever breakpoint has the same number. `exception` for the one whose
+/// expression raised, for the reason a breakpoint's is: `exceptionInfo` is how
+/// a client reads what it raised
+fn caught(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
+    match reason {
+        StopReason::Caught {
+            catchpoints,
+            event,
+            arguments,
+            file,
+            line,
+        } => {
+            let arguments: Vec<String> = arguments.iter().map(summary).collect();
+            (
+                "catchpoint",
+                format!(
+                    "catchpoint {catchpoints:?} caught `{event}({})` at {}, before it \
+                     happened",
+                    arguments.join(", "),
+                    bpd_core::place(file, *line)
+                ),
+                Vec::new(),
+            )
+        }
+        StopReason::CatchFailed {
+            catchpoint,
+            part,
+            expression,
+            event,
+            file,
+            line,
+            error,
+        } => (
+            "exception",
+            format!(
+                "the {part} `{expression}` of catchpoint {catchpoint} raised {error} \
+                 deciding `{event}` at {}. the program is held rather than resumed: \
+                 an expression that raised has not said `false`",
+                bpd_core::place(file, *line)
+            ),
+            Vec::new(),
+        ),
+        other => unreachable!("`caught` is only handed a catch stop, and got {other:?}"),
+    }
+}
+
+/// a catchpoint's answer, as `bpd/setCatchpoints` gives it
+///
+/// the resolution as the core has it, with a `verified` and a `message` beside
+/// it in the words a DAP breakpoint would use: `pending` for one that waits for
+/// a program, `failed` for one that is refused for good
+fn rendered_catchpoint(resolved: &bpd_core::CatchResolved) -> serde_json::Value {
+    let mut answer = serde_json::to_value(resolved).expect("a resolution always encodes");
+    answer["verified"] = matches!(
+        resolved.arming,
+        bpd_core::Arming::Armed { .. } | bpd_core::Arming::Unchecked { .. }
+    )
+    .into();
+    answer["message"] = resolved.arming.to_string().into();
+    if let bpd_core::Arming::Refused { reason } = &resolved.arming {
+        answer["reason"] = (if reason.will_arm_later() {
+            "pending"
+        } else {
+            "failed"
+        })
+        .into();
+    }
+    answer
 }
 
 /// what a client is told about a stop a restart landed on

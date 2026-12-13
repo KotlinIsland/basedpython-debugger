@@ -91,6 +91,17 @@ pub enum FromAgent {
         classes: Vec<bpd_core::ArmedClass>,
     },
 
+    /// how every catchpoint of the requested set was armed
+    ///
+    /// one entry per catchpoint in the request, in its order. the condition and
+    /// the log message are compiled where the interpreter is, and the name is
+    /// checked against the release that is running, so this is the only place
+    /// either answer can come from
+    CatchpointsSet {
+        /// one per catchpoint, in the request's order
+        resolved: Vec<bpd_core::CatchResolved>,
+    },
+
     /// whether a forked child of this process becomes a session of its own
     ///
     /// read back off the agent rather than assumed from the request, for the
@@ -511,6 +522,15 @@ pub enum FromEngine {
         classes: Vec<bpd_core::ExceptionClass>,
     },
 
+    /// replace the whole catchpoint set
+    ///
+    /// the whole set rather than a delta, for the reason
+    /// [`FromEngine::SetBreakpoints`] is
+    SetCatchpoints {
+        /// every catchpoint that should be armed after this request
+        catchpoints: Vec<bpd_core::Catchpoint>,
+    },
+
     /// decide what a forked child of this process does
     ///
     /// a fork copies the agent, the breakpoint table and the control
@@ -847,6 +867,8 @@ impl FromEngine {
             // it is not one thread's
             Self::MapSources { .. } => Some("the source map to install"),
             Self::SetExceptionBreakpoints { .. } => Some("the exception breakpoints to set"),
+            // a table every thread's audit events are compared against
+            Self::SetCatchpoints { .. } => Some("the catchpoints to set"),
             // about a process that does not exist yet, at that
             Self::DebugChildren { .. } => Some("what a forked child does"),
             Self::Threads { .. } => Some("what the threads are doing"),
@@ -896,6 +918,7 @@ impl FromEngine {
             Self::Step { .. } => "the step",
             Self::Pause => "the pause",
             Self::SetExceptionBreakpoints { .. } => "the exception breakpoints",
+            Self::SetCatchpoints { .. } => "the catchpoints",
             Self::DebugChildren { .. } => "the child debugging setting",
             Self::SetBreakpoints { .. } => "the breakpoints to resolve",
             Self::MapSources { .. } => "the source maps to install",
@@ -1125,6 +1148,7 @@ mod tests {
                 thread: 8_482_561_408,
                 hit: 4,
                 message: "value is 4".to_string(),
+                caught: None,
             },
         };
 

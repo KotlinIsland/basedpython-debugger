@@ -166,9 +166,17 @@ enum Flow {
 /// failure of the step would say the program did something it did not
 enum Ending {
     /// the step failed
-    Halted(Halted),
+    ///
+    /// boxed because a halt carries a whole stop, and the other variant carries
+    /// nothing
+    Halted(Box<Halted>),
     /// the script's clock ran out while the program was running
     OutOfTime,
+}
+
+/// a step that failed, as the ending of a script
+fn halted(why: Halted) -> Ending {
+    Ending::Halted(Box::new(why))
 }
 
 /// what stop reason a control step is waiting for
@@ -366,7 +374,7 @@ impl Run<'_> {
                 frame,
                 result,
             },
-            raised.map(Ending::Halted),
+            raised.map(halted),
         ))
     }
 
@@ -443,7 +451,7 @@ impl Run<'_> {
                     landed: None,
                     disarmed,
                 },
-                Some(Ending::Halted(Halted::Unbound {
+                Some(halted(Halted::Unbound {
                     reason: reason.clone(),
                 })),
             ));
@@ -623,7 +631,7 @@ impl Run<'_> {
             path,
             from,
             Did::Bounded { limit },
-            Some(Ending::Halted(Halted::Bounded { limit })),
+            Some(halted(Halted::Bounded { limit })),
         ))
     }
 
@@ -693,7 +701,7 @@ impl Run<'_> {
                     } else {
                         (
                             Landed::Elsewhere { to: to.clone() },
-                            Some(Ending::Halted(Halted::Elsewhere { to })),
+                            Some(halted(Halted::Elsewhere { to })),
                         )
                     }
                 } else {
@@ -703,7 +711,7 @@ impl Run<'_> {
                             to: to.clone(),
                             expected,
                         },
-                        Some(Ending::Halted(Halted::OtherThread { to, expected })),
+                        Some(halted(Halted::OtherThread { to, expected })),
                     )
                 }
             }
@@ -711,20 +719,20 @@ impl Run<'_> {
                 let code = exit_code(status);
                 (
                     Landed::Exited { exit_code: code },
-                    Some(Ending::Halted(Halted::Exited { exit_code: code })),
+                    Some(halted(Halted::Exited { exit_code: code })),
                 )
             }
             Running::Finishing { threads, .. } => (
                 Landed::Finishing {
                     threads: threads.clone(),
                 },
-                Some(Ending::Halted(Halted::Finishing { threads })),
+                Some(halted(Halted::Finishing { threads })),
             ),
             // not a stop, and it carries no location. the wall clock budget is
             // what ran out, so the transcript is partial rather than halted
             // the program is over and its exit is not bpd's to read, which is
             // as final for a script as an exit code is
-            Running::Ended { .. } => (Landed::Ended, Some(Ending::Halted(Halted::Ended))),
+            Running::Ended { .. } => (Landed::Ended, Some(halted(Halted::Ended))),
             Running::StillRunning { .. } => (Landed::StillRunning, Some(Ending::OutOfTime)),
         })
     }
@@ -774,7 +782,7 @@ impl Run<'_> {
         match ending {
             Some(Ending::Halted(why)) => Flow::Over(Outcome::Halted {
                 at: path.to_string(),
-                why,
+                why: *why,
             }),
             Some(Ending::OutOfTime) => Flow::Over(self.exhausted(
                 path,
@@ -805,7 +813,7 @@ impl Run<'_> {
                 doing: self.doing.to_string(),
                 reason: reason.clone(),
             },
-            Some(Ending::Halted(Halted::Refused { reason })),
+            Some(halted(Halted::Refused { reason })),
         ))
     }
 
@@ -851,11 +859,11 @@ impl Run<'_> {
 fn ending_of(answered: &Answered, expression: &str) -> Option<Ending> {
     match answered {
         Answered::Value { .. } => None,
-        Answered::Raised { error } => Some(Ending::Halted(Halted::Raised {
+        Answered::Raised { error } => Some(halted(Halted::Raised {
             expression: expression.to_string(),
             error: error.clone(),
         })),
-        Answered::NotABool { kind } => Some(Ending::Halted(Halted::NotABool {
+        Answered::NotABool { kind } => Some(halted(Halted::NotABool {
             expression: expression.to_string(),
             kind: kind.clone(),
         })),

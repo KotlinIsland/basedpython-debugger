@@ -31,6 +31,7 @@ pub const fn reach_of(request: &Request) -> Reach {
     match request {
         Request::SetBreakpoints { .. } => Reach::Direct("set_breakpoints"),
         Request::SetExceptionBreakpoints { .. } => Reach::Direct("set_exception_breakpoints"),
+        Request::SetCatchpoints { .. } => Reach::Direct("set_catchpoints"),
         Request::DebugChildren { .. } => Reach::Direct("debug_children"),
 
         // the composed form DAP cannot use is the one an agent wants: the
