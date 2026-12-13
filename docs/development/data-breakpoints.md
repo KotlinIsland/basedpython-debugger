@@ -53,21 +53,23 @@ hit condition goes across typed, as `hits`
 | `o.x`, an ordinary instance                                                | the key `x` of `o.__dict__`                                                                                 |
 | `C.x`, a class defined in python                                           | the key `x` of the dict behind the class's mappingproxy                                                     |
 | `m.x`, a module                                                            | the key `x` of the module's dict                                                                            |
-| `d["k"]`, a dict or a subclass of one                                      | the key `k` of `d`                                                                                          |
+| `d["k"]`, a dict or a subclass of one that keeps `dict.__setitem__`        | the key `k` of `d`                                                                                          |
 
 and what is refused, each with a reason that names the thing in the way:
 
-| target                                                                                                 | why                                                                                                                                |
-| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| a function's local, cell or free variable                                                              | since PEP 667 a function's locals are slots of its frame rather than keys of a dict, and cpython can watch a dict and nothing else |
-| `o.x` where `x` is a property, a `__slots__` member or another data descriptor                         | a write calls the descriptor rather than storing under the name, so the key a watch would be on is never written                   |
-| `o.x` where `o` has no instance dict                                                                   | there is no dict for the key to be in                                                                                              |
-| an attribute of a builtin type                                                                         | the type is immutable, and nothing is ever stored in its dict                                                                      |
-| an element of a list or a tuple                                                                        | cpython has no list watchers                                                                                                       |
-| a key that is not a `str`                                                                              | matching a written key against it would run its `__eq__` inside the mutation                                                       |
-| a mapping that is not a dict, or a mappingproxy                                                        | only a dict can be watched                                                                                                         |
-| an expression whose last step is a call, an operator, anything but a name, an attribute or a subscript | it names a value rather than somewhere a value is stored                                                                           |
-| a step of a path that no longer leads anywhere                                                         | every thread but the held one keeps running, so what was shown may have changed since                                              |
+| target                                                                                                  | why                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| a function's local, cell or free variable                                                               | since PEP 667 a function's locals are slots of its frame rather than keys of a dict, and cpython can watch a dict and nothing else |
+| `o.x` where `x` is a property, a `__slots__` member or another data descriptor                          | a write calls the descriptor rather than storing under the name, so the key a watch would be on is never written                   |
+| `o.x` where `o` has no instance dict                                                                    | there is no dict for the key to be in                                                                                              |
+| `o.x`, `C.x` or `m.x` whose class, metaclass or module class has its own `__setattr__` or `__delattr__` | the store runs the program's code, which puts the value wherever it decides                                                        |
+| `d["k"]`, or a name of a class body, where the dict's class has its own `__setitem__` or `__delitem__`  | the same, through `__setitem__`. `STORE_NAME` stores into anything but an exact dict through it                                    |
+| an attribute of a builtin type                                                                          | the type is immutable, and nothing is ever stored in its dict                                                                      |
+| an element of a list or a tuple                                                                         | cpython has no list watchers                                                                                                       |
+| a key that is not a `str`                                                                               | matching a written key against it would run its `__eq__` inside the mutation                                                       |
+| a mapping that is not a dict, or a mappingproxy                                                         | only a dict can be watched                                                                                                         |
+| an expression whose last step is a call, an operator, anything but a name, an attribute or a subscript  | it names a value rather than somewhere a value is stored                                                                           |
+| a step of a path that no longer leads anywhere                                                          | every thread but the held one keeps running, so what was shown may have changed since                                              |
 
 **a read is refused.** `read` and `readWrite` in DAP, `read` and `read_write` in
 MCP, are answered with the breakpoint unbound and the reason: a dict watcher is

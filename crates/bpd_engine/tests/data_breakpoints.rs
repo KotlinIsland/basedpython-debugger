@@ -727,6 +727,109 @@ fn what_cannot_be_watched_is_refused_with_what_stands_in_the_way() {
     exits(&mut debuggee);
 }
 
+const REDIRECTED: &str = r#"
+import types
+
+
+class Prefixing:
+    def __setattr__(self, name, value):
+        object.__setattr__(self, "_" + name, value)
+
+
+class Lower(dict):
+    def __setitem__(self, key, value):
+        super().__setitem__(key.lower(), value)
+
+
+class Recording(type):
+    def __setattr__(cls, name, value):
+        type.__setattr__(cls, "_" + name, value)
+
+
+class Prepared(type):
+    @classmethod
+    def __prepare__(mcs, name, bases):
+        return Lower()
+
+
+class Configured(metaclass=Recording):
+    level = 0
+
+
+class Plugin(types.ModuleType):
+    def __setattr__(self, name, value):
+        types.ModuleType.__setattr__(self, "_" + name, value)
+
+
+class Plain:
+    pass
+
+
+p = Prefixing()
+object.__setattr__(p, "x", 1)
+m = Lower()
+dict.__setitem__(m, "Key", 1)
+plugin = Plugin("plugin")
+types.ModuleType.__setattr__(plugin, "x", 1)
+plain = Plain()
+plain.x = 1
+
+
+class Body(metaclass=Prepared):
+    Name = 1
+    inside = 1  # held in the body
+
+
+start = 1  # held here
+"#;
+
+/// a store that goes through the program's own `__setattr__` or `__setitem__`
+/// lands wherever that code decides, so a watch on the key it was asked under
+/// is refused rather than set on a key nothing writes
+#[test]
+fn a_write_the_class_stores_elsewhere_is_refused_with_the_method_that_stores_it() {
+    let fixture = Fixture::new("redirected", REDIRECTED);
+    let mut debuggee = launch(&fixture.path());
+    let overridden = |class: &str, method: &str| Unwatchable::StoreOverridden {
+        class: class.to_string(),
+        method: method.to_string(),
+    };
+
+    // a class body whose `__prepare__` gave it a dict subclass stores each name
+    // through that subclass's `__setitem__`
+    let body = held_at(&mut debuggee, &fixture, "# held in the body");
+    assert_eq!(
+        refused(&mut debuggee, body, expression("Name")),
+        overridden("Lower", "__setitem__")
+    );
+
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let instance = refused(&mut debuggee, stop, expression("p.x"));
+    assert_eq!(instance, overridden("Prefixing", "__setattr__"));
+    assert_eq!(
+        instance.to_string(),
+        "a write to it calls `Prefixing.__setattr__`, which is the program's own \
+         code and stores wherever it decides, so no key of a dict is known to be \
+         the one written. watch what that method stores instead"
+    );
+    assert_eq!(
+        refused(&mut debuggee, stop, expression(r#"m["Key"]"#)),
+        overridden("Lower", "__setitem__")
+    );
+    assert_eq!(
+        refused(&mut debuggee, stop, expression("Configured.level")),
+        overridden("Recording", "__setattr__")
+    );
+    assert_eq!(
+        refused(&mut debuggee, stop, expression("plugin.x")),
+        overridden("Plugin", "__setattr__")
+    );
+    // the same shapes with nothing of the program's in the way are places
+    assert_eq!(place(&mut debuggee, stop, expression("plain.x")).key, "x");
+    assert_eq!(place(&mut debuggee, stop, expression("Plain.x")).key, "x");
+    exits(&mut debuggee);
+}
+
 const EXHAUSTED: &str = r"
 import ctypes
 

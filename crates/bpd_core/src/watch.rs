@@ -233,6 +233,21 @@ pub enum Unwatchable {
         kind: String,
     },
 
+    /// a write to it runs a method of the program's own class rather than
+    /// storing under the key it was asked under
+    ///
+    /// `obj.name = value` is `type(obj).__setattr__` and `mapping[key] = value`
+    /// is `type(mapping).__setitem__`. when either is the program's own, what
+    /// it stores, and under which key of which dict, is whatever its code
+    /// decides — a watch on the key the target named would never fire while
+    /// the value it was meant for changes
+    StoreOverridden {
+        /// the class whose mro holds the method
+        class: String,
+        /// `__setattr__` or `__setitem__`
+        method: String,
+    },
+
     /// the class is immutable — a type written in C
     ///
     /// `type.__setattr__` refuses every write to one, so there is nothing a
@@ -342,6 +357,13 @@ impl std::fmt::Display for Unwatchable {
                  that descriptor rather than storing under the name, so the key a \
                  watch would be on is never written. watch what the descriptor \
                  stores instead"
+            ),
+            Self::StoreOverridden { class, method } => write!(
+                formatter,
+                "a write to it calls `{class}.{method}`, which is the program's \
+                 own code and stores wherever it decides, so no key of a dict is \
+                 known to be the one written. watch what that method stores \
+                 instead"
             ),
             Self::ImmutableType { class } => write!(
                 formatter,

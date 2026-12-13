@@ -11,7 +11,9 @@
 //! a key of its namespace dict; `obj.name` is a key of `obj.__dict__` unless a
 //! data descriptor of its class takes the write instead; `cls.name` is a key of
 //! the class's own dict; `mapping[key]` is a key of the mapping when the
-//! mapping is a dict. anything else is refused with what stands in the way —
+//! mapping is a dict. a store that a class of the program's own makes with its
+//! own `__setattr__` or `__setitem__` goes wherever that code puts it, so it is
+//! refused too. anything else is refused with what stands in the way —
 //! see [`bpd_core::Unwatchable`]. nothing is approximated: a watch on a dict a
 //! write does not go to is a breakpoint that never fires while the value it
 //! was meant for changes
@@ -222,6 +224,11 @@ impl<'py> Frame<'py> {
                 kind: kind_of(&self.locals)?,
             }));
         };
+        // `STORE_NAME` stores into an exact dict directly and into anything
+        // else through `PyObject_SetItem`, which is its `__setitem__`
+        if let Some(refusal) = overridden(&namespace.get_type(), Stores::Item, Storage::Dict)? {
+            return Ok(Err(refusal));
+        }
         Ok(Ok((
             namespace.clone(),
             PyString::new(python, name),
@@ -491,6 +498,9 @@ fn attribute<'py>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<Found<'py>>
                 class: qualified(class)?,
             }));
         }
+        if let Some(refusal) = overridden(&class.get_type(), Stores::Attribute, Storage::Class)? {
+            return Ok(Err(refusal));
+        }
         // `cls.name = …` is `type(cls).__setattr__`, which gives the write to a
         // data descriptor of the metaclass when there is one — `__name__`,
         // `__doc__`, `__qualname__` on `type` itself
@@ -511,6 +521,14 @@ fn attribute<'py>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<Found<'py>>
         )));
     }
 
+    let storage = if value.is_instance_of::<PyModule>() {
+        Storage::Module
+    } else {
+        Storage::Instance
+    };
+    if let Some(refusal) = overridden(&value.get_type(), Stores::Attribute, storage)? {
+        return Ok(Err(refusal));
+    }
     if let Some(refusal) = descriptor(&value.get_type(), name)? {
         return Ok(Err(refusal));
     }
@@ -580,6 +598,9 @@ fn subscript<'py>(container: &Bound<'py, PyAny>, key: &Bound<'py, PyAny>) -> PyR
             kind: kind_of(container)?,
         }));
     };
+    if let Some(refusal) = overridden(&mapping.get_type(), Stores::Item, Storage::Dict)? {
+        return Ok(Err(refusal));
+    }
     let Ok(key) = key.cast::<PyString>() else {
         return Ok(Err(Unwatchable::KeyNotStr {
             kind: kind_of(key)?,
@@ -593,6 +614,92 @@ fn subscript<'py>(container: &Bound<'py, PyAny>, key: &Bound<'py, PyAny>) -> PyR
             address: address(container),
         },
     )))
+}
+
+/// which kind of store a target is reached by
+#[derive(Clone, Copy)]
+enum Stores {
+    /// `value.name = …`, through `tp_setattro`
+    Attribute,
+    /// `mapping[key] = …`, through `mp_ass_subscript`
+    Item,
+}
+
+/// the builtin type whose own store puts a value under its key
+///
+/// the place was read off that type's storage, so its slot is the one that
+/// stores there and any other is code that decides for itself
+#[derive(Clone, Copy)]
+enum Storage {
+    /// `object.__setattr__`, which stores in the instance dict
+    Instance,
+    /// `type.__setattr__`, which stores in the class's own dict
+    Class,
+    /// `module.__setattr__`, which stores in the module's dict
+    Module,
+    /// `dict.__setitem__`
+    Dict,
+}
+
+/// the refusal for a store the class of the target makes with a method of its
+/// own, if it makes one
+///
+/// decided by the slot the store goes through rather than by looking for a
+/// method named `__setattr__`: a `__delattr__` of the program's moves the slot
+/// too, and a type written in C has no python method to find. the method the
+/// refusal names is the first of the two that a class of the mro other than
+/// the builtin one defines, as attribute lookup finds it
+#[expect(
+    unsafe_code,
+    reason = "`PyType_GetSlot` is the C call that reads a type's slot"
+)]
+fn overridden(
+    class: &Bound<'_, PyType>,
+    stores: Stores,
+    storage: Storage,
+) -> PyResult<Option<Unwatchable>> {
+    let (slot, methods) = match stores {
+        Stores::Attribute => (ffi::Py_tp_setattro, ["__setattr__", "__delattr__"]),
+        Stores::Item => (ffi::Py_mp_ass_subscript, ["__setitem__", "__delitem__"]),
+    };
+    let builtin = match storage {
+        Storage::Instance => &raw mut ffi::PyBaseObject_Type,
+        Storage::Class => &raw mut ffi::PyType_Type,
+        Storage::Module => &raw mut ffi::PyModule_Type,
+        Storage::Dict => &raw mut ffi::PyDict_Type,
+    };
+    // SAFETY: both are live type objects — the builtin ones are static and
+    // live for the process — and reading a slot runs nothing. `PyType_GetSlot`
+    // reads a static type's slots as well as a heap type's
+    let (own, stored_by) = unsafe {
+        (
+            ffi::PyType_GetSlot(class.as_type_ptr(), slot),
+            ffi::PyType_GetSlot(builtin, slot),
+        )
+    };
+    if own == stored_by {
+        return Ok(None);
+    }
+    for method in methods {
+        for owner in storage::mro(class) {
+            if owner.as_type_ptr() == builtin {
+                break;
+            }
+            let Some(namespace) = storage::type_dict(&owner) else {
+                continue;
+            };
+            if namespace.contains(method)? {
+                return Ok(Some(Unwatchable::StoreOverridden {
+                    class: qualified(&owner)?,
+                    method: method.to_string(),
+                }));
+            }
+        }
+    }
+    Ok(Some(Unwatchable::StoreOverridden {
+        class: qualified(class)?,
+        method: methods[0].to_string(),
+    }))
 }
 
 /// a type's flags
