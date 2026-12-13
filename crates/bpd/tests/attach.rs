@@ -640,6 +640,9 @@ fn an_interrupted_attach_takes_its_request_back_and_leaves_nothing_in_the_progra
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // the directory is made a moment before the request is written into the
+    // program, and this is about a request that was
+    std::thread::sleep(Duration::from_millis(300));
     let interrupted = Command::new("kill")
         .args(["-INT", &waiting.id().to_string()])
         .status()
@@ -823,6 +826,49 @@ fn a_program_whose_audit_hook_forbids_debugger_scripts_is_refused_for_that() {
         "the refusal says the script never ran, and the likeliest why: {stderr}"
     );
     assert!(target.running(), "the refusal ended the program");
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_attach_while_a_request_waits_is_refused_and_the_first_attaches() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        &format!("{ASLEEP}{LOOPING}"),
+        &[],
+        |_| {},
+    );
+    let pid = target.pid().to_string();
+    let first = Command::new(&bpd)
+        .args(["attach", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary was built by the same cargo invocation as this test");
+    // the first request is written and waiting for the main thread to wake
+    std::thread::sleep(Duration::from_secs(1));
+    let second = attach_within(&bpd, target.pid(), Duration::from_secs(20));
+    let (stdout, stderr) = said(&second);
+    assert!(!second.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("already waiting"),
+        "the second attach says another request is waiting: {stderr}"
+    );
+    let first = first.wait_with_output().expect("the first attach ends");
+    let (stdout, stderr) = said(&first);
+    assert!(
+        first.status.success() && stdout.contains("detached, and pid"),
+        "the first attach is not disturbed by the second: {stdout}{stderr}"
+    );
     go(directory.path());
     target.until("done", Duration::from_mins(1));
     assert!(target.ended().success());

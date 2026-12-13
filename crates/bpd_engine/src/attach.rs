@@ -400,6 +400,28 @@ pub enum Refused {
         reason: String,
     },
 
+    /// a request is already waiting in the target
+    #[error(
+        "a request to run a debugger's script is already waiting in pid {pid}: \
+         another bpd, or another debugger, is attaching to it now. bpd will not \
+         write over it. try again once that attach has finished"
+    )]
+    Busy {
+        /// the target
+        pid: u32,
+    },
+
+    /// the interpreter ran a script other than bpd's
+    #[error(
+        "pid {pid} took a request to run another debugger's script, not bpd's: \
+         something wrote its own over bpd's before the interpreter took it, so \
+         bpd's never ran. try again once that debugger has finished"
+    )]
+    Superseded {
+        /// the target
+        pid: u32,
+    },
+
     /// the interpreter took the request and the script did not start
     #[error(
         "pid {pid}'s interpreter took bpd's request and did not run bpd's script \
@@ -582,6 +604,14 @@ pub fn attach_with(pid: u32, cache: &Path) -> Result<Debuggee> {
     let hook = crate::agent::stage_child_hook()?;
     let agent = staged.module();
 
+    // a request already waiting is another debugger's — another bpd, or
+    // `sys.remote_exec` — and writing over it would leave that debugger waiting
+    // for a script that never runs. the check and the write are two operations,
+    // as everything across processes is here, and the read back after the
+    // request is taken catches the one this misses
+    if target.pending(&handle)? {
+        return Err(Refused::Busy { pid }.into());
+    }
     let listener = Listener::bind()?;
     let files = Files::write(cache, &listener, &agent, hook.python_path())?;
 
@@ -592,6 +622,8 @@ pub fn attach_with(pid: u32, cache: &Path) -> Result<Debuggee> {
         handle: std::sync::Arc::clone(&handle),
         pid,
         pending_at: target.thread + target.offsets.pending_call,
+        script_at: target.thread + target.offsets.script_path,
+        script: files.script.as_os_str().as_encoded_bytes().to_vec(),
         handoff: files.handoff.clone(),
         directory: files.directory.path().to_path_buf(),
     });
@@ -609,6 +641,9 @@ struct InFlight {
     pid: u32,
     /// where the main thread's pending flag is
     pending_at: u64,
+    /// where its script path is, and what bpd wrote there
+    script_at: u64,
+    script: Vec<u8>,
     handoff: PathBuf,
     directory: PathBuf,
 }
@@ -668,9 +703,19 @@ pub fn abandon() {
         {
             failures.push(format!("its handoff could not be deleted: {error}"));
         }
-        if let Err(error) = in_flight
+        // only a request that is still bpd's: one another debugger wrote after
+        // the interpreter took bpd's is that debugger's to take back
+        let mut path = vec![0_u8; in_flight.script.len() + 1];
+        let ours = in_flight
             .handle
-            .write(in_flight.pending_at, &0_i32.to_ne_bytes())
+            .read(in_flight.script_at, &mut path)
+            .is_ok()
+            && path[..in_flight.script.len()] == in_flight.script[..]
+            && path[in_flight.script.len()] == 0;
+        if ours
+            && let Err(error) = in_flight
+                .handle
+                .write(in_flight.pending_at, &0_i32.to_ne_bytes())
         {
             failures.push(format!("its pending flag could not be cleared: {error}"));
         }
@@ -919,6 +964,23 @@ impl Target {
         )
     }
 
+    /// the path in the main thread's script buffer, up to its terminator
+    fn script_path(&self, handle: &Handle) -> Result<Vec<u8>, Refused> {
+        let size = usize::try_from(self.offsets.script_path_size)
+            .expect("the buffer was checked to be 512 bytes");
+        let mut buffer = vec![0_u8; size];
+        handle
+            .read(self.thread + self.offsets.script_path, &mut buffer)
+            .map_err(|error| Refused::Read {
+                pid: self.pid,
+                what: "script path",
+                error,
+            })?;
+        let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(size);
+        buffer.truncate(end);
+        Ok(buffer)
+    }
+
     /// whether the request is still pending
     fn pending(&self, handle: &Handle) -> Result<bool, Refused> {
         let mut pending = [0_u8; 4];
@@ -1064,6 +1126,11 @@ impl Files {
                 taken = true;
                 answered_by = Instant::now() + ANSWERED_WITHIN;
                 started_by = Instant::now() + STARTED_WITHIN;
+                // cpython copies the path when it takes the request and leaves
+                // the buffer as it was, so what is there is what it ran
+                if target.script_path(handle)? != self.script.as_os_str().as_encoded_bytes() {
+                    return Err(Refused::Superseded { pid }.into());
+                }
             }
             let now = Instant::now();
             if !taken && now >= reached_by {
