@@ -1991,3 +1991,129 @@ fn attaching_runs_none_of_the_programs_own_code() {
         "the program printed what only its own code prints"
     );
 }
+
+/// a program importing a module whose `.pyc` was written by an interpreter run
+/// with `-X no_debug_ranges`, as a build step or a docker layer can, while the
+/// program runs without it. cpython keeps no columns in what it loads from
+/// that `.pyc`, and the file was never edited
+#[cfg(unix)]
+const LOADS_A_PYC_WITHOUT_COLUMNS: &str = r#"import os, time
+import work
+print("loaded", os.path.exists(work.__spec__.cached), list(work.step.__code__.co_positions())[1][2], flush=True)
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n = work.step(n)
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_function_loaded_from_a_pyc_written_without_columns_binds_after_attach() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let work = directory.path().join("work.py");
+    std::fs::write(&work, WORK).expect("the module can be written");
+    let compiled = Command::new(&interpreter.executable)
+        .args(["-X", "no_debug_ranges", "-m", "py_compile"])
+        .arg(&work)
+        .output()
+        .expect("the interpreter runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        LOADS_A_PYC_WITHOUT_COLUMNS,
+        &[],
+        |_| {},
+    );
+    assert_eq!(
+        target.said,
+        vec!["loaded True None", "ready"],
+        "the program loaded `work` from the `.pyc`, with no columns"
+    );
+    let work = work.canonicalize().expect("the module exists");
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+
+    // what decides a line is the same in both, and the columns are only what
+    // cpython dropped
+    let inside = line_of(WORK, "doubled = n * 2");
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({ "breakpoints": [ { "file": work, "line": inside } ] }),
+    );
+    assert_eq!(set["breakpoints"][0]["bound"], true, "{set}");
+    let hit = client.call("wait", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(hit["outcome"], "stopped", "{hit}");
+    assert_eq!(hit["frames"][0]["line"], inside, "{hit}");
+
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    assert!(target.ended().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_function_loaded_without_columns_from_a_file_edited_since_is_still_changed() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let work = directory.path().join("work.py");
+    std::fs::write(&work, WORK).expect("the module can be written");
+    let compiled = Command::new(&interpreter.executable)
+        .args(["-X", "no_debug_ranges", "-m", "py_compile"])
+        .arg(&work)
+        .output()
+        .expect("the interpreter runs");
+    assert!(compiled.status.success());
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        LOADS_A_PYC_WITHOUT_COLUMNS,
+        &[],
+        |_| {},
+    );
+    assert_eq!(target.said, vec!["loaded True None", "ready"]);
+    // the same lines, a different body: what runs is not what the file says
+    std::fs::write(&work, WORK.replace("n * 2", "n * 3")).expect("the module can be edited");
+    let work = work.canonicalize().expect("the module exists");
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({ "breakpoints": [ { "file": work, "line": line_of(WORK, "doubled = n * 2") } ] }),
+    );
+    assert_eq!(set["breakpoints"][0]["bound"], false, "{set}");
+    assert_eq!(
+        set["breakpoints"][0]["unbound"]["unbound"], "changed_since_loaded",
+        "{set}"
+    );
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    assert!(target.ended().success());
+}

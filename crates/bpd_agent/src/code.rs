@@ -600,6 +600,40 @@ pub(crate) enum Recompiled {
     Unreadable(String),
 }
 
+/// a code object and every one nested in it, each with its location table as
+/// cpython keeps it without columns
+///
+/// what a program loads from a `.pyc` written under `-X no_debug_ranges` has
+/// no columns, even in a program running with them, while the file compiled
+/// again in that program has them — `remove_column_info` in
+/// `Objects/codeobject.c`. a live code object that is its own image here has
+/// none to compare, and is held against the tree's images: equal there is
+/// equal in everything but the columns, which is every instruction on the
+/// same line. one that has columns is held against the tree as it is
+fn without_columns<'py>(
+    code: &Bound<'py, PyAny>,
+    kind: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let python = code.py();
+    let mut constants = Vec::new();
+    for constant in code.getattr("co_consts")?.try_iter()? {
+        let constant = constant?;
+        constants.push(if constant.get_type().is(kind) {
+            without_columns(&constant, kind)?
+        } else {
+            constant
+        });
+    }
+    let table: Vec<u8> = code.getattr("co_linetable")?.extract()?;
+    let keywords = PyDict::new(python);
+    keywords.set_item("co_consts", PyTuple::new(python, constants)?)?;
+    keywords.set_item(
+        "co_linetable",
+        pyo3::types::PyBytes::new(python, &crate::linetable::without_columns(&table)),
+    )?;
+    code.call_method("replace", (), Some(&keywords))
+}
+
 /// the file compiled the way the import system compiles it, and the live code
 /// held against it
 ///
@@ -609,9 +643,10 @@ pub(crate) enum Recompiled {
 /// asked of every live code object: each has to equal one in the tree. code
 /// equality is the bytecode, the constants, the names and the line table —
 /// measured equal between an imported, called and instrumented function and
-/// the same file compiled again, on 3.14, 3.14t and 3.15. one that equals
-/// nothing is code from another text of the file, and the file has changed
-/// since the program loaded it
+/// the same file compiled again, on 3.14, 3.14t and 3.15 — but for one loaded
+/// without columns, which [`without_columns`] is for. one that equals nothing
+/// is code from another text of the file, and the file has changed since the
+/// program loaded it
 ///
 /// the units handed in are the live ones [`units_for`] walked; what comes back
 /// is the tree's, each one the program holds replaced by every live code
@@ -674,9 +709,32 @@ pub(crate) fn recompiled(
         places.set_item(unit.code.bind(python), place)?;
     }
 
+    // the same, each with no columns anywhere in it, made only when a live code
+    // object has none — see [`without_columns`]
+    let mut bare_places = None;
+    let kind = module.get_type().into_any();
+
     let mut held: Vec<Vec<Unit>> = (0..compiled.len()).map(|_| Vec::new()).collect();
     for unit in live {
-        let Some(place) = places.get_item(unit.code.bind(python))? else {
+        let code = unit.code.bind(python);
+        let mut place = places.get_item(code)?;
+        if place.is_none() {
+            let bare = without_columns(code, &kind)?;
+            if bare.eq(code)? {
+                let bare_places = match &bare_places {
+                    Some(bare_places) => bare_places,
+                    None => {
+                        let made = PyDict::new(python);
+                        for (at, (_, compiled)) in compiled.iter().enumerate() {
+                            made.set_item(without_columns(compiled.code.bind(python), &kind)?, at)?;
+                        }
+                        bare_places.insert(made)
+                    }
+                };
+                place = bare_places.get_item(&bare)?;
+            }
+        }
+        let Some(place) = place else {
             return Ok(Recompiled::Changed {
                 qualname: unit.qualname,
                 first_line: unit.first_line,

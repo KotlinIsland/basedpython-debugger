@@ -362,6 +362,45 @@ fn tail_marked(
     Ok(out)
 }
 
+/// whether two location tables put every instruction on the same line
+///
+/// the columns are compared too, unless either table has none. cpython keeps
+/// none in a code object made while `-X no_debug_ranges` is in force —
+/// `remove_column_info` in `Objects/codeobject.c`, run on every table
+/// `_PyCode_New` is given, a `.pyc`'s included — so code loaded from a `.pyc`
+/// written that way has none even in a program running with them, and the
+/// same file compiled in that program has them. what such a table keeps is
+/// every entry's extent and line, and that is what is compared
+pub(crate) fn same_lines(one: &[u8], other: &[u8]) -> bool {
+    let (one_bare, other_bare) = (without_columns(one), without_columns(other));
+    if one_bare == one || other_bare == other {
+        one_bare == other_bare
+    } else {
+        one == other
+    }
+}
+
+/// a location table as cpython keeps it without columns
+///
+/// `remove_column_info`, entry for entry: one carrying no location stays as
+/// its first byte, and any other becomes the no-column form of the same
+/// length carrying the same change of line. a table with no columns is its
+/// own image
+pub(crate) fn without_columns(table: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(table.len());
+    for entry in entries(table) {
+        let first = table[entry.at];
+        match entry.delta {
+            None => out.push(first),
+            Some(delta) => {
+                out.push(0x80 | (NO_COLUMNS << 3) | (first & 7));
+                out.extend_from_slice(&varint(signed_to_unsigned(delta)));
+            }
+        }
+    }
+    out
+}
+
 /// the entries of a location table, in order
 ///
 /// an entry is a byte with the top bit set followed by every byte without it

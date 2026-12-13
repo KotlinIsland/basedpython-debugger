@@ -731,7 +731,7 @@ impl Facts {
     fn identical(&self, other: &Self) -> bool {
         self.divergences(other).is_empty()
             && self.constants == other.constants
-            && self.linetable == other.linetable
+            && crate::linetable::same_lines(&self.linetable, &other.linetable)
             && self.first_line == other.first_line
             && self.qualname == other.qualname
     }

@@ -396,7 +396,9 @@ pub(crate) fn compile<'py>(
 /// what makes one code object the same code as another
 ///
 /// the line table is the load bearing one: it is what maps an offset to a line,
-/// so it is what a reported line number comes from. the rest is what makes two
+/// so it is what a reported line number comes from. it is compared for the
+/// line of every instruction, and for its columns where both tables have them
+/// — see [`crate::linetable::same_lines`]. the rest is what makes two
 /// different functions that happen to share a line table distinguishable
 struct Identity {
     qualname: String,
@@ -425,7 +427,7 @@ impl Identity {
             && self.argcount == other.argcount
             && self.names == other.names
             && self.varnames == other.varnames
-            && self.linetable == other.linetable
+            && crate::linetable::same_lines(&self.linetable, &other.linetable)
     }
 }
 
