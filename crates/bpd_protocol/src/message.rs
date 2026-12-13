@@ -1436,6 +1436,11 @@ mod tests {
                     from: 15,
                     bound_to_none: vec!["total".to_string()],
                     unannounced: vec![3],
+                    discarding: vec![PythonError {
+                        kind: "ValueError".to_string(),
+                        message: "in flight".to_string(),
+                        traceback: Vec::new(),
+                    }],
                 },
                 mode: Mode::NonStop,
             },

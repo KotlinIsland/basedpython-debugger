@@ -60,9 +60,9 @@ pub use frame::{
     Scope, TASK_NOT_SEEN, Trail, Visited, place,
 };
 pub use jump::{
-    Access, Address, Again, Blocked, Discarded, HeldIn, Jump, Jumped, Reset, Restarted, Restarting,
-    Retrying, Suspendable, Through, Unresettable, Unrestartable, Unwinding,
-    WHAT_READING_THE_BYTECODE_COSTS, Whose,
+    Access, Address, Again, Blocked, Discarded, HeldIn, Holds, Jump, Jumped, Reset, Restarted,
+    Restarting, Retrying, Suspendable, Through, Unresettable, Unrestartable, Unwinding,
+    WHAT_READING_THE_BYTECODE_COSTS, Whose, discarding_told,
 };
 pub use parity::{Carried, Facet, Naming, Reach, Told, ran, ran_as, say, surface};
 pub use peer::peer_is_gone;

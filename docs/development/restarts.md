@@ -102,6 +102,10 @@ offered a retry is a frame the retry takes up:
     `SomethingElseOnTheLine`, and the namespace checks are asked of that prefix.
     a `with` written on the call's own line is refused here — its `__enter__` is
     on the line
+1. the line still calls the frame's function — `CalleeNotNamed` and
+    `CallsSomethingElse`, read without running the program's code, and asked
+    again at the move: see
+    [what the line calls](jumps.md#what-the-line-calls-asked-twice-and-then-watched)
 1. an exception-table entry covers the call — `NoHandlerAroundTheCall`
 1. the handler reaches a line before it runs anything — `HandlerRunsBeforeItsLine`.
     the walk from the handler's first instruction to the first one on another
@@ -129,14 +133,18 @@ of the stack says `restartable: false` at an exception stop, and asking says why
 each is a `restart_abandoned` stop naming which, and in each the program has
 gone on exactly as it would have without a debugger:
 
-| what happened                                                    | `why`               | the thread is held                             |
-| ---------------------------------------------------------------- | ------------------- | ---------------------------------------------- |
-| something on the way caught it, and the frame returned           | `caught`            | in the frame's `PY_RETURN`                     |
-| the frame was left by a different exception                      | `another_exception` | in the frame's `PY_UNWIND`, with it in flight  |
-| cpython refused the move from the handler                        | `refused`           | at the handler's line, the exception in flight |
-| the line event came somewhere the handler was not read to put it | `handler_elsewhere` | at that line, the exception in flight          |
-| the exception left the caller with no line event                 | `caller_left`       | in the caller's `PY_UNWIND`                    |
-| the move landed off the offset the line was read from            | `landed_elsewhere`  | where it landed                                |
+| what happened                                                    | `why`                   | the thread is held                                                       |
+| ---------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------ |
+| something on the way caught it, and the frame returned           | `caught`                | in the frame's `PY_RETURN`                                               |
+| the frame was left by a different exception                      | `another_exception`     | in the frame's `PY_UNWIND`, with it in flight                            |
+| cpython refused the move from the handler                        | `refused`               | at the handler's line, the exception in flight                           |
+| the line event came somewhere the handler was not read to put it | `handler_elsewhere`     | at that line, the exception in flight                                    |
+| the exception left the caller with no line event                 | `caller_left`           | in the caller's `PY_UNWIND`                                              |
+| the move landed off the offset the line was read from            | `landed_elsewhere`      | where it landed                                                          |
+| asked again at the move, the line no longer calls the function   | `no_longer_restartable` | at the handler's line, the exception in flight, the caller **not** moved |
+| the second pass began another python frame at the call           | `called_something_else` | where that frame begins                                                  |
+| the second pass raised in the caller before the frame was begun  | `call_raised`           | in the caller, with it in flight                                         |
+| the second pass went past the call, or returned, beginning none  | `not_called_again`      | at the caller's next line, or its return                                 |
 
 `refused` is reachable by ordinary code: a call inside a `for` inside a `try`
 has its handler outside the loop, and cpython answers `can't jump into the body
@@ -145,8 +153,11 @@ stack marking — so the stack offers the frame and the retry is abandoned with
 cpython's words, and the handler then runs as written. a different exception is
 held rather than discarded because the retry was asked for against the one in
 flight then, and discarding one nobody has seen would be deciding about it for
-them. `caught` and `another_exception` are each reached by a test with an
-ordinary program. the last three are not reached by any program, and why is
+them. the last four rows are the line's callee changing after it was checked —
+[what the line calls](jumps.md#what-the-line-calls-asked-twice-and-then-watched)
+says how each is told apart. `caught`, `another_exception` and those four are
+each reached by a test with an ordinary program. `handler_elsewhere`,
+`caller_left` and `landed_elsewhere` are not reached by any program, and why is
 specific to each:
 
 - **`handler_elsewhere`.** once the exception has left the retried frame, the
@@ -220,12 +231,17 @@ was taken off
     **before** its `PUSH_EXC_INFO`, and the move then pops the raw exception as
     though it were a saved one — so the exception being discarded becomes what
     `sys.exception()` answers for the rest of the run, outside every handler. the
-    value `sys.exception()` had when the exception left the frame is recorded then
-    and put back with `PyErr_SetHandledException` after the move. measured, and
-    pinned in a bare interpreter by
+    retry's move is put right the way every move out of a handler is, by
+    `crates/bpd_agent/src/handled.rs`: what the frame's stack holds is read
+    before the move, and what `sys.exception()` said is put back with
+    `PyErr_SetHandledException` when the deepest slot the move popped was the
+    exception a handler was entered with — see
+    [jumps](jumps.md#a-move-out-of-a-handler-and-the-exception-it-was-handling).
+    measured, and pinned in a bare interpreter by
     `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`
     — if cpython stops doing it, the put back is a no-op rather than the thing
-    holding the line
+    holding the line. the only exception in flight the retry's move pops is the
+    one it was asked to discard, and the agent asserts that rather than saying it
 - **the caller's unbound locals.** cpython binds every unbound local of a moved
     frame to `None` and warns about it into the program's stderr. the line runs
     again from its start and was checked against those names as the program left
@@ -303,22 +319,29 @@ nothing was added to `parity.rs` because no capability was
 
 `crates/bpd_engine/tests/retries.rs`, each case a run of its own:
 
-| test                                                                                    | what it pins                                                    |
-| --------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `a_frame_held_at_a_raise_is_retried_and_its_cleanup_runs_once_for_the_call_that_raised` | `try/finally`, the answer's fields, the landing, cleanup counts |
-| `a_retry_from_inside_a_with_leaves_the_handled_exception_as_it_was`                     | the put back, the caller's `with` exited once                   |
-| `a_retry_discards_the_exception_before_the_callers_except_sees_it`                      | `try/except`, the `except` body never runs                      |
-| `a_frame_further_down_is_retried_through_the_frames_the_exception_leaves`               | depth one, `NoHandlerAroundTheCall` above it                    |
-| `a_call_inside_an_except_body_is_refused_because_its_handler_runs_before_any_line`      | `HandlerRunsBeforeItsLine` naming `POP_EXCEPT`                  |
-| `a_with_written_on_the_calls_own_line_is_refused_for_the_enter_it_runs_again`           | the prefix is what is checked                                   |
-| `a_frame_called_through_native_code_is_refused_rather_than_retried_as_another_call`     | `NotCalledDirectly` for `sorted`'s `key`                        |
-| `a_retry_whose_exception_is_caught_on_the_way_says_so_where_the_frame_returns`          | `caught`                                                        |
-| `a_retry_that_meets_a_different_exception_holds_it_rather_than_discarding_it`           | `another_exception`                                             |
-| `a_rewind_cpython_refuses_from_the_handler_is_abandoned_with_its_words`                 | `refused`, `for` inside `try`                                   |
-| `running_a_frame_again_where_it_stands_is_refused_at_a_raise_with_cpythons_words`       | `in_place` at a raise                                           |
-| `a_stop_no_frame_can_be_moved_from_offers_no_restart_and_refuses_every_one`             | the entry stop and a step out's landing                         |
-| `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`     | the cpython behaviour the put back answers                      |
-| `a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`               | `taken_off` on the stop, and the exception goes on              |
-| `a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`          | parking leaves the retry armed                                  |
-| `a_retry_a_data_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`          | a write in the `finally`: `taken_off` on its stop               |
-| `a_retry_a_catchpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`               | an `open` in the `finally`: `taken_off` on the catch            |
+| test                                                                                       | what it pins                                                    |
+| ------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `a_frame_held_at_a_raise_is_retried_and_its_cleanup_runs_once_for_the_call_that_raised`    | `try/finally`, the answer's fields, the landing, cleanup counts |
+| `a_retry_from_inside_a_with_leaves_the_handled_exception_as_it_was`                        | the put back, the caller's `with` exited once                   |
+| `a_retry_discards_the_exception_before_the_callers_except_sees_it`                         | `try/except`, the `except` body never runs                      |
+| `a_frame_further_down_is_retried_through_the_frames_the_exception_leaves`                  | depth one, `NoHandlerAroundTheCall` above it                    |
+| `a_call_inside_an_except_body_is_refused_because_its_handler_runs_before_any_line`         | `HandlerRunsBeforeItsLine` naming `POP_EXCEPT`                  |
+| `a_with_written_on_the_calls_own_line_is_refused_for_the_enter_it_runs_again`              | the prefix is what is checked                                   |
+| `a_frame_called_through_native_code_is_refused_rather_than_retried_as_another_call`        | `NotCalledDirectly` for `sorted`'s `key`                        |
+| `a_retry_whose_exception_is_caught_on_the_way_says_so_where_the_frame_returns`             | `caught`                                                        |
+| `a_retry_that_meets_a_different_exception_holds_it_rather_than_discarding_it`              | `another_exception`                                             |
+| `a_rewind_cpython_refuses_from_the_handler_is_abandoned_with_its_words`                    | `refused`, `for` inside `try`                                   |
+| `running_a_frame_again_where_it_stands_is_refused_at_a_raise_with_cpythons_words`          | `in_place` at a raise                                           |
+| `a_stop_no_frame_can_be_moved_from_offers_no_restart_and_refuses_every_one`                | the entry stop and a step out's landing                         |
+| `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`        | the cpython behaviour the put back answers                      |
+| `a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`                  | `taken_off` on the stop, and the exception goes on              |
+| `a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`             | parking leaves the retry armed                                  |
+| `a_retry_a_data_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`             | a write in the `finally`: `taken_off` on its stop               |
+| `a_retry_a_catchpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`                  | an `open` in the `finally`: `taken_off` on the catch            |
+| `a_callee_that_rebound_its_own_name_before_it_raised_is_refused_a_retry`                   | `CallsSomethingElse` up front, and the stack offers no retry    |
+| `a_callee_that_rebinds_its_name_on_the_way_out_abandons_the_retry_before_the_move`         | `no_longer_restartable`, the caller not moved                   |
+| `a_callee_that_deletes_its_name_on_the_way_out_abandons_the_retry_rather_than_raising`     | `no_longer_restartable` holding nothing, no `NameError` made    |
+| `a_call_that_no_longer_binds_when_it_runs_again_is_said_to_have_raised`                    | `call_raised`, before the exception breakpoint                  |
+| `a_finaliser_running_the_retried_function_on_the_line_is_not_taken_for_the_call`           | only a frame begun at the call instruction is the call          |
+| `a_finaliser_that_rebinds_the_name_on_the_line_ends_the_retry_where_the_other_call_begins` | `called_something_else`                                         |
+| `a_finaliser_that_rebinds_the_name_to_native_code_ends_the_retry_when_the_caller_goes_on`  | `not_called_again`                                              |

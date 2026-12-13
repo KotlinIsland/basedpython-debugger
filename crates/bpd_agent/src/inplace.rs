@@ -45,7 +45,7 @@
 use bpd_core::{Reset, Unresettable};
 use pyo3::prelude::*;
 
-use crate::{bytecode, frames, interpframe};
+use crate::{bytecode, frames, handled, interpframe};
 
 /// run `frame` again from the top of its own body
 ///
@@ -85,6 +85,9 @@ pub(crate) fn reset(frame: &Bound<'_, PyAny>) -> PyResult<Result<Reset, Unresett
     // what leaves the debuggee's output alone
     let place = frames::Place::of(frame)?;
     frames::bind_the_unbound(frame.py(), &place, &place.unbound()?)?;
+    let Ok(leaving) = handled::leaving(frame)? else {
+        unreachable!("`resettable` found the frame's data reachable through the layout")
+    };
 
     let first: u32 = code.getattr("co_firstlineno")?.extract()?;
     frame.setattr("f_lineno", first)?;
@@ -96,6 +99,7 @@ pub(crate) fn reset(frame: &Bound<'_, PyAny>) -> PyResult<Result<Reset, Unresett
          an empty stack is compatible with every stack — so the lowest offset \
          carrying a line is the only place this can land",
     );
+    let discarding = handled::named(frame.py(), &leaving.moved(frame)?);
     match interpframe::unbind_locals(frame, &keep)? {
         Ok(()) => {}
         Err(why) => unreachable!(
@@ -114,6 +118,7 @@ pub(crate) fn reset(frame: &Bound<'_, PyAny>) -> PyResult<Result<Reset, Unresett
             .filter(|(slot, _)| !keep[*slot])
             .map(|(_, name)| name.clone())
             .collect(),
+        discarding,
     }))
 }
 

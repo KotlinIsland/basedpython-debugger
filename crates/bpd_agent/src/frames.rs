@@ -42,8 +42,8 @@ use std::sync::OnceLock;
 
 use bpd_core::{
     Again, Blocked, ContextLayer, Detail, Entry, Evaluated, Frame, FrameId, FrameKind, Holding,
-    Jump, Jumped, Omitted, Refusal, Restarted, Restarting, Retrying, Scope, Selection, Suspendable,
-    Unrestartable, Where,
+    Holds, Jump, Jumped, Omitted, Refusal, Restarted, Restarting, Retrying, Scope, Selection,
+    Suspendable, Unrestartable, Where,
 };
 use bpd_protocol::message::FromAgent;
 use pyo3::exceptions::PyKeyError;
@@ -54,8 +54,8 @@ use crate::conditions::{self, capture};
 use crate::facts::Prover;
 use crate::values::Reader;
 use crate::{
-    bytecode, events, held, inplace, interpframe, linetable, sources, storage, templates, unwinds,
-    world,
+    bytecode, events, handled, held, inplace, interpframe, linetable, sources, storage, templates,
+    unwinds, world,
 };
 
 /// `CO_OPTIMIZED` — the frame keeps its locals in slots the compiler assigned
@@ -1075,6 +1075,7 @@ impl<'py> Stopped<'py> {
             caller_code,
             exits,
             call,
+            calls,
         } = rewind;
 
         // nothing above this point has touched the program. from here it has
@@ -1083,6 +1084,12 @@ impl<'py> Stopped<'py> {
         let unbound = place.unbound()?;
         let (was_inside_a_block, finalising) = what_dies_with_it(frame, code, &place)?;
         bind_the_unbound(self.python, &place, &unbound)?;
+        let Ok(leaving) = handled::leaving(frame)? else {
+            unreachable!(
+                "the rewind was decided after the frame was found to be called \
+                 directly, which reads it through the calibrated layout"
+            )
+        };
         let mut refused = None;
         let mut taken = None;
         for exit in &exits {
@@ -1123,6 +1130,7 @@ impl<'py> Stopped<'py> {
             }));
         };
         let exit_line = taken.line;
+        let discarding = handled::named(self.python, &leaving.moved(frame)?);
 
         Ok(Restart::Arranged {
             restarting: Restarting {
@@ -1130,6 +1138,7 @@ impl<'py> Stopped<'py> {
                 exit_line,
                 inside_a_block: was_inside_a_block,
                 finalising,
+                discarding,
                 caller: describe_where(&caller)?,
                 disturbed: call.disturbed,
                 bound_to_none: bound_to_none(frame, &unbound)?,
@@ -1149,6 +1158,7 @@ impl<'py> Stopped<'py> {
             from: call.from,
             function,
             code: code.clone(),
+            calls,
         })
     }
 
@@ -1167,7 +1177,11 @@ impl<'py> Stopped<'py> {
         exception: &Bound<'py, PyAny>,
         held_in: bpd_core::HeldIn,
     ) -> PyResult<Restart<'py>> {
-        let Retry { caller, line } = match retryable(frame, code)? {
+        let Retry {
+            caller,
+            line,
+            calls,
+        } = match retryable(frame, code)? {
             Ok(retry) => retry,
             Err(reason) => {
                 return Ok(Restart::Refused(Refusal::NotRestartable {
@@ -1212,6 +1226,7 @@ impl<'py> Stopped<'py> {
             function,
             code: code.clone(),
             leaving_now,
+            calls,
         })
     }
 
@@ -1268,12 +1283,19 @@ impl<'py> Stopped<'py> {
         // exit it was moved to
         let mut discarded = Vec::with_capacity(above.len());
         for frame in above {
+            let Ok(discarding) = handled::in_flight(frame)? else {
+                unreachable!(
+                    "the unwind was decided after the target was found resettable, \
+                     which reads it through the calibrated layout"
+                )
+            };
             discarded.push(bpd_core::Discarded {
                 at: describe_where(frame)?,
                 inside_a_block: bytecode::inside_a_block(
                     &frame.getattr("f_code")?,
                     frame.getattr("f_lasti")?.extract()?,
                 )?,
+                discarding,
             });
         }
         let unwinding = bpd_core::Unwinding {
@@ -1363,6 +1385,30 @@ impl<'py> Stopped<'py> {
         // change to the program's state that the debugger caused and that
         // nothing else would say
         let unbound = Place::of(&frame)?.unbound()?;
+        // what the frame's stack holds, for the move to be squared with — see
+        // [`handled`]. a frame with an exception in flight on a build whose
+        // layout cannot be read is not moved: the move would throw away an
+        // exception bpd could not name
+        let leaving = match handled::leaving(&frame)? {
+            Ok(leaving) => leaving,
+            Err(why) => {
+                return Ok(FromAgent::Refused {
+                    reason: Refusal::CouldNotAnswer {
+                        wanted: what.to_string(),
+                        error: capture(
+                            self.python,
+                            &pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "the frame has an exception in flight where it is, \
+                                 and a move would throw it away — but this \
+                                 interpreter's frame layout could not be read to \
+                                 say which exception ({why:?}), so the frame was \
+                                 not moved"
+                            )),
+                        ),
+                    },
+                });
+            }
+        };
 
         // the assignment runs the warnings machinery, which is the program's own
         // code — `showwarning` is replaceable and `linecache` reads the file. a
@@ -1372,6 +1418,11 @@ impl<'py> Stopped<'py> {
         let moved = {
             let _suppressed = conditions::suppress();
             frame.setattr("f_lineno", line)
+        };
+        // straight after the move, before anything reads `sys.exception()`
+        let discarding = match moved {
+            Ok(()) => handled::named(self.python, &leaving.moved(&frame)?),
+            Err(_) => Vec::new(),
         };
 
         // read off the frame rather than assumed from the line that was asked
@@ -1392,6 +1443,7 @@ impl<'py> Stopped<'py> {
                 // was asked for. they are the same line, and one of them is a
                 // reading and the other is an expectation
                 unannounced: crate::breakpoints::bound_at(code.as_ptr() as usize, landed),
+                discarding,
             },
             Err(error) => Jump::Refused {
                 // the line the client asked for, in the terms it asked in
@@ -1522,6 +1574,8 @@ pub(crate) enum Restart<'py> {
         function: String,
         /// the code object the fresh frame will run
         code: Bound<'py, PyAny>,
+        /// what the caller's line calls
+        calls: Call<'py>,
     },
 
     /// an exception is to be let go, and the frame's caller rewound when it
@@ -1543,6 +1597,8 @@ pub(crate) enum Restart<'py> {
         code: Bound<'py, PyAny>,
         /// whether the exception is leaving the frame at this very stop
         leaving_now: bool,
+        /// what the caller's line calls
+        calls: Call<'py>,
     },
 }
 
@@ -1552,6 +1608,8 @@ struct Retry<'py> {
     caller: Bound<'py, PyAny>,
     /// its line, and its handler
     line: bytecode::RetryLine,
+    /// what the line calls
+    calls: Call<'py>,
 }
 
 /// every reason a frame cannot be retried from an exception stop, decided
@@ -1589,7 +1647,15 @@ fn retryable<'py>(
         Ok(line) => line,
         Err(reason) => return Ok(Err(reason)),
     };
-    Ok(Ok(Retry { caller, line }))
+    let calls = match the_call(&caller, &line.callee, line.line, code)? {
+        Ok(calls) => calls,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    Ok(Ok(Retry {
+        caller,
+        line,
+        calls,
+    }))
 }
 
 /// where the frames above one being restarted stand
@@ -1635,6 +1701,8 @@ struct Rewind<'py> {
     exits: Vec<bytecode::Exit>,
     /// what the caller's line does besides the call
     call: bytecode::CallLine,
+    /// what the line calls
+    calls: Call<'py>,
 }
 
 /// every reason restart frame would refuse a frame, decided without doing
@@ -1755,12 +1823,221 @@ fn rewindable<'py>(
     if let Some(refusal) = not_called_directly(frame, &caller)? {
         return Ok(Err(refusal));
     }
+    let calls = match the_call(&caller, &call.callee, call.line, code)? {
+        Ok(calls) => calls,
+        Err(reason) => return Ok(Err(reason)),
+    };
     Ok(Ok(Rewind {
         caller,
         caller_code,
         exits,
         call,
+        calls,
     }))
+}
+
+/// what a caller's line calls, as it was when the restart was asked for
+///
+/// the second pass over the line loads what it calls **again**, through the
+/// name, so what that name holds is the call the restart makes. it is read
+/// here, when the restart is decided, and read again when the caller is moved
+/// — the program runs in between — by [`still_the_call`]
+pub(crate) struct Call<'py> {
+    /// where the line loads it from
+    pub(crate) callee: bytecode::Callee,
+    /// what the name held: a function running the frame's code, or a method of
+    /// one
+    pub(crate) calls: Bound<'py, PyAny>,
+    /// the caller's call instruction, which is the one the fresh frame has to
+    /// be entered from
+    pub(crate) offset: u32,
+}
+
+/// what a name of a frame holds, read without running anything of the program
+enum Resolved<'py> {
+    /// this
+    Value(Bound<'py, PyAny>),
+    /// nothing: the load would raise
+    Nothing,
+    /// what it holds cannot be read without running the program's code — a
+    /// namespace that is not a plain dict, or a slot the frame does not expose
+    Unreadable,
+}
+
+/// what `callee` names in `frame` now, the way the load would find it
+fn resolve<'py>(frame: &Bound<'py, PyAny>, callee: &bytecode::Callee) -> PyResult<Resolved<'py>> {
+    let place = Place::of(frame)?;
+    let name = callee.name.as_str();
+    let held = match callee.through {
+        // a non-optimized frame's `LOAD_FAST` is a comprehension's hidden local,
+        // which its locals mapping does not hold
+        bytecode::Load::Fast if !place.optimized => return Ok(Resolved::Unreadable),
+        bytecode::Load::Fast => place.read(Scope::Local, name)?,
+        bytecode::Load::Cell => {
+            let scope = if place.cellvars.iter().any(|cell| cell == name) {
+                Scope::Cell
+            } else {
+                Scope::Free
+            };
+            place.read(scope, name)?
+        }
+        bytecode::Load::Global => return global_or_builtin(frame, name),
+        // `LOAD_NAME` reads the frame's locals mapping first
+        bytecode::Load::Name => {
+            let Ok(locals) = place.locals.cast::<PyDict>() else {
+                return Ok(Resolved::Unreadable);
+            };
+            if !place.locals.is_exact_instance_of::<PyDict>() {
+                return Ok(Resolved::Unreadable);
+            }
+            match locals.get_item(name)? {
+                Some(value) => return Ok(Resolved::Value(value)),
+                None => return global_or_builtin(frame, name),
+            }
+        }
+    };
+    Ok(match held {
+        Held::Value(value) => Resolved::Value(value),
+        Held::Unbound => Resolved::Nothing,
+        Held::Unreadable => Resolved::Unreadable,
+    })
+}
+
+/// a name looked up the way `LOAD_GLOBAL` does: globals, then builtins
+///
+/// **plain dicts only**: a subclass's lookup can run its `__missing__`, which is
+/// the program's code
+fn global_or_builtin<'py>(frame: &Bound<'py, PyAny>, name: &str) -> PyResult<Resolved<'py>> {
+    for namespace in [frame.getattr("f_globals")?, frame.getattr("f_builtins")?] {
+        if !namespace.is_exact_instance_of::<PyDict>() {
+            return Ok(Resolved::Unreadable);
+        }
+        let namespace = namespace.cast_into::<PyDict>()?;
+        if let Some(value) = namespace.get_item(name)? {
+            return Ok(Resolved::Value(value));
+        }
+    }
+    Ok(Resolved::Nothing)
+}
+
+/// the function object a value calls into directly, if it is one
+///
+/// a plain function, or a bound method of one — the two things a `CALL` enters
+/// a python frame from without native code between. anything else is a type, a
+/// builtin or an object with a `__call__`, and calling it is not calling this
+/// frame's function, even when it goes on to
+fn function_of<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let types = value.py().import("types")?;
+    let function = if value.get_type().is(&types.getattr("FunctionType")?) {
+        value.clone()
+    } else if value.get_type().is(&types.getattr("MethodType")?) {
+        // an exact method's `__func__` is the slot, read without a descriptor
+        // of the program's
+        value.getattr("__func__")?
+    } else {
+        return Ok(None);
+    };
+    Ok(function
+        .get_type()
+        .is(&types.getattr("FunctionType")?)
+        .then_some(function))
+}
+
+/// whether calling `value` runs `code`, and what it is when it does not
+fn runs<'py>(value: &Bound<'py, PyAny>, code: &Bound<'py, PyAny>) -> PyResult<Result<(), Holds>> {
+    let Some(function) = function_of(value)? else {
+        return Ok(Err(Holds::Other {
+            kind: value.get_type().fully_qualified_name()?.extract()?,
+        }));
+    };
+    // a function's `__code__` is a slot of the exact type, read without
+    // anything of the program's
+    let runs = function.getattr("__code__")?;
+    if runs.is(code) {
+        return Ok(Ok(()));
+    }
+    Ok(Err(Holds::Function {
+        qualname: runs.getattr("co_qualname")?.extract()?,
+        line: runs.getattr("co_firstlineno")?.extract()?,
+    }))
+}
+
+/// what the caller's line calls, when it is the frame's own function — or why
+/// it is not
+///
+/// asked of the caller where it is suspended in the call, so `f_lasti` is the
+/// call instruction
+fn the_call<'py>(
+    caller: &Bound<'py, PyAny>,
+    callee: &bytecode::Callee,
+    line: u32,
+    code: &Bound<'py, PyAny>,
+) -> PyResult<Result<Call<'py>, Unrestartable>> {
+    let somewhere_else = |holds| Unrestartable::CallsSomethingElse {
+        line,
+        name: callee.name.as_str().into(),
+        holds: Box::new(holds),
+    };
+    let calls = match resolve(caller, callee)? {
+        Resolved::Value(value) => value,
+        Resolved::Nothing => return Ok(Err(somewhere_else(Holds::Nothing))),
+        Resolved::Unreadable => return Ok(Err(Unrestartable::CalleeNotNamed { line })),
+    };
+    if let Err(holds) = runs(&calls, code)? {
+        return Ok(Err(somewhere_else(holds)));
+    }
+    Ok(Ok(Call {
+        callee: callee.clone(),
+        calls,
+        offset: caller.getattr("f_lasti")?.extract()?,
+    }))
+}
+
+/// asked again at the move: whether the caller's line still calls what it did
+/// when the restart was decided, and still runs before the call without raising
+///
+/// `None` when it does. the program ran in between — the `finally` blocks a
+/// retry's exception passed, the finalisers a rewind's forced return set off —
+/// and any of it can rebind the name, or unbind one the line reads
+pub(crate) fn still_the_call(
+    caller: &Bound<'_, PyAny>,
+    code: &Bound<'_, PyAny>,
+    callee: &bytecode::Callee,
+    calls: &Bound<'_, PyAny>,
+    line: u32,
+    from: u32,
+    offset: u32,
+) -> PyResult<Option<Unrestartable>> {
+    let somewhere_else = |holds| {
+        Some(Unrestartable::CallsSomethingElse {
+            line,
+            name: callee.name.as_str().into(),
+            holds: Box::new(holds),
+        })
+    };
+    let now = match resolve(caller, callee)? {
+        Resolved::Value(value) => value,
+        Resolved::Nothing => return Ok(somewhere_else(Holds::Nothing)),
+        Resolved::Unreadable => return Ok(Some(Unrestartable::CalleeNotNamed { line })),
+    };
+    match runs(&now, code)? {
+        // another function object running the same code: its defaults, cells
+        // and globals are its own
+        Ok(()) if !now.is(calls) => {
+            return Ok(somewhere_else(Holds::Copy {
+                qualname: code.getattr("co_qualname")?.extract()?,
+            }));
+        }
+        Ok(()) => {}
+        Err(holds) => return Ok(somewhere_else(holds)),
+    }
+    bytecode::before_the_call(
+        &caller.getattr("f_code")?,
+        from,
+        offset,
+        line,
+        &namespaces_of(caller, bytecode::Moved::NotYet)?,
+    )
 }
 
 /// the refusal for a frame its caller's line did not call directly, if it did

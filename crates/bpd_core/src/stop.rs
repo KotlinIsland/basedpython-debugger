@@ -5,6 +5,7 @@
 //! others were doing while an answer was taken
 
 use crate::exception::PythonError;
+use crate::jump::Unrestartable;
 use crate::session::SessionId;
 
 /// a stop as the agent reported it, before it was named
@@ -402,13 +403,15 @@ pub enum StopReason {
     /// line from wherever the caller got to is cpython's answer and it gives it
     /// at the time
     ///
-    /// so the thread is held where the refusal happened rather than let go. the
-    /// frame that was forced out is **gone** — it returned — and the call was
-    /// not made again. saying so is the whole point of this variant: a restart
+    /// so the thread is held where it happened rather than let go. the frame
+    /// being restarted is **gone** — a rewind forced it to return, a retry's
+    /// exception left it — and [`Abandoned`] says what became of the caller's
+    /// line: not run again, run again and calling something else, or run again
+    /// and raising. saying so is the whole point of this variant: a restart
     /// that quietly did half of itself is the exact wrongness this project
     /// refuses
     RestartAbandoned {
-        /// `co_qualname` of the frame that was forced out and did not come back
+        /// `co_qualname` of the frame being restarted, which did not come back
         function: String,
         /// the line of the caller the rewind was going to
         wanted: u32,
@@ -573,6 +576,56 @@ pub enum Abandoned {
         /// the offset the line event came at
         reached: u32,
     },
+    /// asked again at the move, the caller's line is no longer one that can be
+    /// run again
+    ///
+    /// everything about the line is decided when the restart is asked for, and
+    /// then the program runs before the caller is moved: every `finally` and
+    /// `__exit__` a retry's exception passes, every finaliser a rewind's forced
+    /// return sets off. any of them can rebind the name the line calls through,
+    /// or unbind one it reads. so the line is asked again at the moment of the
+    /// move, against the object the name held the first time, and this is it
+    /// failing. **the caller was not moved**: nothing was run again
+    NoLongerRestartable {
+        /// what the line is now
+        reason: Unrestartable,
+    },
+
+    /// the line was run again and raised before the frame was built again
+    ///
+    /// the move was made and the line re-executed, and it raised in the caller
+    /// with no fresh frame of the function begun: a function whose defaults
+    /// were taken away so the call no longer binds, a name the line reads that
+    /// something unbound, or native code the name was rebound to raising. the
+    /// exception is in flight in the caller, raised by a pass over the line the
+    /// program would not have made
+    CallRaised {
+        /// what it raised
+        error: PythonError,
+    },
+
+    /// the call made again started some other frame
+    ///
+    /// the line re-executed and its call instruction began a python frame that
+    /// is not the frame being restarted called directly: what the line calls was
+    /// changed after the move was checked — by a finaliser a store on the line
+    /// set off, or by another thread — or reached a python function through
+    /// native code.
+    /// the thread is held where that frame begins
+    CalledSomethingElse {
+        /// `co_qualname` of what it started
+        function: String,
+        /// whether it was called by the line directly, rather than through
+        /// native code
+        directly: bool,
+    },
+
+    /// the caller went on from the line without the call starting a frame
+    ///
+    /// the line re-executed and its call completed without starting any python
+    /// frame and without raising — so what it called this time was native
+    /// code. the caller is held at the next point bpd saw it
+    NotCalledAgain,
 }
 
 impl std::fmt::Display for Abandoned {
@@ -613,6 +666,39 @@ impl std::fmt::Display for Abandoned {
                  anything about the program, so the caller was not moved from a \
                  place nobody had read — please report the shape. the exception \
                  is still in flight"
+            ),
+            Self::NoLongerRestartable { reason } => write!(
+                formatter,
+                "the program ran between the stop and the move, and asked again \
+                 at the move, the caller's line no longer holds up: {reason}. \
+                 the caller was **not** moved, so nothing ran a second time"
+            ),
+            Self::CallRaised { error } => write!(
+                formatter,
+                "the line was run again and raised `{error}` in the caller \
+                 before a fresh frame of the function was begun — from the \
+                 line itself, from binding the call's arguments, or from \
+                 native code the line called instead. the exception is in \
+                 flight in the caller, raised by a pass over the line the \
+                 program would not have made"
+            ),
+            Self::CalledSomethingElse { function, directly } => write!(
+                formatter,
+                "the line was run again and its call started `{function}`{} — \
+                 not the frame being restarted called directly. what the line \
+                 calls was changed after the move was checked, by something the \
+                 second pass ran or by another thread. the thread is held where \
+                 `{function}` begins",
+                if *directly {
+                    ""
+                } else {
+                    " through native code"
+                }
+            ),
+            Self::NotCalledAgain => formatter.write_str(
+                "the line was run again and its call finished without starting \
+                 a python frame or raising — what it called this time was \
+                 native code, not the frame being restarted",
             ),
         }
     }

@@ -1285,8 +1285,8 @@ pub fn tools() -> Vec<Tool> {
                 **resumes the thread**: do not ask this stop anything more; wait \
                 for the next stop, which is `restarted` at the first line of the \
                 fresh frame, or `restart_abandoned` when it could not be finished \
-                — the frame gone and the call not made again, with that stop \
-                carrying which of several reasons it was. a **third** thing can \
+                — the frame gone, with that stop carrying which of several \
+                reasons it was and what became of the caller's line. a **third** thing can \
                 happen: another stop (a breakpoint, an exception, a pause) \
                 reaching this thread first takes the restart off, and that stop \
                 carries `taken_off` saying so and what the program does \

@@ -2543,6 +2543,13 @@ impl Session for FakeSession {
                     from: 3,
                     bound_to_none: vec!["total".to_string()],
                     unannounced: vec![1],
+                    // an exception the move threw away, because that note is
+                    // conditional too
+                    discarding: vec![bpd_core::PythonError {
+                        kind: "ValueError".to_string(),
+                        message: "in flight".to_string(),
+                        traceback: Vec::new(),
+                    }],
                 },
                 mode: Mode::NonStop,
             }),
@@ -2570,6 +2577,11 @@ impl Session for FakeSession {
                     finalising: vec!["conn".to_string()],
                     disturbed: vec!["got".to_string()],
                     bound_to_none: vec!["later".to_string()],
+                    discarding: vec![bpd_core::PythonError {
+                        kind: "ValueError".to_string(),
+                        message: "in flight".to_string(),
+                        traceback: Vec::new(),
+                    }],
                     unannounced: vec![1],
                     mode: Mode::NonStop,
                 }))

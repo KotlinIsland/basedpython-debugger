@@ -173,12 +173,60 @@ pub(crate) fn unbind_locals(
 }
 
 /// how many slots `localsplus` has for this code object
+///
+/// `co_nlocalsplus`, which python does not expose. a parameter a closure
+/// captures is named in **both** `co_varnames` and `co_cellvars` and has one
+/// slot — `MAKE_CELL 0` turns the parameter's own slot into its cell — so it is
+/// counted once. adding the three lengths counted it twice, which nothing
+/// noticed while every slot past the locals was one a caller kept; the stack
+/// begins where these end, and [`stack_object`] reads it
 pub(crate) fn nlocalsplus(code: &Bound<'_, PyAny>) -> PyResult<usize> {
-    let mut total = 0;
-    for name in ["co_varnames", "co_cellvars", "co_freevars"] {
-        total += code.getattr(name)?.len()?;
+    let locals: Vec<String> = code.getattr("co_varnames")?.extract()?;
+    let cells: Vec<String> = code.getattr("co_cellvars")?.extract()?;
+    let free = code.getattr("co_freevars")?.len()?;
+    Ok(locals.len() + cells.iter().filter(|cell| !locals.contains(cell)).count() + free)
+}
+
+/// the object in slot `index` of this frame's operand stack
+///
+/// `index` counts from the bottom of the stack, which begins where
+/// `localsplus` ends. **the caller vouches that the slot is live** — that the
+/// frame's stack is at least `index + 1` deep where it is now — because the
+/// stack pointer is not something this reads: it is what
+/// [`crate::bytecode::stacks`] works out from the code, the way cpython's own
+/// move does
+///
+/// `None` for a slot that holds no object at all — empty, or a tagged int —
+/// which a slot the caller expects an exception in never is
+pub(crate) fn stack_object<'py>(
+    frame: &Bound<'py, PyAny>,
+    index: usize,
+) -> PyResult<Result<Option<Bound<'py, PyAny>>, Unreachable>> {
+    let python = frame.py();
+    let Some(layout) = layout(python)? else {
+        return Ok(Err(Unreachable::Uncalibrated));
+    };
+    let code = frame.getattr("f_code")?;
+    let Some(data) = data_of(&layout, frame, &code)? else {
+        return Ok(Err(Unreachable::NotItsOwnCode));
+    };
+    // SAFETY: `data` was checked to hold this frame's own code object, and the
+    // caller vouches that the slot is inside the live part of its stack. a read
+    let bits = unsafe {
+        data.add(layout.localsplus + nlocalsplus(&code)? + index)
+            .read()
+    };
+    let pointer = bits & !TAG_BITS;
+    // `Py_INT_TAG` sets both low bits and is not a pointer at all
+    if bits == layout.null_bits || pointer == 0 || bits & TAG_BITS == TAG_BITS {
+        return Ok(Ok(None));
     }
-    Ok(total)
+    // SAFETY: a live stack slot holding an object reference, whose tag bits are
+    // cleared. borrowed, and the new reference is the frame's object kept alive
+    // for as long as the caller needs it
+    Ok(Ok(Some(unsafe {
+        Bound::from_borrowed_ptr(python, pointer as *mut pyo3::ffi::PyObject)
+    })))
 }
 
 /// this frame's `_PyInterpreterFrame`, once it has proved it is that

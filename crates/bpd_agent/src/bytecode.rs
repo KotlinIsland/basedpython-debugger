@@ -42,6 +42,8 @@ use bpd_core::{Access, Through, Unrestartable, Whose};
 use pyo3::prelude::*;
 use pyo3::types::PyWeakrefReference;
 
+pub(crate) mod stacks;
+
 /// instructions that may appear on a line a frame is forced out through
 ///
 /// the line has to **return and do nothing else**, so that moving there executes
@@ -472,6 +474,13 @@ struct Instruction {
     /// [`Instruction::names`] because the two are different questions: `COPY 1`
     /// has an argument and no name
     arg: Option<u32>,
+    /// where it jumps to, for one that jumps, as `dis` works it out
+    ///
+    /// `dis` rather than a formula over the argument, for the reason the
+    /// opcodes are read through it: the interpreter knows its own caches and
+    /// its own direction of travel. compared against the formula cpython's
+    /// `mark_stacks` uses on 3.13, 3.14 and 3.15 and the same on each
+    jump_target: Option<u32>,
 }
 
 /// what reading one code object's instructions found, kept for as long as the
@@ -499,6 +508,8 @@ struct Read {
     tails: OnceLock<Vec<u32>>,
     /// [`rebinds_a_parameter`], once it has been asked for
     rebinds: OnceLock<Option<String>>,
+    /// what `stacks::marked` works out, once it has been asked for
+    stacks: OnceLock<HashMap<u32, Vec<stacks::Kind>>>,
 }
 
 /// one code object's [`Read`], and the code object it is of
@@ -581,6 +592,7 @@ fn read(code: &Bound<'_, PyAny>) -> PyResult<Arc<Read>> {
         instructions: instructions(code)?,
         tails: OnceLock::new(),
         rebinds: OnceLock::new(),
+        stacks: OnceLock::new(),
     });
     // a code object that will not take a weak reference is answered without
     // being kept, rather than refused: keeping it is an economy, not a
@@ -618,6 +630,7 @@ fn instructions(code: &Bound<'_, PyAny>) -> PyResult<Vec<Instruction>> {
             opcode: entry.getattr("opcode")?.extract()?,
             names: names_of(&opname, &entry.getattr("argval")?)?,
             arg: entry.getattr("arg")?.extract()?,
+            jump_target: entry.getattr("jump_target")?.extract()?,
             opname,
         });
     }
@@ -730,7 +743,30 @@ pub(crate) fn inside_a_block(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<bo
 /// handler around it and there is at most one. read the way [`inside_a_block`]
 /// describes
 fn handler_covering(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<u32>> {
+    Ok(exception_table(code)?
+        .iter()
+        .find(|entry| lasti >= entry.start && lasti < entry.end)
+        .map(|entry| entry.target))
+}
+
+/// one entry of a code object's exception table, in byte offsets
+struct Handler {
+    /// the first offset it covers
+    start: u32,
+    /// the offset after the last one it covers
+    end: u32,
+    /// where an exception raised in that range goes
+    target: u32,
+    /// how many values of the stack the handler keeps
+    depth: u32,
+    /// whether the offset that raised is pushed for the handler too
+    lasti: bool,
+}
+
+/// a code object's exception table, read the way [`inside_a_block`] describes
+fn exception_table(code: &Bound<'_, PyAny>) -> PyResult<Vec<Handler>> {
     let table: Vec<u8> = code.getattr("co_exceptiontable")?.extract()?;
+    let mut entries = Vec::new();
     let mut at = 0;
     while at < table.len() {
         assert!(
@@ -751,12 +787,16 @@ fn handler_covering(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<u32>
         let start = read();
         let length = read();
         let target = read();
-        let _depth = read();
-        if lasti >= start * 2 && lasti < (start + length) * 2 {
-            return Ok(Some(target * 2));
-        }
+        let depth_and_lasti = read();
+        entries.push(Handler {
+            start: start * 2,
+            end: (start + length) * 2,
+            target: target * 2,
+            depth: depth_and_lasti >> 1,
+            lasti: depth_and_lasti & 1 == 1,
+        });
     }
-    Ok(None)
+    Ok(entries)
 }
 
 /// what an exception handler may run before cpython delivers its line event
@@ -794,6 +834,8 @@ pub(crate) struct RetryLine {
     /// the instruction it will be delivered at, which the event is checked
     /// against
     pub(crate) handler_offset: u32,
+    /// where the line loads what it calls from — see [`Callee`]
+    pub(crate) callee: Callee,
 }
 
 /// read the caller's call for a retry, and say whether re-running it is safe
@@ -893,6 +935,10 @@ pub(crate) fn retry_line(
         return Ok(Err(refusal));
     }
 
+    let Some(callee) = callee_of(code.py(), &before, stopped_in)? else {
+        return Ok(Err(Unrestartable::CalleeNotNamed { line }));
+    };
+
     let Some(target) = handler_covering(code, lasti)? else {
         return Ok(Err(Unrestartable::NoHandlerAroundTheCall { line }));
     };
@@ -902,8 +948,199 @@ pub(crate) fn retry_line(
             from,
             handler_line,
             handler_offset,
+            callee,
         }),
     )
+}
+
+/// the caller's line up to its call, asked again at the move: what running it
+/// would raise, or read through a namespace that runs code
+///
+/// the questions [`retry_line`] and [`call_line`] ask of the same instructions
+/// with the namespaces as they were. the program runs between the two, and a
+/// name the line reads can be unbound in between
+pub(crate) fn before_the_call(
+    code: &Bound<'_, PyAny>,
+    from: u32,
+    offset: u32,
+    line: u32,
+    namespaces: &Namespaces,
+) -> PyResult<Option<Unrestartable>> {
+    let kept = read(code)?;
+    let before: Vec<&Instruction> = kept
+        .instructions
+        .iter()
+        .filter(|one| one.offset >= from && one.offset < offset)
+        .collect();
+    Ok(frame_dependent(&before, line, namespaces))
+}
+
+/// where a caller's line loads what it calls from
+///
+/// a second pass over the line loads it again, and what it holds then is what
+/// gets called. so this is what the restart reads to know that a second pass
+/// would make the **same** call — when it is asked for, and again at the move,
+/// because the program runs in between — see
+/// [`bpd_core::Unrestartable::CallsSomethingElse`]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Callee {
+    /// which namespace the load reads
+    pub(crate) through: Load,
+    /// the name it reads
+    pub(crate) name: String,
+}
+
+/// the namespace an instruction loads a name from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Load {
+    /// a local slot of the frame
+    Fast,
+    /// a cell of the frame
+    Cell,
+    /// the frame's globals, then its builtins
+    Global,
+    /// the frame's locals mapping, then its globals, then its builtins
+    Name,
+}
+
+/// a name the line stored, the namespace it went into, and where its value came
+/// from
+type Stored = (Load, String, Option<Callee>);
+
+/// what a load of `name` pushes: what the line stored there last, or the name
+fn loaded(stored: &[Stored], through: Load, name: &String) -> Option<Callee> {
+    stored
+        .iter()
+        .rev()
+        .find(|(into, had, _)| *into == through && had == name)
+        .map_or_else(
+            || {
+                Some(Callee {
+                    through,
+                    name: name.clone(),
+                })
+            },
+            |(_, _, value)| value.clone(),
+        )
+}
+
+/// a store on the line: what it takes off the stack is what the name holds
+fn store(one: &Instruction, stack: &mut Vec<Option<Callee>>, stored: &mut Vec<Stored>) {
+    let into = match one.opname.as_str() {
+        "STORE_DEREF" => Load::Cell,
+        "STORE_GLOBAL" => Load::Global,
+        "STORE_NAME" => Load::Name,
+        _ => Load::Fast,
+    };
+    for written in one.names.iter().take(writes(one)) {
+        let value = stack.pop().flatten();
+        stored.push((into, written.clone(), value));
+    }
+    if one.opname == "STORE_FAST_LOAD_FAST"
+        && let Some(read) = one.names.get(1)
+    {
+        stack.push(loaded(stored, Load::Fast, read));
+    }
+}
+
+/// the load the value a call instruction calls came from, on the line before it
+///
+/// the span is the line up to the call, and every instruction in it is on
+/// [`BESIDE_THE_CALL`] — loads, stores and stack shuffles — so its stack can be
+/// followed exactly. a load of a name the span stored earlier is followed back
+/// to what was stored, because that is what the second pass loads too
+///
+/// `None` when the value did not come from a name on the line: a constant, a
+/// container, something below where the line began
+fn callee_of(
+    python: Python<'_>,
+    before: &[&Instruction],
+    call: &Instruction,
+) -> PyResult<Option<Callee>> {
+    let mut stack: Vec<Option<Callee>> = Vec::new();
+    // what each name the span stored holds, by the namespace it was stored into
+    let mut stored: Vec<Stored> = Vec::new();
+    for one in before {
+        let first = one.names.first();
+        let name = || first.unwrap_or_else(|| unreachable!("`{}` names what it reads", one.opname));
+        match one.opname.as_str() {
+            "LOAD_FAST" | "LOAD_FAST_BORROW" | "LOAD_FAST_CHECK" => {
+                stack.push(loaded(&stored, Load::Fast, name()));
+            }
+            "LOAD_FAST_LOAD_FAST" | "LOAD_FAST_BORROW_LOAD_FAST_BORROW" => {
+                for read in &one.names {
+                    stack.push(loaded(&stored, Load::Fast, read));
+                }
+            }
+            "LOAD_DEREF" => stack.push(loaded(&stored, Load::Cell, name())),
+            "LOAD_NAME" => stack.push(loaded(&stored, Load::Name, name())),
+            "LOAD_GLOBAL" => {
+                // the value, then the `NULL` the low bit asks for — the order
+                // cpython's own `mark_stacks` pushes them in, which puts the
+                // callable below its `self_or_null` where `CALL` reads it
+                stack.push(loaded(&stored, Load::Global, name()));
+                if one.arg.unwrap_or(0) & 1 == 1 {
+                    stack.push(None);
+                }
+            }
+            "LOAD_CONST" | "LOAD_SMALL_INT" | "LOAD_COMMON_CONSTANT" | "PUSH_NULL" => {
+                stack.push(None);
+            }
+            "COPY" => {
+                let depth = one.arg.unwrap_or(0) as usize;
+                let copied = stack
+                    .len()
+                    .checked_sub(depth)
+                    .and_then(|at| stack.get(at))
+                    .cloned()
+                    .flatten();
+                stack.push(copied);
+            }
+            "SWAP" => {
+                let depth = one.arg.unwrap_or(0) as usize;
+                let (Some(top), Some(other)) =
+                    (stack.len().checked_sub(1), stack.len().checked_sub(depth))
+                else {
+                    return Ok(None);
+                };
+                stack.swap(top, other);
+            }
+            "BUILD_TUPLE" | "BUILD_LIST" => {
+                for _ in 0..one.arg.unwrap_or(0) {
+                    stack.pop();
+                }
+                stack.push(None);
+            }
+            "POP_TOP" => {
+                stack.pop();
+            }
+            "STORE_FAST"
+            | "STORE_FAST_STORE_FAST"
+            | "STORE_DEREF"
+            | "STORE_GLOBAL"
+            | "STORE_NAME"
+            | "STORE_FAST_LOAD_FAST" => store(one, &mut stack, &mut stored),
+            "NOP" | "NOT_TAKEN" | "RESUME" | "CACHE" | "EXTENDED_ARG" => {}
+            // nothing else is on the list the span was checked against, and an
+            // opcode this does not follow is one whose value it cannot vouch for
+            _ => return Ok(None),
+        }
+    }
+    // the call takes everything it calls with off the stack and pushes one
+    // result, so what it takes is one more than its stack effect takes away —
+    // and the callable is the deepest of those, where 3.13 put it for every
+    // call shape
+    let effect: i32 = python
+        .import("dis")?
+        .call_method1("stack_effect", (call.opcode, call.arg))?
+        .extract()?;
+    let taken = usize::try_from(1 - effect).expect("a call takes at least its callable");
+    Ok(stack
+        .len()
+        .checked_sub(taken)
+        .and_then(|at| stack.get(at))
+        .cloned()
+        .flatten())
 }
 
 /// where cpython delivers the first line event of a handler, and its line
@@ -1177,6 +1414,8 @@ pub(crate) struct CallLine {
     pub(crate) from: u32,
     /// the names on it that the forced return's value is written into
     pub(crate) disturbed: Vec<String>,
+    /// where the line loads what it calls from — see [`Callee`]
+    pub(crate) callee: Callee,
 }
 /// what the span does that depends on the **frame** rather than on the opcode
 ///
@@ -1455,10 +1694,20 @@ pub(crate) fn call_line(
         return Ok(Err(Unrestartable::TheCallReadsWhatItStores { line, name }));
     }
 
+    let before: Vec<&Instruction> = span
+        .iter()
+        .copied()
+        .filter(|one| one.offset < lasti)
+        .collect();
+    let Some(callee) = callee_of(code.py(), &before, stopped_in)? else {
+        return Ok(Err(Unrestartable::CalleeNotNamed { line }));
+    };
+
     Ok(Ok(CallLine {
         line,
         from,
         disturbed,
+        callee,
     }))
 }
 /// whether a name is one the call's value is sitting in right now
@@ -1935,6 +2184,7 @@ mod tests {
             opcode: 0,
             names: names.iter().map(|name| (*name).to_string()).collect(),
             arg,
+            jump_target: None,
         };
 
         // a `LOAD_GLOBAL` pushing `NULL` leaves **two**, so the `COPY 3` after it

@@ -4138,6 +4138,7 @@ impl Adapter {
                 from,
                 bound_to_none,
                 unannounced,
+                discarding,
             } => {
                 let narrate = !self.client.understands.contains(MOVED_EVENT);
                 if narrate && !unannounced.is_empty() {
@@ -4155,6 +4156,9 @@ impl Adapter {
                          move and hold `None` now — cpython binds every unbound \
                          local of a frame as part of a jump\n"
                     ))?;
+                }
+                if narrate && let Some(told) = bpd_core::discarding_told(discarding) {
+                    self.say(&format!("stop {stop}: {told}\n"))?;
                 }
                 format!(
                     "moved from line {from} to {}. the lines between were not \
@@ -5276,10 +5280,9 @@ fn restarting(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
         } => (
             "pause",
             format!(
-                "the restart of `{function}` could not be finished: {why}. it \
-                 was forced to return and the call was **not** made again. the \
-                 caller is held at {file}:{line} and line {wanted} is where it \
-                 was going"
+                "the restart of `{function}` could not be finished: {why}. the \
+                 thread is held at {file}:{line}, and line {wanted} of the \
+                 caller is where the restart was going"
             ),
             Vec::new(),
         ),

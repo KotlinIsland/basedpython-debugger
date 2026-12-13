@@ -173,6 +173,7 @@ fn moved(jumped: &Jumped) -> (u32, &Vec<String>, &Vec<u32>) {
             from,
             bound_to_none,
             unannounced,
+            ..
         } => (*from, bound_to_none, unannounced),
         Jump::Refused { wanted, error } => {
             panic!("the move to line {wanted} was refused: {error}")
@@ -551,4 +552,224 @@ fn the_entry_stop_cannot_be_moved_and_cpython_says_why() {
 
     to_exit(&mut debuggee);
     assert!(ran(&fixture, "finished"), "the program did not finish");
+}
+
+/// three handlers a frame can be held inside, each recording what
+/// `sys.exception()` says once the frame is past it
+///
+/// in the order a run reaches them, so each test sets one breakpoint and the
+/// others run through
+const HANDLED: &str = r#"import pathlib
+import sys
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+
+
+class Opened:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *unused):
+        RAN.append("exit")
+        return False
+
+
+def raises():
+    raise ValueError("in flight")
+
+
+def from_a_with():
+    with Opened():
+        raises()
+    RAN.append(("after the with", repr(sys.exception())))
+
+
+def from_a_finally():
+    try:
+        raises()
+    finally:
+        RAN.append("finally ran")
+    RAN.append(("after the finally", repr(sys.exception())))
+
+
+def from_an_except():
+    try:
+        raises()
+    except ValueError:
+        RAN.append("except ran")
+    RAN.append(("after the except", repr(sys.exception())))
+
+
+for case in (from_a_with, from_a_finally, from_an_except):
+    try:
+        case()
+    except ValueError:
+        RAN.append((case.__name__, "raised"))
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+/// stop at the `hit`th time `line` runs, and take the breakpoint back off
+fn held_at_hit(debuggee: &mut Debuggee, file: &Path, line: u32, hit: usize) {
+    let resolved = debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, file, line)])
+        .expect("the breakpoint request was answered");
+    assert!(
+        matches!(resolved[0].binding, Binding::Bound { line: bound, .. } if bound == line),
+        "the fixture line has to be executable: {resolved:?}"
+    );
+    for _ in 0..hit {
+        match debuggee
+            .run(&mut bpd_test::reporting::Unreported)
+            .expect("the debuggee was resumed")
+        {
+            Running::Stopped { .. } => {}
+            other => panic!("expected a breakpoint stop, got {other:?}"),
+        }
+    }
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+}
+
+/// the exceptions a jump said it threw away, as their type and message
+fn discarding(jumped: &Jumped) -> Vec<(String, String)> {
+    match &jumped.outcome {
+        Jump::Moved { discarding, .. } => discarding
+            .iter()
+            .map(|error| (error.kind.clone(), error.message.clone()))
+            .collect(),
+        Jump::Refused { wanted, error } => {
+            panic!("the move to line {wanted} was refused: {error}")
+        }
+    }
+}
+
+/// `ValueError("in flight")`, the one exception `HANDLED` raises
+fn in_flight() -> Vec<(String, String)> {
+    vec![("ValueError".to_string(), "in flight".to_string())]
+}
+
+#[test]
+fn a_jump_out_of_a_with_its_exception_entered_leaves_nothing_handled_and_says_what_it_dropped() {
+    // the `with` line runs twice when its body raises: once to enter, and once
+    // more as the handler the exception lands in — cpython gives the handler
+    // the `with` line, and delivers its line event **before** the handler's
+    // `PUSH_EXC_INFO`. the exception is on the stack there and nothing has
+    // caught it, and cpython's move pops it as though it were the exception an
+    // `except` had saved: it was `sys.exception()` for the rest of the frame,
+    // outside every handler. measured on 3.13, 3.14, 3.14t and 3.15
+    let fixture = Fixture::new("jump_from_with", HANDLED);
+    let mut debuggee = launch(&fixture);
+    held_at_hit(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(HANDLED, "    with Opened():"),
+        2,
+    );
+    let frame = top(&mut debuggee);
+    let jumped = debuggee
+        .set_next_statement(
+            frame,
+            line_of(
+                HANDLED,
+                "    RAN.append((\"after the with\", repr(sys.exception())))",
+            ),
+        )
+        .expect("the frame was asked to move");
+    assert_eq!(
+        discarding(&jumped),
+        in_flight(),
+        "the move threw away an exception nothing had caught, and the answer \
+         has to say so: {jumped:?}"
+    );
+
+    to_exit(&mut debuggee);
+    let said = recorded(&fixture);
+    assert!(
+        said.contains("('after the with', 'None')"),
+        "the frame was moved out of the handler and is handling nothing, so \
+         `sys.exception()` is `None`: {said}"
+    );
+}
+
+#[test]
+fn a_jump_out_of_a_finally_an_exception_runs_says_the_exception_will_not_be_raised() {
+    // here cpython's own restore is right — the `finally` is past its
+    // `PUSH_EXC_INFO`, so the slot it pops last is the saved one — and what is
+    // left is that the exception the `finally` would have re-raised at its end
+    // is gone. the program goes on as though nothing had been raised, and only
+    // the answer can say otherwise
+    let fixture = Fixture::new("jump_from_finally", HANDLED);
+    let mut debuggee = launch(&fixture);
+    held_at_hit(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(HANDLED, "        RAN.append(\"finally ran\")"),
+        1,
+    );
+    let frame = top(&mut debuggee);
+    let jumped = debuggee
+        .set_next_statement(
+            frame,
+            line_of(
+                HANDLED,
+                "    RAN.append((\"after the finally\", repr(sys.exception())))",
+            ),
+        )
+        .expect("the frame was asked to move");
+    assert_eq!(discarding(&jumped), in_flight(), "{jumped:?}");
+    let Jump::Moved {
+        discarding: thrown, ..
+    } = &jumped.outcome
+    else {
+        unreachable!("the move was taken, above")
+    };
+    assert!(
+        bpd_core::discarding_told(thrown).is_some_and(|told| told.contains("ValueError")),
+        "the sentence both front ends say names the exception"
+    );
+
+    to_exit(&mut debuggee);
+    let said = recorded(&fixture);
+    assert!(
+        !said.contains("'finally ran'")
+            && said.contains("('after the finally', 'None')")
+            && !said.contains("('from_a_finally', 'raised')"),
+        "the `finally` was jumped out of before it ran, and nothing re-raised: \
+         {said}"
+    );
+}
+
+#[test]
+fn a_jump_out_of_an_except_that_caught_its_exception_throws_nothing_away() {
+    // the `except` matched, so the exception is caught and is only what
+    // `sys.exception()` says — moving out of the body ends the handling, as
+    // falling off its end would, and there is nothing to report
+    let fixture = Fixture::new("jump_from_except", HANDLED);
+    let mut debuggee = launch(&fixture);
+    held_at_hit(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(HANDLED, "        RAN.append(\"except ran\")"),
+        1,
+    );
+    let frame = top(&mut debuggee);
+    let jumped = debuggee
+        .set_next_statement(
+            frame,
+            line_of(
+                HANDLED,
+                "    RAN.append((\"after the except\", repr(sys.exception())))",
+            ),
+        )
+        .expect("the frame was asked to move");
+    assert_eq!(discarding(&jumped), [], "{jumped:?}");
+
+    to_exit(&mut debuggee);
+    let said = recorded(&fixture);
+    assert!(
+        !said.contains("'except ran'") && said.contains("('after the except', 'None')"),
+        "{said}"
+    );
 }

@@ -74,7 +74,9 @@ pub(crate) fn log(record: LogRecord) {
 ///   event — `set_local_events` refuses it — so a step pays for it process wide
 /// - `PY_RESUME` and `PY_THROW` are the other two ways a frame is entered, which
 ///   a step in follows
-/// - `RAISE` is the exception breakpoint, and cannot be local either
+/// - `RAISE` is the exception breakpoint, and cannot be local either. a restart
+///   entering its fresh frame wants it too: the caller raising on its line is
+///   the restart ending
 pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
     let following = armed::armed_anywhere();
     let entering = armed::entering_anywhere();
@@ -86,7 +88,9 @@ pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
             py_unwind: following || exceptions::uncaught_armed() || watches::wants_unwinds(),
             py_throw: entering,
             py_resume: entering,
-            raised: exceptions::raised_armed(),
+            // and a restart's caller re-executing its line, which raising
+            // ends — see `restarts::raised`
+            raised: exceptions::raised_armed() || entering,
         },
     )
 }
@@ -378,6 +382,7 @@ fn restarting(
             from,
             function,
             code,
+            calls,
         } => {
             // armed before the answer goes out, so that a client which reads it
             // and asks something of this session cannot find a thread that is
@@ -391,6 +396,7 @@ fn restarting(
                 from,
                 function,
                 &code,
+                &calls,
             )?;
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {
@@ -407,6 +413,7 @@ fn restarting(
             function,
             code,
             leaving_now,
+            calls,
         } => {
             // armed before the answer goes out, for the reason a rewind is
             restarts::arm_retry(
@@ -420,6 +427,7 @@ fn restarting(
                 function,
                 &code,
                 leaving_now,
+                &calls,
             )?;
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {

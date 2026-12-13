@@ -143,6 +143,10 @@ pub struct Restarting {
     /// the answer is made and a client reading its locals then reads these
     pub bound_to_none: Vec<String>,
 
+    /// exceptions in flight in the forced-out frame, which the move out of it
+    /// threw away — see [`discarding_told`]
+    pub discarding: Vec<PythonError>,
+
     /// breakpoints this restart passes over, on either of the two lines it
     /// moves to
     ///
@@ -195,6 +199,9 @@ impl Restarting {
                 self.frame.function, self.frame.line,
             ));
         }
+        if let Some(discarded) = discarding_told(&self.discarding) {
+            told.push(discarded);
+        }
         if !self.finalising.is_empty() {
             told.push(format!(
                 "{} in `{}` are ones bpd can see run code when they are \
@@ -246,6 +253,42 @@ fn named(names: &[String]) -> String {
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// what a move out of a handler did with the exceptions in flight there
+///
+/// one sentence, in one place, for every answer that moves a frame — a jump, a
+/// reset, a rewind's forced return and an unwind's — because each of them can
+/// be made from inside a `finally` the exception is running, or at a `with`
+/// line before its `__exit__` has been called, and each then **throws the
+/// exception away**: cpython's move pops it off the frame's stack with
+/// everything else. the program would have re-raised it, or handed it to
+/// `__exit__`, and it will now do neither
+///
+/// an exception an `except` already caught is not one of these. the handler
+/// took it, and leaving the handler early is not discarding anything that was
+/// going anywhere
+///
+/// `None` when there was nothing in flight, which is almost always
+#[must_use]
+pub fn discarding_told(discarding: &[PythonError]) -> Option<String> {
+    if discarding.is_empty() {
+        return None;
+    }
+    let listed = discarding
+        .iter()
+        .map(|error| format!("`{error}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "**an exception in flight was thrown away:** {listed} had not been \
+         caught where the frame was — a `finally` that would re-raise it, an \
+         `except` that had not matched it yet, or a `with` line before \
+         `__exit__` saw it — and the move dropped it with the rest of the \
+         frame's stack. it will not be raised and no `__exit__` will see it. \
+         `sys.exception()` is put back to what was being handled outside that \
+         block",
+    ))
 }
 
 /// what retrying a frame from an exception stop arranged
@@ -491,6 +534,9 @@ pub enum Jump {
         /// execution of it. it is still set, and it fires the next time the line
         /// runs
         unannounced: Vec<u32>,
+        /// exceptions in flight where the frame was, which the move threw away
+        /// — see [`discarding_told`]
+        discarding: Vec<PythonError>,
     },
 
     /// cpython refused it, and the frame did not move
@@ -961,6 +1007,99 @@ pub enum Unrestartable {
     /// below it, so it cannot tell a direct call from one made through native
     /// code
     LinkUnknown,
+    /// the line calls whatever a name holds, and that is not the function the
+    /// frame is running
+    ///
+    /// running the line again loads what it calls **again**, from the name, and
+    /// calls that. a function that rebinds its own name — `global fetch; fetch
+    /// = fallback` — or deletes it, or a caller that rebinds the name it calls
+    /// through, makes the second pass a call to something else, or a
+    /// `NameError` the program would never have raised. measured before this
+    /// was asked: a retry answered as one, and the program ran `fallback` and
+    /// exited with no stop at all
+    ///
+    /// asked twice. once when the restart is asked for, against the frame's own
+    /// code, and again **at the move**, against the very object the name held
+    /// the first time — because the program runs between the two. the frames a
+    /// retry's exception leaves run their `finally` blocks, and a rewind's
+    /// forced-out frame runs its finalisers, and either can rebind the name.
+    /// the second asking is what [`crate::Abandoned::NoLongerRestartable`]
+    /// carries
+    CallsSomethingElse {
+        /// the caller's line the call is on
+        line: u32,
+        /// the name the line loads what it calls from
+        name: Box<str>,
+        /// what that name holds instead
+        holds: Box<Holds>,
+    },
+
+    /// what the caller's line calls is not loaded from a name on that line, or
+    /// is loaded from one that cannot be read without running the program's
+    /// code
+    ///
+    /// the one thing [`Unrestartable::CallsSomethingElse`] has to be able to
+    /// do is read what the second pass would call, and that is a name the line
+    /// loads. a callee that reached the call some other way — a value already
+    /// on the stack when the line began — cannot be read before the line runs,
+    /// and a name in a namespace that is not an exact dict is read by that
+    /// namespace's own `__getitem__` or `__missing__`. either is refused rather
+    /// than called again unchecked
+    CalleeNotNamed {
+        /// the caller's line the call is on
+        line: u32,
+    },
+}
+
+/// what a name a line calls through holds, when it is not the frame's function
+///
+/// said to name what the second pass over the line would really have called
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "holds", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Holds {
+    /// nothing: the name is unbound, or was deleted
+    Nothing,
+    /// a function running other code
+    Function {
+        /// `co_qualname` of the code it runs
+        qualname: String,
+        /// the line that code begins at
+        line: u32,
+    },
+    /// another function object running the **same** code
+    ///
+    /// only ever said at the move: when the restart was asked for the name held
+    /// a function running the frame's code, and now it holds a different one
+    /// that does too. a copy, a closure made again, a function rebuilt with
+    /// `types.FunctionType` — its defaults, its cells and its globals are its
+    /// own, so calling it is not the same call
+    Copy {
+        /// `co_qualname` of the code both run
+        qualname: String,
+    },
+    /// something that is not a function
+    Other {
+        /// the qualified name of its type
+        kind: String,
+    },
+}
+
+impl std::fmt::Display for Holds {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nothing => formatter.write_str("nothing"),
+            Self::Function { qualname, line } => {
+                write!(formatter, "`{qualname}`, which begins at line {line}")
+            }
+            Self::Copy { qualname } => write!(
+                formatter,
+                "another function object running `{qualname}`'s code, whose \
+                 defaults, cells and globals are its own"
+            ),
+            Self::Other { kind } => write!(formatter, "a `{kind}`"),
+        }
+    }
 }
 
 /// which of the two ways to run a frame again
@@ -1225,6 +1364,10 @@ pub struct Reset {
     /// so these are emptied afterwards, and this is which ones. a name here is
     /// unbound now, which is **not** the same as bound to `None`
     pub emptied: Vec<String>,
+
+    /// exceptions in flight where the frame was, which sending it back to its
+    /// first line threw away — see [`discarding_told`]
+    pub discarding: Vec<PythonError>,
 }
 
 impl Reset {
@@ -1254,6 +1397,9 @@ impl Reset {
                  is still open and will be entered a second time"
                     .to_string(),
             );
+        }
+        if let Some(discarded) = discarding_told(&self.discarding) {
+            said.push(discarded);
         }
         if !self.emptied.is_empty() {
             said.push(format!(
@@ -1319,6 +1465,16 @@ pub struct Discarded {
     /// open is open for the rest of the run with nothing left that could close
     /// it. forcing a frame out is a jump, and a jump runs no block cleanup
     pub inside_a_block: bool,
+
+    /// exceptions in flight in it, which forcing it out throws away — see
+    /// [`discarding_told`]
+    ///
+    /// read where the frame is when the answer is made. every frame but the
+    /// innermost is forced out later, at its next line event, and what runs in
+    /// between is the tail of its call line — which
+    /// [`Unresettable::ATailWouldRun`] holds to loads and stores, none of which
+    /// takes an exception off the stack or puts one on
+    pub discarding: Vec<PythonError>,
 }
 
 impl Unwinding {
@@ -1373,6 +1529,14 @@ impl Unwinding {
                     "they are"
                 }
             ));
+        }
+        let discarding: Vec<PythonError> = self
+            .above
+            .iter()
+            .flat_map(|frame| frame.discarding.iter().cloned())
+            .collect();
+        if let Some(discarded) = discarding_told(&discarding) {
+            said.push(discarded);
         }
         said
     }
@@ -1995,6 +2159,27 @@ impl std::fmt::Display for Unrestartable {
                  through native code — and running the caller's line again is \
                  only the same call when it is direct"
             ),
+            Self::CallsSomethingElse { line, name, holds } => write!(
+                formatter,
+                "the caller's line {line} calls whatever `{name}` holds, and \
+                 `{name}` holds {holds} rather than the function this frame is \
+                 running. running the line again loads it again, so the second \
+                 pass would {} — not this call made again",
+                if matches!(**holds, Holds::Nothing) {
+                    "raise loading it"
+                } else {
+                    "call that instead"
+                }
+            ),
+            Self::CalleeNotNamed { line } => write!(
+                formatter,
+                "what the caller's line {line} calls is not loaded from a name \
+                 on that line, or is loaded from one bpd cannot read without \
+                 running the program's code — a namespace that is not a plain \
+                 dict — so bpd cannot read what a second pass over it would \
+                 call, and calling it again unread could be calling something \
+                 other than this frame's function"
+            ),
             Self::NamespaceIsNotADict {
                 whose: Whose::TheCaller,
                 access: Access::Writes,
@@ -2140,7 +2325,7 @@ mod tests {
         // discriminant combination that arises
         assert_eq!(
             every_refusal().len(),
-            29,
+            34,
             "a row was added or removed; check it is one that arises and say so \
              in the note above"
         );
@@ -2393,6 +2578,54 @@ mod tests {
                 vec![],
             ),
             (
+                Unrestartable::CallsSomethingElse {
+                    line: 9,
+                    name: "fetch".into(),
+                    holds: Box::new(Holds::Function {
+                        qualname: "fallback".to_string(),
+                        line: 30,
+                    }),
+                },
+                vec!["line 9", "`fetch` holds `fallback`", "line 30", "call that"],
+                vec!["nothing"],
+            ),
+            (
+                Unrestartable::CallsSomethingElse {
+                    line: 9,
+                    name: "fetch".into(),
+                    holds: Box::new(Holds::Nothing),
+                },
+                vec!["`fetch` holds nothing"],
+                vec!["begins at"],
+            ),
+            (
+                Unrestartable::CallsSomethingElse {
+                    line: 9,
+                    name: "fetch".into(),
+                    holds: Box::new(Holds::Copy {
+                        qualname: "fetch".to_string(),
+                    }),
+                },
+                vec!["another function object", "`fetch`'s code", "globals"],
+                vec!["nothing"],
+            ),
+            (
+                Unrestartable::CallsSomethingElse {
+                    line: 9,
+                    name: "fetch".into(),
+                    holds: Box::new(Holds::Other {
+                        kind: "str".to_string(),
+                    }),
+                },
+                vec!["holds a `str`"],
+                vec!["nothing"],
+            ),
+            (
+                Unrestartable::CalleeNotNamed { line: 9 },
+                vec!["line 9", "not loaded from a name", "not a plain dict"],
+                vec![],
+            ),
+            (
                 // the frame's own exit, blocked by a **read** through the
                 // globals pair. it is one of possibly several blocked lines, not
                 // the only way out — the agent records the first it meets
@@ -2539,6 +2772,7 @@ mod tests {
             finalising: Vec::new(),
             disturbed: vec!["got".to_string()],
             bound_to_none: vec!["later".to_string()],
+            discarding: Vec::new(),
             unannounced: vec![20],
             mode: Mode::NonStop,
         });
@@ -2692,6 +2926,7 @@ mod tests {
                 from: 3,
                 bound_to_none: vec!["later".to_string()],
                 unannounced: vec![7],
+                discarding: vec![bpd_core_error()],
             },
             mode: Mode::NonStop,
         };
@@ -2700,6 +2935,28 @@ mod tests {
         assert_eq!(json["outcome"]["jumped"], "moved");
         assert_eq!(json["outcome"]["bound_to_none"][0], "later");
         assert_eq!(json["outcome"]["unannounced"][0], 7);
+        // an object a client can read the type off, as a refusal's error is
+        assert_eq!(json["outcome"]["discarding"][0]["kind"], "ValueError");
+    }
+
+    #[test]
+    fn a_move_that_threw_nothing_away_says_nothing_about_it() {
+        assert_eq!(discarding_told(&[]), None);
+    }
+
+    #[test]
+    fn a_move_that_threw_an_exception_away_names_it_and_what_it_will_not_do() {
+        let told = discarding_told(&[bpd_core_error(), bpd_core_error()])
+            .expect("two exceptions were thrown away");
+        assert_eq!(
+            told.matches("`ValueError: can't jump into the body of a for loop`")
+                .count(),
+            2,
+            "each is named: {told}"
+        );
+        for said in ["will not be raised", "no `__exit__`", "`sys.exception()`"] {
+            assert!(told.contains(said), "{said:?} is not in {told}");
+        }
     }
 
     fn bpd_core_error() -> PythonError {

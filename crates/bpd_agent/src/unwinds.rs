@@ -265,10 +265,24 @@ pub(crate) fn force_out(
         &frames::namespaces_of(frame, crate::bytecode::Moved::First)?,
     )?
     .unwrap_or_default();
+    // what it throws away was said when the unwind was arranged — see
+    // [`bpd_core::Discarded::discarding`]. what is left to do here is put back
+    // what cpython gets wrong about `sys.exception()` on the way out
+    let Ok(leaving) = crate::handled::leaving(frame)? else {
+        unreachable!(
+            "the unwind was decided after its target was found resettable, which \
+             reads it through the calibrated layout"
+        )
+    };
     let mut refused = None;
     for exit in &exits {
         match crate::linetable::move_to(frame, &code, exit.offset)? {
-            Ok(()) => return Ok(Ok(())),
+            Ok(()) => {
+                // what it threw away is the prediction's to say, and it was
+                // said: this is only the put back
+                drop(leaving.moved(frame)?);
+                return Ok(Ok(()));
+            }
             // bpd could not establish the mechanism, which is not cpython
             // refusing this offset and is not a reason to try the next one
             Err(crate::linetable::Unmarked::Unusable(part)) => {
