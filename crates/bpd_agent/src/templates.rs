@@ -276,9 +276,10 @@ pub(crate) fn hook_codes(python: Python<'_>) -> Vec<Py<PyAny>> {
 /// breakpoint existed was never seen: the cached loader hands the same
 /// `Template` back on every later `get_template` and never builds it again, so
 /// the breakpoint stayed `NotLoaded` — saying django had not parsed a file it
-/// had — while the template rendered under it. it is one call per template
-/// django builds, which under the cached loader is once per file, and the walk
-/// itself is only made the first time a file is seen.
+/// had — while the template rendered under it. it is one call and one `stat`
+/// per template django builds, which under the cached loader is once per file
+/// until the loaders are reset, and the walk itself is only made the first
+/// time a file's identity is seen — see [`registered`].
 /// `a_breakpoint_set_after_django_parsed_the_template_binds_and_stops` is that
 /// program
 pub(crate) fn local(address: usize) -> events::Local {
@@ -319,6 +320,15 @@ pub(crate) fn is_init_hook(address: usize) -> bool {
 /// returns the file identity when this is the **first** sighting of it, which
 /// is the only moment a template breakpoint's answer can change from "django
 /// has not parsed that" to a binding
+///
+/// a sighting is of the file's identity, not of its name, so the name is
+/// `stat`ed on every template django builds. a file replaced by rename — an
+/// editor's safe write — is a new file at the same path, and django's parse of
+/// it is a template bpd has never seen. skipping a parse because its name had
+/// been seen left that file unwalked and its breakpoints `NotLoaded`, saying
+/// django had not parsed a file it had.
+/// `a_template_replaced_by_rename_is_bound_against_the_new_file` is that
+/// program
 pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
     let frame = events::current_frame(python)?;
     let Ok(template) = frame.getattr("f_locals")?.get_item("self") else {
@@ -332,12 +342,6 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
     let Ok(name) = name.extract::<String>() else {
         return Ok(None);
     };
-    // a file seen once is not walked again, and not `stat`ed again either:
-    // this runs for every template django builds, not only the first
-    if read().by_name.contains_key(&name) {
-        return Ok(None);
-    }
-
     // a template compiled from a string carries `<unknown source>`, which is
     // not a file and never resolves. it is left out for the reason a code
     // object whose `co_filename` is not a file is: nothing could ever bind to

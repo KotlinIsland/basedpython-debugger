@@ -280,9 +280,11 @@ program, served from the cache, with the breakpoint set between two requests
 so they are armed on different conditions:
 
 - `Template.__init__` — whenever django's template machinery is loaded,
-    whatever the breakpoint set holds. it is one call per template django builds,
-    which under the cached loader is once per file, and the tree is only walked
-    the first time a file is seen. this is the same arrangement as the hook on
+    whatever the breakpoint set holds. it is one call and one `stat` per template
+    django builds, which under the cached loader is once per file until the
+    loaders are reset, and the tree is only walked the first time a file's
+    identity is seen — so a template replaced by rename, a new file at the same
+    path, is walked again. this is the same arrangement as the hook on
     asyncio's `create_task`, which is armed whenever asyncio is
 - `Node.render_annotated` — only while a breakpoint really is bound in a
     template. this is the expensive one, once per node rendered, and it is off
@@ -488,8 +490,10 @@ bpd launch manage.py runserver --noreload
     and it will not fire. whether a view will ever ask the loader for it is not
     something any amount of reading the template answers — it is the same
     analogue, a function nothing has called yet
-- **a template edited while the program runs.** bpd walks a file's tree the
-    first time django parses it and never again, so a parse of the edited file
+- **a template edited in place while the program runs.** bpd walks a file's
+    tree the first time django parses it and never again, and an edit written
+    into the same file keeps its identity — one replaced by rename does not,
+    and is walked again — so a parse of the edited file
     — after the loaders are reset, which is what `runserver`'s autoreloader does
     when a template changes — is not walked. measured: a breakpoint set on a
     line of the edited file is bound against the first parse, to a line and a

@@ -1506,3 +1506,121 @@ fn a_breakpoint_set_after_django_parsed_the_template_binds_and_stops() {
     to_exit(&mut debuggee);
     assert_eq!(marks(&fixture), "after");
 }
+
+/// the template that replaces `page.html`, with code on a line `PAGE` has none
+const REPLACED: &str = r"<p>
+replaced by rename
+</p>
+.
+.
+.
+.
+.
+.
+.
+.
+.
+.
+{{ moved }}
+";
+
+/// a program that renders `page.html`, replaces it by rename, and renders again
+///
+/// an editor's safe write: the new text goes to a file beside it and is
+/// renamed over the original, so the path names a new file. the loaders are
+/// reset the way `runserver`'s autoreloader resets them when a template
+/// changes, so the second `get_template` parses the new file
+const REPLACED_BY_RENAME: &str = r#"
+
+def between_requests():
+    held = True
+    return held
+
+
+def main():
+    import os
+
+    from django.template import engines
+
+    get_template("page.html").render({"items": ["first"], "banner": "hello"})
+    templates = HERE / "templates"
+    (templates / "page.html.tmp").write_text((HERE / "replaced").read_text())
+    os.replace(templates / "page.html.tmp", templates / "page.html")
+    for loader in engines["django"].engine.template_loaders:
+        loader.reset()
+    between_requests()
+    template = get_template("page.html")
+    MARKS.write_text("before")
+    template.render({"moved": "here"})
+    MARKS.write_text("after")
+
+
+main()
+"#;
+
+#[test]
+fn a_template_replaced_by_rename_is_bound_against_the_new_file() {
+    // a file replaced by rename is a different file, with an identity of its
+    // own, and django's parse of it is a template bpd has never seen. skipping
+    // a parse because its *name* had been seen before left the new file
+    // unwalked: a breakpoint on it was `NotLoaded`, saying django had not
+    // parsed a file it had, and the render ran through it
+    let source = format!("{}{REPLACED_BY_RENAME}", bpd_test::django::preamble(true));
+    let fixture = Fixture::new("app", &source);
+    fixture.beside("templates/base.html", BASE);
+    fixture.beside("templates/page.html", PAGE);
+    fixture.beside("replaced", REPLACED);
+    let page = template(&fixture, "page.html");
+    let held = SourceBreakpoint::at(1, fixture.path(), line_of(&source, "held = True"));
+    let at = line_of(REPLACED, "{{ moved }}");
+    assert!(
+        u32::try_from(PAGE.lines().count()).expect("a fixture is short") < at,
+        "the line has to be one only the new file has code on"
+    );
+    let mut debuggee = launch(&fixture);
+
+    debuggee
+        .set_breakpoints(vec![held.clone()])
+        .expect("the breakpoint request was answered");
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "expected the stop after the replacement, got {reason:?}"
+    );
+
+    // django has not parsed the new file yet: the loaders were reset and
+    // nothing has asked for it since
+    let resolved = debuggee
+        .set_breakpoints(vec![held, SourceBreakpoint::at(2, &page, at)])
+        .expect("the breakpoint request was answered");
+    assert!(
+        matches!(
+            latest(resolved).as_slice(),
+            [
+                (1, Binding::Bound { .. }),
+                (
+                    2,
+                    Binding::Unbound {
+                        reason: Unbound::NotLoaded { .. }
+                    }
+                )
+            ]
+        ),
+        "the new file is not parsed until the next `get_template`"
+    );
+
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(2, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+    stopped_at(&reason, 2, &page, at);
+    assert_eq!(marks(&fixture), "before");
+    assert_eq!(evaluated_at_top(&mut debuggee, "moved"), "here");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}
