@@ -29,6 +29,10 @@
 //!   signal goes back to its default. handling it would take the protection
 //!   away from the program, and then send it the signal
 //!
+//! `bpd attach` handles them too, though it starts nothing: one that ends it
+//! while a request is waiting for the program's main thread takes the request
+//! back first — see `bpd_engine::attach::abandon`
+//!
 //! with no program running there is nothing to pass a signal on to, whoever
 //! sent it, and bpd exits with `128` and its number, the way it would have ended
 //! without a handler. after a program has ended that waits a moment, for what
@@ -94,6 +98,11 @@ mod platform {
     /// the signal's default, which the handler replaced: with no program, bpd
     /// ends on it as it would have without one
     fn end_on(signal: i32) -> ! {
+        // an attach under way has written a request into a program bpd did not
+        // start, and one left there is run when its main thread next runs
+        // python — with nobody listening. it is taken back before bpd goes
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        bpd_engine::attach::abandon();
         #[expect(
             clippy::exit,
             reason = "bpd is ending on a signal, on a thread that owns nothing \

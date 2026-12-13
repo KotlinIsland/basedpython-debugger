@@ -593,3 +593,86 @@ fn a_failure_after_the_agent_connected_is_answered_with_its_cause_and_leaves_not
         "bpd said nothing on the program's stderr, and it said {printed:?}"
     );
 }
+
+/// a program whose main thread is inside a long C call when bpd arrives, so the
+/// request waits, and which says afterwards what bpd left in it
+#[cfg(unix)]
+const ASLEEP: &str = r#"import os, sys, time
+errors = open("stderr.txt", "w")
+os.dup2(errors.fileno(), 2)
+print("ready", flush=True)
+time.sleep(5)
+print("tool", sys.monitoring.get_tool(0), "agent" if "bpd_agent" in sys.modules else "no agent", flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_attach_takes_its_request_back_and_leaves_nothing_in_the_program() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let cache = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        &format!("{ASLEEP}{LOOPING}"),
+        &[],
+        |_| {},
+    );
+
+    let mut waiting = Command::new(&bpd)
+        .args(["attach", &target.pid().to_string()])
+        .env("XDG_CACHE_HOME", cache.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary was built by the same cargo invocation as this test");
+    // the request is written and waiting for a main thread that is asleep
+    let requests = cache.path().join("bpd").join("attach");
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::fs::read_dir(&requests).map_or(true, |mut entries| entries.next().is_none()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bpd wrote no request within 4s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let interrupted = Command::new("kill")
+        .args(["-INT", &waiting.id().to_string()])
+        .status()
+        .expect("`kill` can be run");
+    assert!(interrupted.success());
+    let status = waiting.wait().expect("the attach was interrupted");
+    assert!(
+        !status.success(),
+        "an interrupted attach does not say it attached"
+    );
+    assert_eq!(
+        std::fs::read_dir(&requests)
+            .expect("the directory is there")
+            .count(),
+        0,
+        "the request's files outlived the attach"
+    );
+
+    // when the main thread wakes there is no request for it to take
+    target.until("tool None no agent", Duration::from_secs(20));
+    let again = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+    let (stdout, stderr) = said(&again);
+    assert!(
+        again.status.success() && stdout.contains("detached, and pid"),
+        "the attach after it is not refused: {stdout}{stderr}"
+    );
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+    let printed = std::fs::read_to_string(directory.path().join("stderr.txt"))
+        .expect("the program wrote its stderr there");
+    assert!(
+        printed.is_empty(),
+        "bpd said nothing on the program's stderr, and it said {printed:?}"
+    );
+}

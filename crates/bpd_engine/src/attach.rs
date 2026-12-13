@@ -362,19 +362,16 @@ pub enum Refused {
         within: Duration,
     },
 
-    /// the main thread took the request at the moment bpd gave up on it
+    /// a request still pending could not be taken back
     #[error(
-        "the main thread of pid {pid} did not run python for {}s, and took the \
-         request at the moment bpd took it back. the script it will run has \
-         been deleted, so the interpreter will print a warning that it could \
-         not open it on the program's stderr, and nothing else will happen",
-        within.as_secs()
+        "the main thread of pid {pid} did not run python in time, and bpd could not \
+         take its request back: deleting the handoff failed with {error}"
     )]
-    TakenTooLate {
+    Withdraw {
         /// the target
         pid: u32,
-        /// how long was waited
-        within: Duration,
+        /// what failed
+        error: String,
     },
 
     /// the script ran and the agent refused, or failed to start
@@ -555,10 +552,119 @@ pub fn attach_with(pid: u32, cache: &Path) -> Result<Debuggee> {
     let listener = Listener::bind()?;
     let files = Files::write(cache, &listener, &agent, hook.python_path())?;
 
+    // recorded before the request is written, so that a signal ending bpd at
+    // any moment after it finds a request to take back — see [`abandon`]
+    let handle = std::sync::Arc::new(handle);
+    let outstanding = Outstanding::record(InFlight {
+        handle: std::sync::Arc::clone(&handle),
+        pid,
+        pending_at: target.thread + target.offsets.pending_call,
+        handoff: files.handoff.clone(),
+        directory: files.directory.path().to_path_buf(),
+    });
     target.request(&handle, &files.script)?;
-    let session = files.answered(pid, &handle, &target, &listener)?;
+    let session = files.answered(pid, &handle, &target, &listener);
+    drop(outstanding);
 
-    Ok(crate::launch::attached_to(listener, session))
+    Ok(crate::launch::attached_to(listener, session?))
+}
+
+/// a request bpd has written into a program and whose attach has not ended
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct InFlight {
+    handle: std::sync::Arc<Handle>,
+    pid: u32,
+    /// where the main thread's pending flag is
+    pending_at: u64,
+    handoff: PathBuf,
+    directory: PathBuf,
+}
+
+/// every attach this process has under way
+///
+/// a `bpd attach` interrupted while the program's main thread is in a long C
+/// call ended with its request still pending and its files on disk: the main
+/// thread woke, ran the script and found nobody listening. the signal that
+/// ends bpd is handled — see `bpd::signals` — and calls [`abandon`] first
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static IN_FLIGHT: std::sync::Mutex<Vec<(u64, InFlight)>> = std::sync::Mutex::new(Vec::new());
+
+/// the entry an attach recorded, taken out when it ends however it ends
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Outstanding(u64);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Outstanding {
+    fn record(in_flight: InFlight) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        in_flight_list().push((id, in_flight));
+        Self(id)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Outstanding {
+    fn drop(&mut self) {
+        in_flight_list().retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn in_flight_list() -> std::sync::MutexGuard<'static, Vec<(u64, InFlight)>> {
+    // a poisoned list is one an attach panicked holding, and what is in it is
+    // still every request there is to take back
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// take back every request an attach of this process has under way, because
+/// bpd is about to end
+///
+/// the handoff goes first, so a request the interpreter takes in the moment
+/// before the flag is cleared runs a script that finds no handoff and does
+/// nothing. then the pending flag, then the directory. what failed is said on
+/// bpd's own stderr, which is all that is left: bpd is ending
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn abandon() {
+    for (_, in_flight) in in_flight_list().drain(..) {
+        let mut failures = Vec::new();
+        if let Err(error) = std::fs::remove_file(&in_flight.handoff)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("its handoff could not be deleted: {error}"));
+        }
+        if let Err(error) = in_flight
+            .handle
+            .write(in_flight.pending_at, &0_i32.to_ne_bytes())
+        {
+            failures.push(format!("its pending flag could not be cleared: {error}"));
+        }
+        if let Err(error) = std::fs::remove_dir_all(&in_flight.directory)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!(
+                "`{}` could not be deleted: {error}",
+                in_flight.directory.display()
+            ));
+        }
+        if !failures.is_empty() {
+            #[expect(
+                clippy::print_stderr,
+                reason = "bpd is ending on a signal and its stderr is the only \
+                          place left to say it"
+            )]
+            {
+                eprintln!(
+                    "bpd: the attach to pid {} was interrupted, and taking its request \
+                     back failed: {}",
+                    in_flight.pid,
+                    failures.join("; ")
+                );
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -756,14 +862,30 @@ impl Target {
 
     /// take the request back, if the interpreter has not taken it yet
     ///
-    /// `Ok(true)` when it was still pending and is not now. the interpreter
-    /// clears the flag before it opens the script, so one that reads 0 here was
-    /// taken, and one that reads 1 a moment before the write of 0 may have been
-    /// taken in between — which is why the script is deleted after this, and
-    /// why [`Refused::TakenTooLate`] exists
-    fn withdraw(&self, handle: &Handle) -> Result<bool, Refused> {
+    /// `Ok(true)` when it was still pending and is not now, `Ok(false)` when
+    /// the interpreter had taken it, which the caller waits out
+    ///
+    /// the read and the write are two operations on another process's memory,
+    /// and neither linux nor macos has a compare-and-swap across processes.
+    /// the interpreter clears the flag and then opens the script, so a request
+    /// taken between the read of 1 and the write of 0 is one whose script runs
+    /// after bpd has said it took the request back. the handoff is deleted
+    /// before the flag, and the script does nothing without one, so what that
+    /// script does is nothing — unless bpd has deleted the script itself by the
+    /// time the interpreter opens it, when cpython says on the program's stderr
+    /// that it could not open it. that window is the interpreter's own few
+    /// instructions between clearing the flag and opening the file
+    fn withdraw(&self, handle: &Handle, handoff: &Path) -> Result<bool, Refused> {
         if !self.pending(handle)? {
             return Ok(false);
+        }
+        if let Err(error) = std::fs::remove_file(handoff)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Refused::Withdraw {
+                pid: self.pid,
+                error: error.to_string(),
+            });
         }
         handle
             .write(
@@ -785,6 +907,7 @@ impl Target {
 struct Files {
     directory: tempfile::TempDir,
     script: PathBuf,
+    handoff: PathBuf,
     refusal: PathBuf,
 }
 
@@ -829,6 +952,7 @@ impl Files {
         Ok(Self {
             directory,
             script,
+            handoff,
             refusal,
         })
     }
@@ -862,18 +986,17 @@ impl Files {
             }
             let now = Instant::now();
             if !taken && now >= reached_by {
-                return Err(if target.withdraw(handle)? {
-                    Refused::NotReached {
+                if target.withdraw(handle, &self.handoff)? {
+                    return Err(Refused::NotReached {
                         pid,
                         within: REACHED_WITHIN,
                     }
-                } else {
-                    Refused::TakenTooLate {
-                        pid,
-                        within: REACHED_WITHIN,
-                    }
+                    .into());
                 }
-                .into());
+                // taken since the last look, and the script is running or
+                // about to: it is waited for like any other
+                taken = true;
+                answered_by = now + ANSWERED_WITHIN;
             }
             if taken && now >= answered_by {
                 return Err(Refused::Silent {
@@ -968,17 +1091,27 @@ impl Files {
 /// `sys.modules` — from an earlier attach — is used only if it is that same
 /// file, because an extension module cannot be loaded twice into one process
 ///
-/// everything raised, `SystemExit` included, goes into the refusal file. the
-/// script runs in the program's main thread, and an exception that left it
-/// would be printed on the program's stderr as an unraisable error — and a
-/// `SystemExit` raised by a refusing agent must not end a program bpd did not
-/// start
+/// it does nothing when the handoff is gone: bpd took the request back, or
+/// ended, and a script that ran anyway is the interpreter taking the request in
+/// the moment bpd did — see [`Target::withdraw`]
+///
+/// everything raised goes into the refusal file, and nothing leaves the
+/// script: cpython reports an exception that does as an unraisable error on
+/// the program's stderr and drops it, measured. a refusal file that cannot be
+/// written is one whose bpd has gone, and nobody is left to read why. a
+/// `KeyboardInterrupt` is the program's own — its `SIGINT` arriving while the
+/// script ran — and is delivered to it again with `_thread.interrupt_main`,
+/// which runs its `SIGINT` handler once the script has returned. any other
+/// exception a handler of the program's raises in the script is dropped by
+/// cpython whatever the script does, and the refusal says which it was
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
     let literal = |path: &Path| python_string(&path.display().to_string());
     format!(
         "def _bpd_attach():\n\
-        \x20   import sys\n\
+        \x20   import os, sys\n\
+        \x20   if not os.path.exists({handoff}):\n\
+        \x20       return\n\
         \x20   try:\n\
         \x20       path = {agent}\n\
         \x20       held = sys.modules.get(\"bpd_agent\")\n\
@@ -997,8 +1130,14 @@ fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
         \x20           )\n\
         \x20       held.attach_running({handoff})\n\
         \x20   except BaseException as error:\n\
-        \x20       with open({refusal}, \"w\") as refused:\n\
-        \x20           refused.write(type(error).__name__ + \": \" + str(error))\n\
+        \x20       try:\n\
+        \x20           with open({refusal}, \"w\") as refused:\n\
+        \x20               refused.write(type(error).__name__ + \": \" + str(error))\n\
+        \x20       except OSError:\n\
+        \x20           pass\n\
+        \x20       if isinstance(error, KeyboardInterrupt):\n\
+        \x20           import _thread\n\
+        \x20           _thread.interrupt_main()\n\
         _bpd_attach()\n",
         agent = literal(agent),
         handoff = literal(handoff),

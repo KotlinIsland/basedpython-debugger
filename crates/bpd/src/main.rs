@@ -69,10 +69,11 @@ fn main() -> ExitCode {
     let command = Cli::parse().command;
     // the commands that start a program: `launch`, `dap`, which `by run` starts
     // as its program, and `mcp`. nothing else names what they started, so what
-    // is sent to end them is passed on to it — see `signals`
+    // is sent to end them is passed on to it — see `signals`. and `attach`,
+    // which starts nothing and has a request to take back when it is ended
     if matches!(
         command,
-        Command::Launch(_) | Command::Dap(_) | Command::Mcp(_)
+        Command::Launch(_) | Command::Dap(_) | Command::Mcp(_) | Command::Attach(_)
     ) && let Err(error) = signals::install()
     {
         report_error(&error);

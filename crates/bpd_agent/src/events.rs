@@ -473,7 +473,15 @@ pub(crate) fn watch_locally(
 /// behind it is deliberately left alone: it is a copy of the parent's and this
 /// process is never going to arm anything again
 pub(crate) fn disarm(python: Python<'_>) -> PyResult<()> {
-    let handles = handles();
+    // an attach whose connection failed claimed the tool id and armed nothing,
+    // and no callback was ever registered for it. the id is all there is to
+    // give back
+    let Some(handles) = HANDLES.get() else {
+        PyModule::import(python, "sys")?
+            .getattr("monitoring")?
+            .call_method1("free_tool_id", (DEBUGGER_TOOL_ID,))?;
+        return Ok(());
+    };
 
     for code in &take_snapshot() {
         handles.set_local_events.bind(python).call1((

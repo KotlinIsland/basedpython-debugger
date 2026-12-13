@@ -396,6 +396,18 @@ fn claim(python: Python<'_>) -> PyResult<()> {
     let holder: Option<String> = monitoring(python)?
         .call_method1("get_tool", (DEBUGGER_TOOL_ID,))?
         .extract()?;
+    // bpd's own name, held with no session open: a detach that could not free
+    // the id under a thread still inside a callback, and said so when it gave
+    // the program back. nothing can be stopped to free it
+    if holder.as_deref() == Some(TOOL_NAME) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "`sys.monitoring` tool id {DEBUGGER_TOOL_ID} is still held by bpd, \
+             from a session in this program that ended without being able to \
+             free it — its detach said why. no session holds it and none can \
+             free it, so this program cannot be attached to again until it is \
+             restarted"
+        )));
+    }
     if let Some(holder) = holder {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
             "`sys.monitoring` tool id {DEBUGGER_TOOL_ID} is already held by \
