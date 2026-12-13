@@ -404,11 +404,14 @@ other is asked for a `_developer` user's password. measured on github's macos
 runners, whose user is not in the group: every attach that reached a live
 process waited until the job was cancelled at 30 minutes, with no output. that
 a prompt with no screen to show it on is what it waited for is inferred from
-the rule rather than seen, and the CI run with the runner's user put in the
-group is what tests it. CI and the release do that first, with
-`sudo dseditgroup -o edit -a "$USER" -t user _developer`, which is the remedy
-for a person too. **bpd does not yet say any of this itself**: an attach by a
-user outside the group waits, rather than refusing with the remedy
+the rule rather than seen. putting the runner's user in the group, with
+`sudo dseditgroup -o edit -a "$USER" -t user _developer`, did **not** end the
+wait there, so what made it wait is not known. CI and the release now also turn
+developer mode on and open the right outright
+(`security authorizationdb write system.privilege.taskport allow`), and CI
+attaches once with a minute's patience before the suite, so a runner that still
+cannot says so in a minute rather than in thirty. **bpd does not yet say any of
+this itself**: an attach that macos does not answer waits, rather than refusing
 
 ## linux
 

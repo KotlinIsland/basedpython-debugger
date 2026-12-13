@@ -224,12 +224,17 @@ jobs:
           allow-prereleases: true
       # macos gives a debugger a task port for a process it did not start only
       # when `system.privilege.taskport` allows it, and that right is a
-      # `_developer` user's. anybody else is asked for one's password, and a
-      # runner has no screen to ask on, so every attach waited until the job
-      # was cancelled. a developer's mac has its user in the group
+      # `_developer` user's: anybody else is asked for a password. a runner has
+      # no screen to ask on, and every attach that reached a live process waited
+      # until the job was cancelled. putting the runner's user in `_developer`
+      # alone did not change that, so the right is opened outright, as debugger
+      # CI on these runners does, with developer mode on
       - name: let this user debug a process it did not start
         if: runner.os == 'macOS'
-        run: sudo dseditgroup -o edit -a "$USER" -t user _developer
+        run: |
+          sudo dseditgroup -o edit -a "$USER" -t user _developer
+          sudo DevToolsSecurity -enable
+          sudo security authorizationdb write system.privilege.taskport allow
       - name: build, install and debug
         shell: bash
         env:

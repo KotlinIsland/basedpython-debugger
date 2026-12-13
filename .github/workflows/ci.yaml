@@ -113,12 +113,17 @@ jobs:
       # longer on the runner, and the agent's build could not run it
       # macos gives a debugger a task port for a process it did not start only
       # when `system.privilege.taskport` allows it, and that right is a
-      # `_developer` user's. anybody else is asked for one's password, and a
-      # runner has no screen to ask on, so every attach waited until the job
-      # was cancelled. a developer's mac has its user in the group
+      # `_developer` user's: anybody else is asked for a password. a runner has
+      # no screen to ask on, and every attach that reached a live process waited
+      # until the job was cancelled. putting the runner's user in `_developer`
+      # alone did not change that, so the right is opened outright, as debugger
+      # CI on these runners does, with developer mode on
       - name: let this user debug a process it did not start
         if: runner.os == 'macOS'
-        run: sudo dseditgroup -o edit -a "$USER" -t user _developer
+        run: |
+          sudo dseditgroup -o edit -a "$USER" -t user _developer
+          sudo DevToolsSecurity -enable
+          sudo security authorizationdb write system.privilege.taskport allow
       - name: pin pyo3's configuration to this interpreter
         shell: bash
         run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
@@ -134,6 +139,33 @@ jobs:
       # fresh checkout that fails loudly; on a machine that has built before it
       # would quietly test a stale agent, which is worse
       - run: cargo build -p bpd_agent
+      # one attach, given a minute, before the suite: a runner that cannot hand
+      # bpd a task port waits in every attach test until the job is cancelled
+      # at 30 minutes, with nothing said. this says it in one, with what the
+      # system's rule and developer mode were
+      - name: attach once, or say why this runner cannot
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cargo build --bin bpd
+          cp target/debug/bpd "$RUNNER_TEMP/bpd-probe"
+          codesign --force --sign - --entitlements crates/bpd/debugger.entitlements "$RUNNER_TEMP/bpd-probe"
+          python -c 'import time; time.sleep(600)' &
+          target=$!
+          sleep 2
+          # an answer either way is what this is for — 3.13 is refused by name,
+          # quickly. only `SIGALRM`'s 142, an attach still waiting, fails it
+          status=0
+          perl -e 'alarm 60; exec @ARGV' "$RUNNER_TEMP/bpd-probe" attach "$target" || status=$?
+          if [ "$status" -eq 142 ]; then
+            echo "::error::bpd's attach to a sleeping python was still waiting after 60 s on this runner"
+            DevToolsSecurity -status || true
+            security authorizationdb read system.privilege.taskport || true
+            id
+            kill "$target"
+            exit 1
+          fi
+          kill "$target"
       # `bpd_test` discovers interpreters itself and fails loudly when none is
       # supported, so a job that silently tested nothing is not possible
       - run: cargo test --workspace --all-features
