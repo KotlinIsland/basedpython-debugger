@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::RwLock;
 
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::files::{self, FileId};
 
@@ -351,24 +352,24 @@ pub(crate) fn adopt(
     Ok(())
 }
 
-/// the identity of a `co_filename`, from the cache when it is already known
+/// the identity of a file a module was loaded from, recorded so that a
+/// breakpoint naming it finds it
+///
+/// only `register` writes `resolved`, because a filename resolved there is
+/// one with a `roots` entry, and `register` relies on that the next time code
+/// of the file runs. a module that defines no function — a module of settings
+/// — has no code the census can register, and recording it as resolved killed
+/// the program the moment it was reloaded: `register` found the filename
+/// resolved and no `roots` entry for it
 fn identity_of(filename: &str) -> Result<FileId, String> {
-    if let Some(known) = read().resolved.get(filename) {
-        return known.clone();
-    }
-
     let identity = files::identify(Path::new(filename));
-    let mut registry = write();
     if let Ok(id) = &identity {
-        registry
+        write()
             .by_id
             .entry(id.clone())
             .or_default()
             .insert(filename.to_string());
     }
-    registry
-        .resolved
-        .insert(filename.to_string(), identity.clone());
     identity
 }
 
@@ -441,43 +442,73 @@ fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
 /// builds would bind breakpoints differently on them. every function is a
 /// collected object on both
 ///
+/// **unless the program froze it.** `gc.freeze()` moves everything into a
+/// generation `gc.get_objects()` does not list, which is what a pre-forking
+/// server does before it forks. so when anything is frozen the census also
+/// walks everything reachable from what the collector lists, from
+/// `sys.modules` and from every frame, through `gc.get_referents` — which is
+/// each type's own traversal and runs nothing the program defined. a frozen
+/// function reachable from none of those is held by nothing python can name —
+/// a C extension's static at most — and is not seen
+///
 /// and every file a loaded module came from, whether or not any of its code
 /// is still held: a module that defines no function has run all of its code by
 /// the time bpd arrives, and it was loaded all the same
+///
+/// **none of the program's code runs.** a type is read off the object itself
+/// — `Py_TYPE` — and never through `isinstance`, which asks the object for its
+/// `__class__`: django's `LazyObject` answers that by evaluating what it
+/// wraps. and a module's `__file__` is read from its `__dict__`, because a
+/// module `importlib.util.LazyLoader` made runs its whole body on the first
+/// attribute read through it. the four kinds looked for cannot be subclassed,
+/// so an exact type check is every instance of them
 pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
     let types = PyModule::import(python, "types")?;
-    let function = types.getattr("FunctionType")?;
     let held_by = [
+        (types.getattr("FunctionType")?, "__code__"),
         (types.getattr("GeneratorType")?, "gi_code"),
         (types.getattr("CoroutineType")?, "cr_code"),
         (types.getattr("AsyncGeneratorType")?, "ag_code"),
     ];
+    let gc = PyModule::import(python, "gc")?;
+    let modules = PyModule::import(python, "sys")?
+        .getattr("modules")?
+        .cast_into::<PyDict>()?;
+
+    let mut frames = Vec::new();
+    for (_, frame) in crate::events::current_frames(python)?
+        .cast_into::<PyDict>()?
+        .iter()
+    {
+        let mut frame = frame;
+        while !frame.is_none() {
+            let back = frame.getattr("f_back")?;
+            frames.push(frame);
+            frame = back;
+        }
+    }
+
+    let mut objects: Vec<Bound<'_, PyAny>> = gc
+        .call_method0("get_objects")?
+        .cast_into::<PyList>()?
+        .iter()
+        .collect();
+    let frozen: usize = gc.call_method0("get_freeze_count")?.extract()?;
+    if frozen > 0 {
+        objects = reachable(&gc, objects, &modules, &frames)?;
+    }
 
     let mut found = Vec::new();
-    for object in PyModule::import(python, "gc")?
-        .call_method0("get_objects")?
-        .try_iter()?
-    {
-        let object = object?;
-        if object.is_exact_instance(&function) || object.is_instance(&function)? {
-            found.push(object.getattr("__code__")?);
-            continue;
-        }
-        for (kind, attribute) in &held_by {
-            if object.is_instance(kind)? {
+    for object in &objects {
+        let kind = object.get_type();
+        for (held, attribute) in &held_by {
+            if kind.is(held) {
                 found.push(object.getattr(*attribute)?);
             }
         }
     }
-    for frame in crate::events::current_frames(python)?
-        .call_method0("values")?
-        .try_iter()?
-    {
-        let mut frame = frame?;
-        while !frame.is_none() {
-            found.push(frame.getattr("f_code")?);
-            frame = frame.getattr("f_back")?;
-        }
+    for frame in &frames {
+        found.push(frame.getattr("f_code")?);
     }
 
     let mut files = BTreeSet::new();
@@ -490,10 +521,11 @@ pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
             files.insert(id);
         }
     }
-    let modules = PyModule::import(python, "sys")?.getattr("modules")?;
-    for module in modules.call_method0("values")?.try_iter()? {
-        let file = module?.getattr_opt("__file__")?;
-        if let Some(file) = file
+    for (_, module) in modules.iter() {
+        let Ok(module) = module.cast_into::<PyModule>() else {
+            continue;
+        };
+        if let Some(file) = module.dict().get_item("__file__")?
             && let Ok(file) = file.extract::<String>()
             && let Ok(id) = identity_of(&file)
         {
@@ -503,6 +535,46 @@ pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
 
     write().census.extend(files);
     Ok(())
+}
+
+/// everything reachable from `listed`, `sys.modules` and `frames`
+///
+/// through `gc.get_referents`, a batch at a time, each object once by its
+/// address. what is held here is held for the length of the census only
+fn reachable<'py>(
+    gc: &Bound<'py, PyModule>,
+    listed: Vec<Bound<'py, PyAny>>,
+    modules: &Bound<'py, PyDict>,
+    frames: &[Bound<'py, PyAny>],
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    const BATCH: usize = 4096;
+
+    let mut seen = BTreeSet::new();
+    let mut every = Vec::new();
+    let mut next = Vec::new();
+    let roots = listed
+        .into_iter()
+        .chain(std::iter::once(modules.clone().into_any()))
+        .chain(frames.iter().cloned());
+    for object in roots {
+        if seen.insert(object.as_ptr() as usize) {
+            next.push(object.clone());
+            every.push(object);
+        }
+    }
+    while !next.is_empty() {
+        let batch: Vec<_> = next.drain(..next.len().min(BATCH)).collect();
+        let referents = gc
+            .call_method1("get_referents", PyTuple::new(gc.py(), batch)?)?
+            .cast_into::<PyList>()?;
+        for object in referents.iter() {
+            if seen.insert(object.as_ptr() as usize) {
+                next.push(object.clone());
+                every.push(object);
+            }
+        }
+    }
+    Ok(every)
 }
 
 /// whether the census covered this file — see [`take_census`]
@@ -567,7 +639,7 @@ pub(crate) fn recompiled(
     };
 
     let compile = PyModule::import(python, "builtins")?.getattr("compile")?;
-    let arguments = pyo3::types::PyDict::new(python);
+    let arguments = PyDict::new(python);
     arguments.set_item("dont_inherit", true)?;
     arguments.set_item("optimize", -1)?;
     let module = match compile.call(
@@ -597,7 +669,7 @@ pub(crate) fn recompiled(
     )?;
 
     // compiled code object -> its place in `compiled`, looked up by equality
-    let places = pyo3::types::PyDict::new(python);
+    let places = PyDict::new(python);
     for (place, (_, unit)) in compiled.iter().enumerate() {
         places.set_item(unit.code.bind(python), place)?;
     }

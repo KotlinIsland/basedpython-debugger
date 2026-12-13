@@ -1846,3 +1846,148 @@ impl Drop for Client {
         end(&self.server);
     }
 }
+
+/// a program that does, after bpd has arrived, what a long running one does:
+/// reloads a module of constants — `IPython`'s autoreload, a config reloader —
+/// and then loops in a function it froze into the collector's permanent
+/// generation with `gc.freeze()`, as a pre-forking server does
+#[cfg(unix)]
+const RELOADS_AND_FREEZES: &str = r#"import gc, importlib, os, time
+import settings, work
+gc.freeze()
+print("ready", flush=True)
+while not os.path.exists("reload"):
+    time.sleep(0.005)
+importlib.reload(settings)
+print("reloaded", settings.LIMIT, flush=True)
+n = 0
+while not os.path.exists("go"):
+    n = work.step(n)
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// a module with no function, so nothing of it outlives its body
+#[cfg(unix)]
+const SETTINGS: &str = "LIMIT = 10\n";
+
+#[cfg(unix)]
+#[test]
+fn a_module_reloaded_after_attach_runs_and_a_function_the_program_froze_binds() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        RELOADS_AND_FREEZES,
+        &[("settings.py", SETTINGS), ("work.py", WORK)],
+        |_| {},
+    );
+    let work = directory
+        .path()
+        .canonicalize()
+        .expect("the directory exists")
+        .join("work.py");
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+
+    // a frozen function is not one `gc.get_objects()` returns, and the program
+    // holds it all the same: it is held, so it binds, rather than being said to
+    // have run before bpd attached
+    let inside = line_of(WORK, "doubled = n * 2");
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({ "breakpoints": [ { "file": work, "line": inside } ] }),
+    );
+    assert_eq!(set["breakpoints"][0]["bound"], true, "{set}");
+
+    // a module body bpd has not seen, run while it is attached. it ran into the
+    // registry's own bookkeeping and killed the program with a `PanicException`
+    std::fs::write(directory.path().join("reload"), "").expect("the marker can be written");
+    target.until("reloaded 10", PATIENCE);
+
+    let hit = client.call("wait", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(hit["outcome"], "stopped", "{hit}");
+    assert_eq!(hit["frames"][0]["function"], "step", "{hit}");
+    assert_eq!(hit["frames"][0]["line"], inside, "{hit}");
+
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    let status = target.ended();
+    assert!(status.success(), "the program exited with {status}");
+}
+
+/// a program holding objects whose type is read the way the program's own code
+/// would read it — through `__class__`, which django's `LazyObject` answers by
+/// evaluating what it wraps — and a module `importlib.util.LazyLoader` loads
+/// only when an attribute of it is first read
+#[cfg(unix)]
+const LAZY: &str = r#"import importlib.util, os, sys, time
+
+class Lazy:
+    @property
+    def __class__(self):
+        print("evaluated", flush=True)
+        return Lazy
+
+kept = [Lazy() for _ in range(3)]
+spec = importlib.util.find_spec("heavy")
+spec.loader = importlib.util.LazyLoader(spec.loader)
+heavy = importlib.util.module_from_spec(spec)
+sys.modules["heavy"] = heavy
+spec.loader.exec_module(heavy)
+print("ready", flush=True)
+while not os.path.exists("go"):
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+#[cfg(unix)]
+const HEAVY: &str = "print(\"heavy ran\", flush=True)\nVALUE = 1\n";
+
+#[cfg(unix)]
+#[test]
+fn attaching_runs_none_of_the_programs_own_code() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        LAZY,
+        &[("heavy.py", HEAVY)],
+        |_| {},
+    );
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    assert!(target.ended().success());
+    // a debugger that evaluates a lazy object, or imports a module the program
+    // had deferred, has changed the program it is measuring
+    assert_eq!(
+        target.said,
+        vec!["ready", "done"],
+        "the program printed what only its own code prints"
+    );
+}
