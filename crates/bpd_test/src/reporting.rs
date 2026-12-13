@@ -7,7 +7,9 @@
 //! absorb one, because a fact about the program arriving where nobody looks is
 //! how a test passes while proving something else
 
-use bpd_core::{Blindspot, LogRecord, Recomposed, Reporting, SessionId, Spawn, TraceRecord};
+use bpd_core::{
+    Blindspot, LogRecord, Recomposed, Reporting, SessionId, Spawn, TraceRecord, Unheld,
+};
 
 /// a sink nothing is supposed to reach, which panics naming what did
 ///
@@ -43,6 +45,10 @@ impl Reporting for Unreported {
 
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        panic!("nothing here expected a write that held no thread, and the agent said: {unheld}")
     }
 }
 
@@ -92,6 +98,10 @@ impl Reporting for Recompositions {
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
     }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        panic!("nothing here expected a write that held no thread, and the agent said: {unheld}")
+    }
 }
 
 /// a sink that keeps every log record, for a test about logpoints
@@ -131,6 +141,10 @@ impl Reporting for Logs {
 
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        panic!("nothing here expected a write that held no thread, and the agent said: {unheld}")
     }
 }
 
@@ -173,6 +187,10 @@ impl Reporting for Joining {
 
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        panic!("nothing here expected a write that held no thread, and the agent said: {unheld}")
     }
 }
 
@@ -230,6 +248,10 @@ impl Reporting for Children {
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
     }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        panic!("nothing here expected a write that held no thread, and the agent said: {unheld}")
+    }
 }
 
 /// a sink for a test about catchpoints: what they logged, and every event one
@@ -273,5 +295,54 @@ impl Reporting for Catches {
 
     fn missed(&mut self, missed: bpd_core::Missed) {
         self.missed.push(missed);
+    }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        panic!("nothing here expected a write that held no thread, and the agent said: {unheld}")
+    }
+}
+
+/// a sink that keeps every write of a watched place that held no thread, for a
+/// test about data breakpoints
+///
+/// the mirror of [`Logs`]. a logpoint reaching one is a test that set a
+/// breakpoint it did not mean to, and so is anything else
+#[derive(Debug, Default)]
+pub struct Unhelds {
+    /// every one, in the order it arrived
+    pub writes: Vec<Unheld>,
+}
+
+impl Reporting for Unhelds {
+    fn logged(&mut self, record: LogRecord) {
+        panic!("no logpoint was set, and the agent sent {record:?}")
+    }
+
+    fn pausing(&mut self, running: Vec<u64>) {
+        panic!("no pause was armed, and the agent acknowledged one naming {running:?}")
+    }
+
+    fn spawned(&mut self, child: Spawn) {
+        panic!("this program was not expected to start a child, and it started {child}")
+    }
+
+    fn blind_to(&mut self, blindspot: Blindspot) {
+        panic!("this interpreter announced a blind spot nothing here is about: {blindspot}")
+    }
+
+    fn attached(&mut self, session: SessionId) {
+        panic!("nothing here debugs a forked child, and {session} joined this debuggee")
+    }
+
+    fn recomposed(&mut self, recomposed: Recomposed) {
+        panic!("nothing here watches the ui recompose, and the agent sent {recomposed:?}")
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
+
+    fn unheld(&mut self, unheld: Unheld) {
+        self.writes.push(unheld);
     }
 }

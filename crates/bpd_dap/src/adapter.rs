@@ -452,6 +452,7 @@ impl Reporting for Unheard {
     fn attached(&mut self, _: SessionId) {}
     fn recomposed(&mut self, _: bpd_core::Recomposed) {}
     fn missed(&mut self, _: bpd_core::Missed) {}
+    fn unheld(&mut self, _: bpd_core::Unheld) {}
 }
 
 /// ask the debuggee to end, the way it can handle, if one was ever started
@@ -5415,6 +5416,9 @@ fn said_of(write: &Written) -> String {
 }
 
 /// one step of a variables path, as a data breakpoint's target carries it
+///
+/// a dict's value goes by its key, never by its position — see
+/// [`bpd_core::Hop`]
 fn hop_of(step: &Step) -> Result<Hop, Aborted> {
     let position = |index: usize| {
         u32::try_from(index).map_err(|_| {
@@ -5425,7 +5429,16 @@ fn hop_of(step: &Step) -> Result<Hop, Aborted> {
         Step::Attribute(name) => Hop::Attribute(name.clone()),
         Step::Item(index) => Hop::Item(position(*index)?),
         Step::Key(index) => Hop::Key(position(*index)?),
-        Step::Value(index) => Hop::Value(position(*index)?),
+        Step::Entry(key) => Hop::Value(key.clone()),
+        Step::Value(index) => {
+            return Err(Aborted::Refuse(format!(
+                "the path goes through `[{index}]`, the value of a mapping's entry \
+                 whose key is not a `str` shown in full, and that entry has only \
+                 its position to go by. a dict's order moves when an entry is \
+                 taken out and put back, so what is at {index} now need not be \
+                 what was shown there. name it with an expression instead"
+            )));
+        }
     })
 }
 
@@ -5814,6 +5827,18 @@ impl Reporting for Events<'_> {
                 "output": format!("{}\n", recomposed.record),
             }));
         }
+    }
+
+    /// a watched place was written and no thread was held for it
+    ///
+    /// on `important`, for the reason a blind spot is: a data breakpoint says
+    /// what it saw by stopping, so this is the one message that keeps its
+    /// silence from reading as a place nobody wrote
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        self.emit(&serde_json::json!({
+            "category": "important",
+            "output": format!("{unheld}\n"),
+        }));
     }
 }
 

@@ -224,4 +224,8 @@ impl Reporting for Trace {
     fn missed(&mut self, missed: bpd_core::Missed) {
         self.refuse(&format!("a catchpoint missed an event: {missed}"))
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        self.refuse(&format!("a write held no thread: {unheld}"))
+    }
 }

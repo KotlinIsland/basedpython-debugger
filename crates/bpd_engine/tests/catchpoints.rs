@@ -747,6 +747,10 @@ impl bpd_core::Reporting for LogsAndChildren<'_> {
     fn missed(&mut self, missed: Missed) {
         self.logs.missed(missed);
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        self.logs.unheld(unheld);
+    }
 }
 
 /// a program that raises an event of its own, handing its catchpoint a

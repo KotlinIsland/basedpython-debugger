@@ -1020,6 +1020,15 @@ pub trait Reporting {
     /// reported set, and stopped for nothing with nobody told. see
     /// [`crate::Missed`]
     fn missed(&mut self, missed: crate::Missed);
+
+    /// a watched place was written and no thread could be held for it
+    ///
+    /// a data breakpoint's normal output is a stop, so this is the message that
+    /// keeps the absence of one from reading as "the place was not written".
+    /// one per write, so a hook that writes a watched place in a loop says so
+    /// once per iteration — a front end with no event stream keeps a bounded
+    /// number between answers and counts the rest. see [`crate::Unheld`]
+    fn unheld(&mut self, unheld: crate::Unheld);
 }
 
 /// what a session answered a [`Request`] with

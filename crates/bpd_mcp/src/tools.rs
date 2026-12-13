@@ -580,13 +580,17 @@ pub fn tools() -> Vec<Tool> {
                                 "type": "string",
                                 "enum": ["attribute", "item", "key", "value"],
                                 "description": "`attribute` by name, `item` of a \
-                                                list or tuple by position, and the \
-                                                `key` or the `value` of a \
-                                                mapping's nth entry",
+                                                list or tuple by position, the \
+                                                `value` of a dict's entry by its \
+                                                `str` key, and the `key` of a \
+                                                mapping's nth entry — which is \
+                                                refused, since a key is not a \
+                                                place and a dict's order moves",
                             },
                             "at": {
-                                "description": "the attribute's name, or the \
-                                                position counting from 0",
+                                "description": "the attribute's name, the \
+                                                position counting from 0, or the \
+                                                key's text",
                             },
                         },
                         "required": ["hop", "at"],

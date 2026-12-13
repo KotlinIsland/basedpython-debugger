@@ -451,6 +451,15 @@ pub const fn carriage_of(told: Told) -> Carried {
              or bpd failed deciding it",
         ),
 
+        // `important` for the reason a blind spot is: a data breakpoint's
+        // output is a stop, and this is the message that says one did not come
+        Told::Unheld => Carried::Pushed(
+            "an `output` event on the `important` category, carrying the core's \
+             whole sentence: the place, what the write did, the thread, where it \
+             was made when there is a frame, why no thread could be held, and \
+             the data breakpoints that were set on it",
+        ),
+
         Told::Stopped => Carried::Pushed(
             "a `stopped` event naming the thread and the reason, with \
              `allThreadsStopped` only when the world really was stopped",

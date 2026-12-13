@@ -32,7 +32,7 @@ use bpd_core::{
     Forwarded, FrameId, Joined, Jumped, LogRecord, Recomposed, Recompositions, Replacements,
     Reporting, Request, Resolved, Response, Restarted, Running, Scope, Script, Selection,
     SessionId, Snapshot, SnapshotId, SourceBreakpoint, Spawn, Stack, StateQuery, StepKind, Stop,
-    TemplateContext, Threads, Transcript, Variables, Which, WorldStopped,
+    TemplateContext, Threads, Transcript, Unheld, Variables, Which, WorldStopped,
 };
 use bpd_protocol::env;
 use bpd_protocol::message::{FromAgent, FromEngine, Remapping};
@@ -62,6 +62,8 @@ struct Aside {
     recomposed: Vec<Recomposed>,
     /// the catches the agent did not stop for while it was
     missed: Vec<bpd_core::Missed>,
+    /// the writes of a watched place no thread was held for while it was
+    unheld: Vec<Unheld>,
 }
 
 impl Aside {
@@ -72,6 +74,7 @@ impl Aside {
             joined: Vec::new(),
             recomposed: Vec::new(),
             missed: Vec::new(),
+            unheld: Vec::new(),
         }
     }
 }
@@ -115,6 +118,14 @@ impl Reporting for Aside {
     /// was for
     fn missed(&mut self, missed: bpd_core::Missed) {
         self.missed.push(missed);
+    }
+
+    /// collected rather than dropped, for the reason a child is: a write the
+    /// program made while a script was running is a write it made, and one
+    /// that went missing because of when it arrived would read as a place
+    /// nothing wrote
+    fn unheld(&mut self, unheld: Unheld) {
+        self.unheld.push(unheld);
     }
 }
 
@@ -214,6 +225,14 @@ struct Attached {
     /// catches the agent did not stop for, said while the engine was waiting
     /// for an answer — kept for the next wait, for the reason a log record is
     pending_missed: Vec<bpd_core::Missed>,
+    /// writes of a watched place no thread was held for, said while the engine
+    /// was waiting for an answer
+    ///
+    /// the agent says one as soon as it can, from a thread of its own, so one
+    /// can be in the socket ahead of the reply to a request. kept for the next
+    /// wait for the reason a log record is: a data breakpoint's silence is
+    /// read as a place nobody wrote
+    pending_unheld: Vec<Unheld>,
     /// the verified source map this session's breakpoints go through
     ///
     /// `None` is the ordinary case — a program written in python has nothing to
@@ -799,6 +818,7 @@ impl Debuggee {
             .pending_recomposed
             .extend(aside.recomposed);
         self.attached[at].pending_missed.extend(aside.missed);
+        self.attached[at].pending_unheld.extend(aside.unheld);
         answer
     }
 
@@ -1507,6 +1527,10 @@ impl Debuggee {
         for missed in self.attached[at].pending_missed.drain(..) {
             reporting.missed(missed);
         }
+
+        for unheld in self.attached[at].pending_unheld.drain(..) {
+            reporting.unheld(unheld);
+        }
         let mut rebound = std::mem::take(&mut self.attached[at].pending_rebinds);
 
         let started = Instant::now();
@@ -1585,6 +1609,10 @@ impl Debuggee {
                     record,
                     dropped_before,
                 }),
+                // a watched place was written where no thread could be held.
+                // the write has been made and the program has gone on, so this
+                // is news
+                Some(FromAgent::Unheld { unheld }) => reporting.unheld(unheld),
                 // the acknowledgement of a pause armed on an `Interrupt`. it
                 // arrives here because here is where the reading end is, and
                 // its `running` is what says whether a stop is coming at all
@@ -1646,6 +1674,7 @@ impl Attached {
             pending_joined: Vec::new(),
             pending_recomposed: Vec::new(),
             pending_missed: Vec::new(),
+            pending_unheld: Vec::new(),
             map: None,
             mapped: false,
             snapshots: Vec::new(),
@@ -1751,6 +1780,7 @@ impl Attached {
         self.pending_joined.extend(aside.joined);
         self.pending_recomposed.extend(aside.recomposed);
         self.pending_missed.extend(aside.missed);
+        self.pending_unheld.extend(aside.unheld);
 
         match answer {
             FromAgent::SourcesMapped { files } if files == sent => {
@@ -1958,6 +1988,10 @@ impl Attached {
         for missed in self.pending_missed.drain(..) {
             reporting.missed(missed);
         }
+
+        for unheld in self.pending_unheld.drain(..) {
+            reporting.unheld(unheld);
+        }
         self.session.send(&FromEngine::Detach)?;
         loop {
             match self.session.next_event()? {
@@ -1982,6 +2016,7 @@ impl Attached {
                     dropped_before,
                 }),
                 Some(FromAgent::Pausing { running }) => reporting.pausing(running),
+                Some(FromAgent::Unheld { unheld }) => reporting.unheld(unheld),
                 Some(FromAgent::Detached { failed }) => {
                     assert!(
                         self.held.is_empty(),
@@ -2619,6 +2654,7 @@ impl Attached {
                 Some(FromAgent::Spawned { child }) => self.pending_spawns.push(child),
                 Some(FromAgent::BlindTo { blindspot }) => self.pending_blind.push(blindspot),
                 Some(FromAgent::Missed { missed }) => self.pending_missed.push(missed),
+                Some(FromAgent::Unheld { unheld }) => self.pending_unheld.push(unheld),
                 Some(FromAgent::Recomposed {
                     record,
                     dropped_before,

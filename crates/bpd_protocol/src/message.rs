@@ -201,6 +201,15 @@ pub enum FromAgent {
         missed: bpd_core::Missed,
     },
 
+    /// a watched place was written and no thread could be held for it
+    ///
+    /// sent from a thread of the agent's own, once the write has been made:
+    /// the thread that wrote has gone on, and there is nothing to answer
+    Unheld {
+        /// the write, and why nothing was held
+        unheld: bpd_core::Unheld,
+    },
+
     /// the stack of one held thread
     ///
     /// **only** a held thread's. a running thread's frames are moving, and a
@@ -1280,6 +1289,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unheld_write_round_trips() {
+        for why in [
+            bpd_core::Unholdable::NoFrame,
+            bpd_core::Unholdable::InsideAHook {
+                file: "/app/main.py".to_string(),
+                line: 9,
+                function: "hook".to_string(),
+            },
+            bpd_core::Unholdable::KeyUnjudged {
+                kind: "Key".to_string(),
+            },
+        ] {
+            let sent = FromAgent::Unheld {
+                unheld: bpd_core::Unheld {
+                    breakpoints: vec![1, 3],
+                    place: bpd_core::watch::Place {
+                        id: "place-2".to_string(),
+                        key: "count".to_string(),
+                        holder: bpd_core::Holder::Module {
+                            name: "__main__".to_string(),
+                        },
+                    },
+                    change: (!matches!(why, bpd_core::Unholdable::KeyUnjudged { .. }))
+                        .then_some(bpd_core::Change::Added),
+                    thread: 7,
+                    why,
+                },
+            };
+
+            let mut wire = Vec::new();
+            write(&mut wire, &sent).expect("writing to a vec cannot fail");
+
+            let received: Option<FromAgent> =
+                read(&mut wire.as_slice(), &mut Vec::new()).expect("the frame is whole");
+            assert_eq!(received, Some(sent));
+        }
+    }
+
+    #[test]
     fn a_hit_count_of_zero_is_refused_by_the_decoder_rather_than_decoded() {
         // an interval of zero would be a breakpoint that either never fires or
         // divides by zero, and there is no sensible reading of it. it is
@@ -1837,7 +1885,10 @@ mod tests {
                 target: bpd_core::Target::Variable {
                     scope: Scope::Global,
                     name: "config".to_string(),
-                    path: vec![bpd_core::Hop::Value(2)],
+                    path: vec![
+                        bpd_core::Hop::Value("timeout".to_string()),
+                        bpd_core::Hop::Key(2),
+                    ],
                 },
             },
             FromEngine::DataBreakpointInfo {

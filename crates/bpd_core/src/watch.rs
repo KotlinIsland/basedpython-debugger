@@ -51,6 +51,12 @@ pub enum Target {
 }
 
 /// one step from a value to something it holds, as a variables view takes it
+///
+/// each step names what it reaches the way python itself does: an attribute
+/// by its name, an item of a sequence by its position, and a dict's value by
+/// its key. a dict's position is not a name python has for anything — it moves
+/// when an entry is taken out and put back — so a path that went by one would
+/// reach whatever entry is there now rather than the one the view showed
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "hop", content = "at", rename_all = "snake_case")]
 pub enum Hop {
@@ -58,10 +64,14 @@ pub enum Hop {
     Attribute(String),
     /// an item of a list, a tuple or a set, by position
     Item(u32),
-    /// the key of a mapping's nth entry
+    /// the key of a mapping's nth entry, as a view shows a key that is not a
+    /// `str`
+    ///
+    /// never stepped through: a key is not a place, and python names a dict's
+    /// key by nothing but its position, which moves — see [`Unwatchable::ThroughAKey`]
     Key(u32),
-    /// the value of a mapping's nth entry
-    Value(u32),
+    /// the value of a dict's entry under a `str` key, by the key's text
+    Value(String),
 }
 
 impl std::fmt::Display for Hop {
@@ -70,7 +80,7 @@ impl std::fmt::Display for Hop {
             Self::Attribute(name) => write!(formatter, ".{name}"),
             Self::Item(index) => write!(formatter, "[{index}]"),
             Self::Key(index) => write!(formatter, "[{index}].key"),
-            Self::Value(index) => write!(formatter, "[{index}].value"),
+            Self::Value(key) => write!(formatter, "[{key:?}]"),
         }
     }
 }
@@ -233,6 +243,21 @@ pub enum Unwatchable {
         kind: String,
     },
 
+    /// a write to it runs a method of the program's own class rather than
+    /// storing under the key it was asked under
+    ///
+    /// `obj.name = value` is `type(obj).__setattr__` and `mapping[key] = value`
+    /// is `type(mapping).__setitem__`. when either is the program's own, what
+    /// it stores, and under which key of which dict, is whatever its code
+    /// decides — a watch on the key the target named would never fire while
+    /// the value it was meant for changes
+    StoreOverridden {
+        /// the class whose mro holds the method
+        class: String,
+        /// `__setattr__` or `__setitem__`
+        method: String,
+    },
+
     /// the class is immutable — a type written in C
     ///
     /// `type.__setattr__` refuses every write to one, so there is nothing a
@@ -253,6 +278,17 @@ pub enum Unwatchable {
     /// a mapping's key, which is not somewhere anything is stored
     MappingKey,
 
+    /// a path that goes on through a mapping's key
+    ///
+    /// the key is named by its position, which is the only name python has for
+    /// a dict's key and is not one that stays put: an entry taken out and put
+    /// back moves to the end. what is at the position now need not be what the
+    /// view showed there
+    ThroughAKey {
+        /// the position the path named
+        index: u32,
+    },
+
     /// the mapping is not a dict
     ///
     /// only a dict's own storage reports its writes. a `mappingproxy`, a
@@ -272,6 +308,31 @@ pub enum Unwatchable {
     KeyNotStr {
         /// the key's type
         kind: String,
+    },
+
+    /// the key is a `str` of a class that hashes or compares it with code of
+    /// its own
+    ///
+    /// which entry of a dict a key names is decided by its hash and its
+    /// `__eq__`, and a class that defines either has the program's code decide
+    /// it. that is not something bpd runs inside a mutation of a dict, so it
+    /// could not tell a write of this key from a write of another
+    KeyComparedByProgram {
+        /// the key's type
+        kind: String,
+    },
+
+    /// bpd could not measure, on this interpreter, something a write is read
+    /// by
+    ///
+    /// a write is seen in the middle of cpython's mutation of a dict, where no
+    /// python can run, so where it was made is read straight out of the
+    /// interpreter's own structures — at offsets measured once, against values
+    /// bpd already knows, rather than declared. a build those measurements do
+    /// not match is one a write could not be placed on
+    Unmeasured {
+        /// what was not found, and what was seen instead
+        reason: String,
     },
 
     /// the expression's last step is not a name, an attribute or a subscript
@@ -302,6 +363,12 @@ pub enum Unwatchable {
 }
 
 impl std::fmt::Display for Unwatchable {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sentence per reason a place cannot be watched, and a \
+                  reason split away from the others is one a reader compares \
+                  against nothing"
+    )]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::FunctionVariable {
@@ -343,6 +410,13 @@ impl std::fmt::Display for Unwatchable {
                  watch would be on is never written. watch what the descriptor \
                  stores instead"
             ),
+            Self::StoreOverridden { class, method } => write!(
+                formatter,
+                "a write to it calls `{class}.{method}`, which is the program's \
+                 own code and stores wherever it decides, so no key of a dict is \
+                 known to be the one written. watch what that method stores \
+                 instead"
+            ),
             Self::ImmutableType { class } => write!(
                 formatter,
                 "`{class}` is an immutable type, which refuses every attribute \
@@ -357,6 +431,13 @@ impl std::fmt::Display for Unwatchable {
                 "a mapping's key is not somewhere anything is stored. watch its \
                  value instead",
             ),
+            Self::ThroughAKey { index } => write!(
+                formatter,
+                "the path goes on through the key of entry {index} of a mapping, \
+                 which names it by its position, and a dict's order moves when an \
+                 entry is taken out and put back — so what is at {index} now need \
+                 not be what was shown there. name it with an expression instead"
+            ),
             Self::NotADict { kind } => write!(
                 formatter,
                 "a `{kind}` is not a dict, and only a dict's own storage reports \
@@ -369,6 +450,15 @@ impl std::fmt::Display for Unwatchable {
                  write is to the watched key is decided inside the interpreter's \
                  mutation of the dict, where a key's own `__eq__` cannot be run"
             ),
+            Self::KeyComparedByProgram { kind } => write!(
+                formatter,
+                "the key is a `{kind}`, a `str` whose class hashes or compares it \
+                 with code of its own, so which entry it names is decided by the \
+                 program. bpd decides whether a write is to the watched key inside \
+                 the interpreter's mutation of the dict, where that code cannot be \
+                 run. watch it under a plain `str` key"
+            ),
+            Self::Unmeasured { reason } => formatter.write_str(reason),
             Self::NotAPlace { expression, shape } => write!(
                 formatter,
                 "`{expression}` ends in {shape}, which names a value rather than \
@@ -601,4 +691,162 @@ pub enum Held {
         /// what it was
         value: Box<Value>,
     },
+}
+
+/// a write of a watched place that no thread could be held for
+///
+/// a data breakpoint holds the thread that wrote, after the write, in the frame
+/// that made it. some writes have no such frame, or are made where cpython
+/// reports nothing a thread can be held at, and some cannot be told from a
+/// write of another key without running the program's own code. each is
+/// **said**, unprompted, rather than passed over: a data breakpoint that stayed
+/// silent through a write would be telling its client that the place was not
+/// written
+///
+/// it carries no values. what a key held is only safe to read outside the
+/// mutation, and keeping the old one alive until then is keeping alive an
+/// object whose last reference the program just dropped — which runs its
+/// `__del__` somewhere the program never ran it
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unheld {
+    /// the data breakpoints set on the place when the write was seen
+    ///
+    /// none of their conditions was evaluated and none of their hits counted:
+    /// both are answered in the frame that wrote, at the stop, and there was
+    /// no stop
+    pub breakpoints: Vec<u32>,
+    /// the place
+    pub place: Place,
+    /// what the write did, when it is known
+    ///
+    /// `None` only when it is not known whether the place was written at all —
+    /// see [`Unholdable::KeyUnjudged`]
+    pub change: Option<Change>,
+    /// the interpreter's identity for the thread that wrote
+    pub thread: u64,
+    /// why no thread was held
+    pub why: Unholdable,
+}
+
+/// why a write of a watched place held no thread
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "unholdable", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Unholdable {
+    /// the thread was running no python code
+    ///
+    /// a thread started on a builtin — `_thread.start_new_thread(d.__setitem__,
+    /// …)` — or an `atexit` handler that is one: there is no frame to hold it
+    /// in, and none comes after
+    NoFrame,
+
+    /// made inside a profile or trace hook, or a `sys.monitoring` callback
+    ///
+    /// cpython raises no monitoring event on a thread while it runs one, so
+    /// the frame that wrote can never be held, and the frame it returns to is
+    /// not one bpd can name
+    InsideAHook {
+        /// the `co_filename` of the code that wrote, mapped as a frame's is
+        file: String,
+        /// the line it wrote on
+        line: u32,
+        /// the function that wrote
+        function: String,
+    },
+
+    /// cpython refused to instrument the code that wrote, so its next
+    /// instruction raises nothing a thread can be held at
+    ///
+    /// what arming an `INSTRUCTION` event on one code object fails with is the
+    /// interpreter running out of memory for the instrumentation
+    NotArmed {
+        /// the `co_filename` of the code that wrote, mapped as a frame's is
+        file: String,
+        /// the line it wrote on
+        line: u32,
+        /// the function that wrote
+        function: String,
+        /// what cpython raised
+        error: PythonError,
+    },
+
+    /// whether the key written is the place's is decided by the key's own
+    /// `__eq__`
+    ///
+    /// a dict compares a key with a stored one of the same hash by calling
+    /// `__eq__`, and a key of a class of the program's runs the program's code
+    /// for it. bpd does not run the program's code inside a mutation of a dict,
+    /// so whether this one wrote the place is not something it can know
+    KeyUnjudged {
+        /// the key's type
+        kind: String,
+    },
+}
+
+impl std::fmt::Display for Unheld {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let breakpoints = self
+            .breakpoints
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let thread = self.thread;
+        let (why, change) = match (&self.why, self.change) {
+            (Unholdable::KeyUnjudged { kind }, _) => {
+                return write!(
+                    formatter,
+                    "a mutation of the dict that holds {} on thread {thread} used \
+                     a `{kind}` key, and whether that key is this place's is \
+                     decided by its own `__eq__`, which bpd does not run inside a \
+                     mutation — so it cannot say whether the place was written. \
+                     no thread was held for data breakpoints {breakpoints}",
+                    self.place
+                );
+            }
+            (why, Some(change)) => (why, change),
+            (why, None) => unreachable!(
+                "only a key bpd could not judge leaves a write's change unknown, \
+                 and this one is {why:?}"
+            ),
+        };
+        write!(formatter, "{} {change} on thread {thread}", self.place)?;
+        match why {
+            Unholdable::NoFrame => write!(
+                formatter,
+                ", which was running no python code, so there was no frame to \
+                 hold it in"
+            )?,
+            Unholdable::InsideAHook {
+                file,
+                line,
+                function,
+            } => write!(
+                formatter,
+                " by `{function}` at {}, inside a profile or trace hook or a \
+                 `sys.monitoring` callback, where cpython raises no event a \
+                 thread can be held at",
+                crate::place(file, *line)
+            )?,
+            Unholdable::NotArmed {
+                file,
+                line,
+                function,
+                error,
+            } => write!(
+                formatter,
+                " by `{function}` at {}, and cpython refused to instrument that \
+                 code to hold the thread at its next instruction: {error}",
+                crate::place(file, *line)
+            )?,
+            Unholdable::KeyUnjudged { .. } => {
+                unreachable!("a key bpd could not judge is said above")
+            }
+        }
+        write!(
+            formatter,
+            ". no thread was held for data breakpoints {breakpoints}, and no \
+             condition was evaluated"
+        )
+    }
 }

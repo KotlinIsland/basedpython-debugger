@@ -1244,6 +1244,10 @@ impl Reporting for Forking {
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("no catchpoint was set, and the agent said: {missed}")
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        panic!("no data breakpoint was set, and the agent said: {unheld}")
+    }
 }
 
 /// a program that forks while watched, whose child records before and after a

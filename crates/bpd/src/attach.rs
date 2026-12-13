@@ -109,4 +109,8 @@ impl Reporting for Told {
     fn missed(&mut self, missed: bpd_core::Missed) {
         unreachable!("`bpd attach` sets no catchpoint, and the agent said: {missed}")
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        unreachable!("`bpd attach` sets no data breakpoint, and the agent said: {unheld}")
+    }
 }

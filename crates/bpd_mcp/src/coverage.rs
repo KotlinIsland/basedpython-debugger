@@ -315,6 +315,17 @@ pub const fn carriage_of(told: Told) -> Carried {
              `recompositions.dropped`",
         ),
 
+        // its own key, for the reason a child has one: an agent that found
+        // one under `logged` would read it as a logpoint firing
+        Told::Unheld => Carried::Pulled(
+            "`unheld_writes.writes` on the answer to the call the program was \
+             running during, each with the core's sentence under `says` and the \
+             write as data — the place, what it did, the thread, why no thread \
+             could be held and the data breakpoints set on it — keeping at most \
+             two hundred between calls and counting the rest in \
+             `unheld_writes.dropped`",
+        ),
+
         Told::Stopped => Carried::Pulled(
             "`outcome: stopped` on the answer to the control tool that let the \
              program run, with the stop, the thread, the reason and the frames — \

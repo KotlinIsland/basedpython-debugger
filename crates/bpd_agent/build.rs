@@ -56,6 +56,14 @@ fn main() {
     );
     println!("cargo::rerun-if-env-changed=PYO3_PYTHON");
 
+    // the one place the agent's code differs by build: on a free-threaded one,
+    // instrumenting code stops the world, and a data breakpoint's landing is
+    // armed off the thread that wrote for that reason. see `crate::watches`
+    println!("cargo::rustc-check-cfg=cfg(bpd_free_threaded)");
+    if free_threaded {
+        println!("cargo::rustc-cfg=bpd_free_threaded");
+    }
+
     // **and on the interpreter itself**, so that upgrading the python at that
     // path rebuilds the agent that was compiled against the old one. the
     // variable holding the same text is not the same interpreter, and pyo3
@@ -79,6 +87,7 @@ fn main() {
 
     declare_the_audit_hook(config);
     declare_the_dict_watcher(config);
+    declare_the_thread_ident(config);
     declare_the_opcodes(config);
 }
 
@@ -184,6 +193,21 @@ fn declare_the_dict_watcher(config: &pyo3_build_config::InterpreterConfig) {
         "declare_the_dict_watcher",
         "the only interface cpython offers for a dict watcher is a C one",
         "fn PyDict_AddWatcher(callback: DictWatchCallback) -> c_int;",
+    );
+}
+
+/// declare `PyThread_get_thread_ident`, which pyo3-ffi does not
+///
+/// a dict watcher names the thread that wrote, and the call through `_thread`
+/// that every other callback makes is a call through the interpreter, which a
+/// dict watcher does not make — see `crate::watches`
+fn declare_the_thread_ident(config: &pyo3_build_config::InterpreterConfig) {
+    declare(
+        config,
+        "thread_ident.rs",
+        "declare_the_thread_ident",
+        "the thread's identity is a C call, and pyo3-ffi does not declare it",
+        "fn PyThread_get_thread_ident() -> std::ffi::c_ulong;",
     );
 }
 

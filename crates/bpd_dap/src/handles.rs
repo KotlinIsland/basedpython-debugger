@@ -28,8 +28,19 @@ pub enum Step {
     Item(usize),
     /// the key of a mapping's nth entry
     Key(usize),
-    /// the value of a mapping's nth entry
+    /// the value of a mapping's nth entry, whose key is not a `str` read in
+    /// full
+    ///
+    /// by position, which is all such an entry has to go by. a dict's order
+    /// moves when an entry is taken out and put back, so this can reach
+    /// another entry than the one shown — which is why a data breakpoint never
+    /// goes by one
     Value(usize),
+    /// the value of a mapping's entry under a `str` key, by the key's text
+    ///
+    /// the name python has for it, and one that does not move with the dict's
+    /// order
+    Entry(String),
 }
 
 impl std::fmt::Display for Step {
@@ -39,6 +50,7 @@ impl std::fmt::Display for Step {
             Self::Item(index) => write!(formatter, "[{index}]"),
             Self::Key(index) => write!(formatter, "[{index}].key"),
             Self::Value(index) => write!(formatter, "[{index}].value"),
+            Self::Entry(key) => write!(formatter, "[{key:?}]"),
         }
     }
 }
@@ -249,7 +261,7 @@ pub fn children(value: &Value) -> Vec<Child<'_>> {
                         ..
                     } => children.push(Child {
                         name: text.clone(),
-                        step: Step::Value(index),
+                        step: Step::Entry(text.clone()),
                         value: &entry.value,
                     }),
                     _ => {
@@ -290,9 +302,10 @@ pub fn children(value: &Value) -> Vec<Child<'_>> {
 ///
 /// the path was recorded against an earlier read and the value is read again to
 /// follow it, so a step can fail to land — a list another thread shortened, a
-/// dict whose iteration order moved. that is reported rather than absorbed:
-/// answering about whatever is at that index now would be answering about a
-/// different object
+/// dict that no longer holds the key. that is reported rather than absorbed. a
+/// dict's entry under a `str` key is followed by the key wherever the entry
+/// has moved to; one under any other key has only its position to go by — see
+/// [`Step::Value`]
 pub fn walk<'v>(root: &'v Value, path: &[Step]) -> Result<&'v Value, Lost> {
     let mut here = root;
     for (taken, step) in path.iter().enumerate() {
@@ -303,6 +316,21 @@ pub fn walk<'v>(root: &'v Value, path: &[Step]) -> Result<&'v Value, Lost> {
             }
             (Step::Value(index), Content::Mapping { entries, .. }) => {
                 entries.get(*index).map(|entry| &entry.value)
+            }
+            (Step::Entry(key), Content::Mapping { entries, .. }) => {
+                let mut under = entries.iter().filter(|entry| {
+                    matches!(
+                        &entry.key.content,
+                        Content::Str { text, omitted: None, .. } if text == key
+                    )
+                });
+                // a `str` and a subclass of it that hashes differently can
+                // both be keys reading the same, and the text does not say
+                // which was meant
+                match (under.next(), under.next()) {
+                    (Some(entry), None) => Some(&entry.value),
+                    _ => None,
+                }
             }
             (Step::Attribute(name), Content::Object { attributes, .. }) => attributes
                 .iter()
@@ -442,7 +470,7 @@ mod tests {
         assert_eq!(
             named,
             vec![
-                ("total".to_string(), Step::Value(0)),
+                ("total".to_string(), Step::Entry("total".to_string())),
                 ("[1] key".to_string(), Step::Key(1)),
                 ("[1]".to_string(), Step::Value(1)),
             ]

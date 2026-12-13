@@ -1140,6 +1140,10 @@ impl bpd_core::Reporting for Counted {
     fn missed(&mut self, missed: bpd_core::Missed) {
         panic!("this program sets no catchpoint, and the agent said: {missed}")
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        panic!("no data breakpoint was set, and the agent said: {unheld}")
+    }
 }
 
 /// a program whose condition is the first thing to run another module

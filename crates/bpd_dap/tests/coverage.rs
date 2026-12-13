@@ -941,6 +941,7 @@ fn shown(said: Told, told: &Transcript) -> bool {
         Told::Spawned => told.output("console", mark::CHILD),
         Told::BlindSpot => told.output("important", mark::BLIND_TO),
         Told::Missed => told.output("important", mark::MISSED),
+        Told::Unheld => told.output("important", mark::UNHELD),
         // the sentence, because the record `say` makes arrives on the first
         // wait and nothing has opted into the event by then. the data path is
         // `a_client_that_opts_into_the_recomposition_event_is_handed_the_record_as_data`

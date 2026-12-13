@@ -77,6 +77,10 @@ pub(crate) fn log(record: LogRecord) {
 /// - `RAISE` is the exception breakpoint, and cannot be local either. a restart
 ///   entering its fresh frame wants it too: the caller raising on its line is
 ///   the restart ending
+/// - `INSTRUCTION` is a data breakpoint's, on a free-threaded build only and
+///   only while one is set: there a write's landing cannot be armed in the
+///   callback that saw it, so every instruction is armed ahead of it — see
+///   [`watches`]
 pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
     let following = armed::armed_anywhere();
     let entering = armed::entering_anywhere();
@@ -85,9 +89,10 @@ pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
         events::Global {
             py_start: true,
             line: world::parking() || pause::pausing() || crate::trail::recording(),
-            py_unwind: following || exceptions::uncaught_armed() || watches::wants_unwinds(),
+            py_unwind: following || exceptions::uncaught_armed() || watches::wants_exits(),
             py_throw: entering,
             py_resume: entering,
+            instruction: watches::wants_every_instruction(),
             // and a restart's caller re-executing its line, which raising
             // ends — see `restarts::raised`
             raised: exceptions::raised_armed() || entering,
@@ -463,6 +468,11 @@ pub(crate) fn stop_taking_off(
     if crate::running::detaching() {
         return Ok(());
     }
+    // what a data breakpoint's callback left to be told is told before the
+    // stop is, so that a write no thread was held for reaches the client in the
+    // order the program made it rather than whenever a thread of the agent's
+    // own next gets the interpreter
+    watches::deliver(python);
     // everything a stop runs is bpd's, the evaluations a client asks for
     // included: an `open` evaluated at a stop is not the program opening a file
     let _ours = crate::catches::ours();
