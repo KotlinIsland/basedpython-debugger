@@ -955,10 +955,12 @@ impl Target {
     /// `_PyRemoteDebug_SendExec` writes, in its order
     ///
     /// the breaker is read, or-ed and written back without the target being
-    /// suspended, as cpython itself does: a bit the interpreter sets in the
-    /// window is lost, and the one bpd sets is not. that is a race cpython's
-    /// own debugger has and documents nothing about; it is written up in
-    /// `docs/development/attach.md`
+    /// suspended, exactly as `_PyRemoteDebug_SendExec` does it: neither linux
+    /// nor macos has a compare-and-swap into another process, and stopping the
+    /// target to make the two one would take a ptrace stop or a `SIGSTOP` the
+    /// program can see. a bit the interpreter sets in the window between the
+    /// two calls is lost, and the one bpd sets is not. what each lost bit costs
+    /// is in "the eval breaker" in `docs/development/attach.md`
     fn request(&self, handle: &Handle, script: &Path) -> Result<(), Refused> {
         let pid = self.pid;
         let mut path = script.as_os_str().as_encoded_bytes().to_vec();
