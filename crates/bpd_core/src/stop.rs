@@ -463,10 +463,12 @@ pub enum StopReason {
         /// object's storage, running no code of the program's — at the default
         /// [`crate::Detail`]
         arguments: Vec<crate::value::Value>,
-        /// the `co_filename` of the innermost python frame
-        file: String,
-        /// the line of it that raised the event
-        line: u32,
+        /// the `co_filename` of the innermost python frame, or `None` when the
+        /// thread had none — a thread started on a builtin, an `atexit`
+        /// callback that is one, the print of an uncaught exception
+        file: Option<String>,
+        /// the line of it that raised the event, `None` with `file`
+        line: Option<u32>,
     },
 
     /// a catchpoint's condition or log message raised
@@ -485,10 +487,12 @@ pub enum StopReason {
         expression: String,
         /// the event it was deciding about
         event: String,
-        /// the `co_filename` of the innermost python frame
-        file: String,
-        /// the line of it that raised the event
-        line: u32,
+        /// the `co_filename` of the innermost python frame, or `None` when the
+        /// thread had none — a thread started on a builtin, an `atexit`
+        /// callback that is one, the print of an uncaught exception
+        file: Option<String>,
+        /// the line of it that raised the event, `None` with `file`
+        line: Option<u32>,
         /// what the interpreter raised
         error: PythonError,
     },

@@ -105,4 +105,8 @@ impl Reporting for Told {
     fn recomposed(&mut self, recomposed: bpd_core::recompose::Recomposed) {
         unreachable!("`bpd attach` watches no ui, and was sent {recomposed:?}")
     }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        unreachable!("`bpd attach` sets no catchpoint, and the agent said: {missed}")
+    }
 }

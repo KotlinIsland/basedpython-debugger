@@ -381,7 +381,7 @@ impl Plan {
         match template.render(python, &globals, &locals) {
             Ok(message) => Ok(Fired::Logged(LogRecord {
                 breakpoint: self.id,
-                file: at.file.to_string(),
+                file: at.file.map(ToString::to_string),
                 line: at.line,
                 thread: at.thread,
                 hit,
@@ -400,10 +400,11 @@ impl Plan {
 /// where a hit happened, which every log record and every stop names
 #[derive(Debug)]
 pub(crate) struct Location<'a> {
-    /// the `co_filename` of the code object that was running
-    pub(crate) file: &'a str,
-    /// the line it was on
-    pub(crate) line: u32,
+    /// the `co_filename` of the code object that was running, or `None` for a
+    /// catch on a thread with no python frame
+    pub(crate) file: Option<&'a str>,
+    /// the line it was on, `None` with `file`
+    pub(crate) line: Option<u32>,
     /// the interpreter's identity for the thread that reached it
     pub(crate) thread: u64,
 }
@@ -857,9 +858,7 @@ fn frames(python: Python<'_>, error: &PyErr) -> Vec<TracebackFrame> {
         // naming the generated python beside a stack that does not would be two
         // answers about one location
         let at = crate::sources::locate(
-            code.getattr("co_filename")
-                .and_then(|name| name.extract())
-                .expect("a code object's `co_filename` is a string"),
+            crate::frames::filename(&code).expect("a code object's `co_filename` is a string"),
             entry
                 .getattr("tb_lineno")
                 .and_then(|line| line.extract())

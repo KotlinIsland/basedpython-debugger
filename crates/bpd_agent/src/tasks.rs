@@ -152,7 +152,7 @@ pub(crate) fn notice(code: &Bound<'_, PyAny>) -> PyResult<bool> {
     if code.getattr("co_qualname")?.extract::<String>()? != "<module>" {
         return Ok(false);
     }
-    let filename: String = code.getattr("co_filename")?.extract()?;
+    let filename: String = crate::frames::filename(code)?;
     if !is_base_events(&filename) {
         return Ok(false);
     }
@@ -273,7 +273,7 @@ pub(crate) fn record(python: Python<'_>, returned: &Bound<'_, PyAny>) -> PyResul
             break;
         }
         let code = one.getattr("f_code")?;
-        let file: String = code.getattr("co_filename")?.extract()?;
+        let file: String = crate::frames::filename(&code)?;
         // asyncio's own frames, on the way out to the program's. dropped only
         // while they are *leading*: a program with a file of its own under an
         // `asyncio/` directory keeps every frame once the first one has been
@@ -305,7 +305,7 @@ pub(crate) fn record(python: Python<'_>, returned: &Bound<'_, PyAny>) -> PyResul
 
     // the weak reference is what keeps this from holding the task alive, and
     // `Forget` is what keeps the address from ever naming a different one
-    let weakref = python.import("weakref")?.getattr("ref")?;
+    let weakref = crate::stdlib::weakref(python)?.getattr("ref")?;
     let forget = Py::new(python, Forget { at })?;
     let reference = weakref.call1((returned, forget))?;
 
@@ -376,9 +376,8 @@ pub(crate) fn scheduled_by(python: Python<'_>) -> (bool, Vec<Scheduling>, bool) 
 /// coroutine has no running loop, and `current_task` returns `None` for a thread
 /// the loop is not running on
 fn current(python: Python<'_>) -> Option<Bound<'_, PyAny>> {
-    let task = python
-        .import("asyncio")
-        .ok()?
+    let task = crate::stdlib::asyncio(python)
+        .ok()??
         .getattr("current_task")
         .ok()?
         .call0()

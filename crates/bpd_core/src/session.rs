@@ -1010,6 +1010,16 @@ pub trait Reporting {
     /// in the report as `dropped_before`, for the front end to carry beside
     /// its own count rather than instead of it
     fn recomposed(&mut self, recomposed: crate::recompose::Recomposed);
+
+    /// a catchpoint named an event the program raised, and bpd did not stop
+    /// for it
+    ///
+    /// news rather than an answer, because the event has already gone ahead:
+    /// the program raised it in a subinterpreter, or bpd failed deciding it.
+    /// a front end that dropped one would be a catchpoint that matched,
+    /// reported set, and stopped for nothing with nobody told. see
+    /// [`crate::Missed`]
+    fn missed(&mut self, missed: crate::Missed);
 }
 
 /// what a session answered a [`Request`] with

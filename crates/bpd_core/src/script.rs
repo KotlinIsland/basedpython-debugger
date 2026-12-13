@@ -430,14 +430,19 @@ fn place_of(reason: &StopReason) -> Option<Place> {
         | StopReason::Raised { file, line, .. }
         | StopReason::Uncaught { file, line, .. }
         | StopReason::EvaluationFailed { file, line, .. }
-        | StopReason::Caught { file, line, .. }
-        | StopReason::CatchFailed { file, line, .. }
         | StopReason::Restarted { file, line, .. }
         | StopReason::RestartAbandoned { file, line, .. }
         | StopReason::Forked { file, line, .. }
         | StopReason::DataBreakpoint { file, line, .. } => (file, line),
         // its line lives on the `Where` the reset carries, rather than beside it
         StopReason::FrameReset(reset) => (&reset.frame.file, &reset.frame.line),
+        // a catch on a thread with no python frame is at no line
+        StopReason::Caught { file, line, .. } | StopReason::CatchFailed { file, line, .. } => {
+            match (file, line) {
+                (Some(file), Some(line)) => (file, line),
+                _ => return None,
+            }
+        }
     };
     Some(Place {
         file: file.clone(),

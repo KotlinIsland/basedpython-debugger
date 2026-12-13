@@ -758,6 +758,6 @@ fn release(python: Python<'_>, restart: &Restart) -> PyResult<()> {
 
 /// a line of the interpreter's, said the way a client is told it
 fn reported_line(frame: &Bound<'_, PyAny>, line: u32) -> PyResult<u32> {
-    let file: String = frame.getattr("f_code")?.getattr("co_filename")?.extract()?;
+    let file: String = frames::filename(&frame.getattr("f_code")?)?;
     Ok(sources::locate(file, line).line)
 }

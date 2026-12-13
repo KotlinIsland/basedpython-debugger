@@ -1435,7 +1435,10 @@ filters are; one the program refuses is said on the console. a catch stops with
 `reason: "catchpoint"` and no `hitBreakpointIds`, because a catchpoint's id is
 not a breakpoint's — and a catchpoint whose condition raised with `exception`,
 which `exceptionInfo` answers. one whose `suspend` is `all` holds the program as
-a breakpoint's does
+a breakpoint's does. a catch on a thread with no python frame stops with no
+stack at all, and a `next` from it is refused. an event a catchpoint names and
+bpd did not stop at — a subinterpreter's, or one bpd failed deciding — is said
+on `important`, as a blind spot is
 
 nothing advertises any of the seven. DAP has no capability flag for a custom
 request, and a client that does not know about one never sends it

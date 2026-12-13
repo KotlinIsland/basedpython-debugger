@@ -97,6 +97,13 @@ const LOGS_KEPT: usize = 200;
 /// the same program. whatever falls off is counted and reported
 const CHILDREN_KEPT: usize = 50;
 
+/// how many catches bpd did not stop for are kept between calls
+///
+/// a failure deciding is said once per event, so a catchpoint on an event the
+/// program raises in a loop is one more each time round. whatever falls off is
+/// counted and reported
+const MISSED_KEPT: usize = 50;
+
 /// how many trace records of the ui runtime are kept between calls
 ///
 /// a busy ui writes one per scope run and one per state write, so there is no
@@ -1398,6 +1405,9 @@ impl<'a> Server<'a> {
         if let Some(joined) = self.said.joined() {
             answer["attached"] = joined;
         }
+        if let Some(missed) = self.said.missed() {
+            answer["missed"] = missed;
+        }
         if let Some(recomposed) = self.said.recompositions() {
             answer["recompositions"] = recomposed;
         }
@@ -1646,6 +1656,11 @@ struct Said {
     children: Vec<bpd_core::Spawn>,
     children_dropped: usize,
     blind: Vec<bpd_core::Blindspot>,
+    /// every catch a catchpoint named and bpd did not stop for, since the last
+    /// answer, up to [`MISSED_KEPT`]
+    missed: Vec<bpd_core::Missed>,
+    /// how many arrived after [`MISSED_KEPT`] were kept, since the last answer
+    missed_dropped: usize,
     joined: Vec<SessionId>,
     recomposed: Vec<bpd_core::TraceRecord>,
     /// records that arrived after [`RECOMPOSITIONS_KEPT`] were held, since
@@ -1734,6 +1749,35 @@ impl Said {
         }
         if !pausing.is_empty() {
             rendered["pause_armed_while_running"] = serde_json::json!(pausing);
+        }
+        Some(rendered)
+    }
+
+    /// the catches bpd did not stop for since the last answer, if any
+    ///
+    /// its own key rather than beside the logs: a log record says a catchpoint
+    /// decided, and this says none could
+    fn missed(&mut self) -> Option<serde_json::Value> {
+        if self.missed.is_empty() {
+            return None;
+        }
+        let missed: Vec<serde_json::Value> = std::mem::take(&mut self.missed)
+            .iter()
+            .map(render::missed)
+            .collect();
+        let dropped = std::mem::take(&mut self.missed_dropped);
+        let mut rendered = serde_json::json!({
+            "catches": missed,
+            "silence_is_not_evidence": true,
+        });
+        if dropped > 0 {
+            rendered["dropped"] = dropped.into();
+            rendered["says"] = format!(
+                "more than the {MISSED_KEPT} missed catches bpd keeps between \
+                 calls arrived, so {dropped} later ones are gone. these are the \
+                 first"
+            )
+            .into();
         }
         Some(rendered)
     }
@@ -1847,6 +1891,19 @@ impl Reporting for Said {
     /// counted for the same reason. what the agent's own queue dropped ahead
     /// of it is counted too — into the same `dropped` an agent reads, because
     /// a gap is a gap wherever it was made
+    /// a catchpoint named an event bpd did not stop for
+    ///
+    /// bounded, because a failure deciding is said once per event and an event
+    /// can be in a loop. a subinterpreter's is said once per interpreter and
+    /// event already
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        if self.missed.len() < MISSED_KEPT {
+            self.missed.push(missed);
+        } else {
+            self.missed_dropped += 1;
+        }
+    }
+
     fn recomposed(&mut self, recomposed: bpd_core::Recomposed) {
         self.recomposed_unsent += recomposed.dropped_before;
         if self.recomposed.len() < RECOMPOSITIONS_KEPT {
@@ -2530,8 +2587,8 @@ mod tests {
         for hit in 0..(LOGS_KEPT as u64 + 7) {
             said.logged(LogRecord {
                 breakpoint: 1,
-                file: "/tmp/a.py".to_string(),
-                line: 2,
+                file: Some("/tmp/a.py".to_string()),
+                line: Some(2),
                 thread: 3,
                 hit,
                 message: "x".to_string(),

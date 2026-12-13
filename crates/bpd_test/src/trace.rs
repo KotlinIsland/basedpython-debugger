@@ -221,4 +221,7 @@ impl Reporting for Trace {
             recomposed.record
         ))
     }
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        self.refuse(&format!("a catchpoint missed an event: {missed}"))
+    }
 }

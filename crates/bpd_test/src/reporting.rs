@@ -40,6 +40,10 @@ impl Reporting for Unreported {
     fn recomposed(&mut self, recomposed: Recomposed) {
         panic!("nothing here watches the ui recompose, and the agent sent {recomposed:?}")
     }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
 }
 
 /// a sink that keeps every trace record the ui runtime wrote, for a test about
@@ -84,6 +88,10 @@ impl Reporting for Recompositions {
         self.dropped += recomposed.dropped_before;
         self.records.push(recomposed.record);
     }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
 }
 
 /// a sink that keeps every log record, for a test about logpoints
@@ -119,6 +127,10 @@ impl Reporting for Logs {
 
     fn recomposed(&mut self, recomposed: Recomposed) {
         panic!("nothing here watches the ui recompose, and the agent sent {recomposed:?}")
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
     }
 }
 
@@ -157,6 +169,10 @@ impl Reporting for Joining {
 
     fn recomposed(&mut self, recomposed: Recomposed) {
         panic!("nothing here watches the ui recompose, and the agent sent {recomposed:?}")
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
     }
 }
 
@@ -209,5 +225,53 @@ impl Reporting for Children {
 
     fn recomposed(&mut self, recomposed: Recomposed) {
         panic!("nothing here watches the ui recompose, and the agent sent {recomposed:?}")
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint here was expected to miss an event, and the agent said: {missed}")
+    }
+}
+
+/// a sink for a test about catchpoints: what they logged, and every event one
+/// named that bpd did not stop for
+///
+/// the two are kept apart because they are opposite claims — a record says a
+/// catchpoint decided, and a miss says none could — and a test that read one
+/// as the other would pass on the wrong one
+#[derive(Debug, Default)]
+pub struct Catches {
+    /// every log record, in the order it arrived
+    pub logged: Vec<LogRecord>,
+    /// every catch the agent said it did not stop for
+    pub missed: Vec<bpd_core::Missed>,
+}
+
+impl Reporting for Catches {
+    fn logged(&mut self, record: LogRecord) {
+        self.logged.push(record);
+    }
+
+    fn pausing(&mut self, running: Vec<u64>) {
+        panic!("no pause was armed, and the agent acknowledged one naming {running:?}")
+    }
+
+    fn spawned(&mut self, child: Spawn) {
+        panic!("this program was not expected to start a child, and it started {child}")
+    }
+
+    fn blind_to(&mut self, blindspot: Blindspot) {
+        panic!("this interpreter announced a blind spot nothing here is about: {blindspot}")
+    }
+
+    fn attached(&mut self, session: SessionId) {
+        panic!("nothing here debugs a forked child, and {session} joined this debuggee")
+    }
+
+    fn recomposed(&mut self, recomposed: Recomposed) {
+        panic!("nothing here watches the ui recompose, and the agent sent {recomposed:?}")
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        self.missed.push(missed);
     }
 }

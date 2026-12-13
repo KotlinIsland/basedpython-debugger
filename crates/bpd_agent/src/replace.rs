@@ -274,7 +274,7 @@ fn prepare<'py>(
     // the filename the interpreter compiled this file under, reused verbatim so
     // that a traceback out of the new code names what the old one named. it is
     // also the key the code registry is rebuilt against
-    let filename: String = roots.getattr("co_filename")?.extract()?;
+    let filename: String = crate::frames::filename(&roots)?;
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -783,7 +783,7 @@ impl Facts {
 fn instructions(python: Python<'_>, code: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     let kind = code.get_type();
     let stream = PyList::empty(python);
-    let dis = python.import("dis")?;
+    let dis = crate::stdlib::dis(python)?;
     let mut indexing = BTreeSet::new();
     for table in ["hasconst", "hasname", "haslocal", "hasfree", "hasjump"] {
         indexing.extend(dis.getattr(table)?.extract::<Vec<u32>>()?);
@@ -1161,7 +1161,7 @@ impl Live {
             frames: BTreeMap::new(),
         };
 
-        let types = python.import("types")?;
+        let types = crate::stdlib::types(python)?;
         let function = types.getattr("FunctionType")?;
         let suspendable = [
             (
@@ -1181,8 +1181,7 @@ impl Live {
             ),
         ];
 
-        for object in python
-            .import("gc")?
+        for object in crate::stdlib::gc(python)?
             .call_method0("get_objects")?
             .try_iter()?
         {

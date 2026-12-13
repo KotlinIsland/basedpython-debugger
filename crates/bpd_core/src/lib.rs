@@ -51,13 +51,13 @@ pub use breakpoint::{
     Binding, Evaluation, HitCondition, LogRecord, NoArming, Resolved, Site, SourceBreakpoint,
     Suspend, Unbound,
 };
-pub use catch::{Arming, CatchResolved, Catchpoint, Uncatchable};
+pub use catch::{Arming, CatchResolved, Catchpoint, Missed, Release, Uncatchable};
 pub use error::{Error, Result};
 pub use exception::{PythonError, TracebackFrame};
 pub use fact::{Class, Fact, Facts, Limit, Mutation, Observed, Silence, Silent, Stability};
 pub use frame::{
     Coverage, Depth, Frame, FrameId, FrameKind, Kept, NO_LINE, Retainer, Retainers, Scheduling,
-    Scope, TASK_NOT_SEEN, Trail, Visited, place,
+    Scope, TASK_NOT_SEEN, Trail, Visited, caught_at, place,
 };
 pub use jump::{
     Access, Address, Again, Blocked, Discarded, HeldIn, Jump, Jumped, Reset, Restarted, Restarting,

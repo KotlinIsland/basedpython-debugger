@@ -27,6 +27,7 @@ bpd_core = { workspace = true }
 bpd_protocol = { workspace = true }
 
 pyo3 = { workspace = true }
+aho-corasick = { workspace = true }
 
 # the reader thread waits on the control connection *and* on a wakeup, so that
 # a fork can take it off the process and put it back. `poll` is the wait, and
@@ -34,6 +35,8 @@ pyo3 = { workspace = true }
 # answer to
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+# `dladdr`, which says which file the interpreter was loaded from
+libc = { workspace = true }
 
 [dev-dependencies]
 bpd_test = { workspace = true }

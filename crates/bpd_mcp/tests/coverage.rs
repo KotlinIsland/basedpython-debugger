@@ -1187,6 +1187,7 @@ fn shown(said: Told, told: &Transcript) -> bool {
         // beside the children rather than instead of them
         Told::BlindSpot => told.answered(&["\"cannot_see\"", "\"silence_is_not_evidence\":true"]),
         Told::Attached => told.answered(&["\"attached\"", &mark::JOINED.to_string()]),
+        Told::Missed => told.answered(&["\"missed\"", mark::MISSED]),
         // its own key, with the records whole under it. the fake's own ring
         // names its scope differently, so the mark can only be the pulled one
         Told::Recomposed => told.answered(&["\"recompositions\"", "\"records\"", mark::RECOMPOSED]),

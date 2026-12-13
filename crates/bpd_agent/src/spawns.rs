@@ -374,12 +374,18 @@ unsafe extern "C" fn saw(
     }
 
     // a forked child inherits this hook and the control connection's fd. it
-    // does not report — see the module documentation. and a subinterpreter
-    // calls it too, because a C hook is the runtime's: its frames are not the
-    // ones bpd debugs
-    if std::process::id() != ATTACHED.load(Ordering::Relaxed)
-        || !crate::catches::in_the_main_interpreter()
-    {
+    // does not report — see the module documentation
+    if std::process::id() != ATTACHED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    // a subinterpreter calls it too, because a C hook is the runtime's. its
+    // frames are not the ones bpd debugs and its objects are not the ones bpd
+    // holds, so nothing python is touched: a catchpoint that names the event
+    // is said to have missed it, natively. every name cpython raises is ascii
+    if !crate::catches::in_the_main_interpreter() {
+        if catching && let Ok(event) = name.to_str() {
+            crate::catches::raised_in_a_subinterpreter(event);
+        }
         return 0;
     }
 
@@ -392,15 +398,10 @@ unsafe extern "C" fn saw(
         }
         // after the report rather than before, so a catchpoint on a
         // process-making event holds a program whose child has already been
-        // said — the engine learns of it whatever the user does at the stop
-        if catching
-            && let Ok(event) = name.to_str()
-            && let Err(error) = crate::catches::saw(python, event, arguments.as_ref())
-        {
-            // raised into the audited call, as an error in a monitoring
-            // callback is raised into the line — see `catches::saw`
-            error.restore(python);
-            return -1;
+        // said — the engine learns of it whatever the user does at the stop.
+        // nothing it does fails into the audited call: see `catches::saw`
+        if catching && let Ok(event) = name.to_str() {
+            crate::catches::saw(python, event, arguments.as_ref());
         }
         0
     })

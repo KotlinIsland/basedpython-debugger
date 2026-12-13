@@ -167,6 +167,55 @@ pub(crate) fn begin(python: Python<'_>, stop: u64) -> Stopped<'_> {
     }
 }
 
+/// a code object's `co_filename`, as text
+///
+/// a `co_filename` is a `str`, and one decoded from a path that is not utf-8
+/// holds lone surrogates — `surrogateescape` puts them there — which neither
+/// utf-8 nor json can carry. such a name is written the way cpython's own
+/// traceback writes it to a stream that cannot hold it, with
+/// `backslashreplace`: `caf\udce9.py`. reading it as utf-8 failed, and that
+/// failure, raised out of a callback or the audit hook, was the program's
+/// `exec` or `open` failing because bpd could not spell a file name
+///
+/// `str.encode` unbound, rather than the method on the value: a `str`
+/// subclass is free to make `encode` its own code
+pub(crate) fn filename(code: &Bound<'_, PyAny>) -> PyResult<String> {
+    let name = code.getattr("co_filename")?;
+    let name = name.cast::<PyString>()?;
+    if let Ok(text) = name.to_str() {
+        return Ok(text.to_string());
+    }
+    let python = name.py();
+    let encoded = python.get_type::<PyString>().getattr("encode")?.call1((
+        name,
+        "utf-8",
+        "backslashreplace",
+    ))?;
+    let bytes = encoded.cast::<pyo3::types::PyBytes>()?.as_bytes().to_vec();
+    Ok(String::from_utf8(bytes)
+        .expect("`backslashreplace` writes what utf-8 cannot hold as ascii escapes"))
+}
+
+/// the innermost python frame of this thread, or `None` when it has none
+///
+/// read through `PyEval_GetFrame` rather than `sys._getframe`, which raises an
+/// audit event of its own — from inside the audit hook, one more for the hook
+/// to decide — and which raises `ValueError` on a thread with no frame rather
+/// than saying so: a thread started on a builtin, held at a catch, has none
+pub(crate) fn innermost(python: Python<'_>) -> Option<Bound<'_, PyAny>> {
+    // SAFETY: called with the GIL held, on the thread whose frame it is. the
+    // frame is a borrowed reference owned by the thread's frame chain, which
+    // outlives this call, and `from_borrowed_ptr_or_opt` takes a reference of
+    // its own. null — no python frame — is the `None`
+    #[expect(
+        unsafe_code,
+        reason = "reading the frame without raising `sys._getframe` is a raw call"
+    )]
+    unsafe {
+        Bound::from_borrowed_ptr_or_opt(python, pyo3::ffi::PyEval_GetFrame().cast())
+    }
+}
+
 /// whether a frame is the one the agent entered the program from
 /// the code object of the `-c` command the interpreter was entered through
 ///
@@ -318,7 +367,7 @@ pub(crate) fn holding(python: Python<'_>) -> PyResult<Vec<Holding>> {
 
     for frame in walk(python)? {
         let code = frame.getattr("f_code")?;
-        let file: String = code.getattr("co_filename")?.extract()?;
+        let file: String = filename(&code)?;
         if !IMPORT_MACHINERY.contains(&file.as_str()) {
             continue;
         }
@@ -1187,7 +1236,7 @@ impl<'py> Stopped<'py> {
         unwound.push(frame.clone());
 
         let caller_code = caller.getattr("f_code")?;
-        let file: String = caller_code.getattr("co_filename")?.extract()?;
+        let file: String = filename(&caller_code)?;
         Ok(Restart::Retrying {
             retrying: Retrying {
                 frame: describe_where(frame)?,
@@ -1800,7 +1849,7 @@ fn blocked(in_place: Option<bpd_core::Unresettable>, reason: Unrestartable) -> B
 /// has never heard of it. a frame of anything else is reported as itself, and
 /// the line means what it says
 fn translate(code: &Bound<'_, PyAny>, line: u32) -> PyResult<Result<u32, bpd_core::Unmapped>> {
-    let file: String = code.getattr("co_filename")?.extract()?;
+    let file: String = filename(code)?;
     Ok(sources::to_generated(&file, line).unwrap_or(Ok(line)))
 }
 
@@ -2072,7 +2121,8 @@ fn stack_of(python: Python<'_>) -> PyResult<Vec<Slot<'_>>> {
 /// entered from — see [`is_entry`]
 fn walk(python: Python<'_>) -> PyResult<Vec<Bound<'_, PyAny>>> {
     let mut frames = Vec::new();
-    let mut current = Some(events::current_frame(python)?);
+    // `None` on a thread with no python frame at all, whose stack is empty
+    let mut current = innermost(python);
 
     while let Some(frame) = current {
         if is_entry(&frame)? {
@@ -2202,7 +2252,7 @@ fn describe(slot: &Slot<'_>, id: FrameId, restartable: bool) -> PyResult<Frame> 
             // the `_by_runner.py` shim `by run` starts — comes back untouched,
             // because dressing one as basedpython would be inventing a source
             // file for it
-            let at = sources::locate(code.getattr("co_filename")?.extract()?, line_now(frame)?);
+            let at = sources::locate(filename(&code)?, line_now(frame)?);
             Ok(Frame {
                 id,
                 file: at.file,
@@ -2248,7 +2298,7 @@ fn describe(slot: &Slot<'_>, id: FrameId, restartable: bool) -> PyResult<Frame> 
 /// `after_in_child`, where there is no event to have been handed a location by,
 /// and the frame chain of the `os.fork()` caller is what says where it is
 pub(crate) fn file_and_line(frame: &Bound<'_, PyAny>) -> PyResult<(String, u32)> {
-    let file = frame.getattr("f_code")?.getattr("co_filename")?.extract()?;
+    let file = filename(&frame.getattr("f_code")?)?;
     let line = line_now(frame)?;
     let at = sources::locate(file, line);
     Ok((at.file, at.line))
@@ -2264,7 +2314,7 @@ pub(crate) fn describe_where(frame: &Bound<'_, PyAny>) -> PyResult<Where> {
     // a `Where` is a sample of a thread bpd is not holding, and there is no
     // frame id on it to ask anything more about. it is the same location a
     // frame of the same code would report, which is what the rule asks for
-    let at = sources::locate(code.getattr("co_filename")?.extract()?, line_now(frame)?);
+    let at = sources::locate(filename(&code)?, line_now(frame)?);
     Ok(Where {
         file: at.file,
         line: at.line,

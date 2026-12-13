@@ -944,6 +944,14 @@ pub fn blind_to(blindspot: &bpd_core::Blindspot) -> serde_json::Value {
     })
 }
 
+/// a catch bpd did not stop for: the core's shape, with its sentence beside it
+pub fn missed(missed: &bpd_core::Missed) -> serde_json::Value {
+    let mut rendered = serde_json::to_value(missed)
+        .expect("a missed catch is built from types whose serde is derived");
+    rendered["says"] = missed.to_string().into();
+    rendered
+}
+
 /// one logpoint record
 ///
 /// a catchpoint's names itself as one, with the event it caught, rather than
@@ -957,6 +965,10 @@ pub fn logged(record: &LogRecord) -> serde_json::Value {
         "hit": record.hit,
         "message": record.message,
     });
+    if record.file.is_none() {
+        // `null` beside the sentence that says why, as a frame's is
+        rendered["at"] = bpd_core::caught_at(None, None).into();
+    }
     match &record.caught {
         Some(event) => {
             rendered["catchpoint"] = record.breakpoint.into();

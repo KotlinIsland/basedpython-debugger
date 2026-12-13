@@ -428,6 +428,9 @@ pub enum Told {
     /// the ui runtime wrote a trace record while a client watched — [`Reporting::recomposed`]
     Recomposed,
 
+    /// a catchpoint matched an event bpd did not stop for — [`Reporting::missed`]
+    Missed,
+
     /// a thread stopped — [`Running::Stopped`]
     Stopped,
 
@@ -446,13 +449,14 @@ pub enum Told {
 
 impl Told {
     /// every one of them, for a test that has to cover all of them
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Logged,
         Self::Pausing,
         Self::Spawned,
         Self::BlindSpot,
         Self::Attached,
         Self::Recomposed,
+        Self::Missed,
         Self::Stopped,
         Self::Exited,
         Self::Finishing,
@@ -469,6 +473,7 @@ impl Told {
             Self::BlindSpot => "a way of starting a child this interpreter hides",
             Self::Attached => "a debugged fork joining as a session of its own",
             Self::Recomposed => "a trace record the ui runtime wrote while watched",
+            Self::Missed => "a catchpoint that matched an event bpd did not stop for",
             Self::Stopped => "a thread stopping",
             Self::Exited => "the program exiting",
             Self::Finishing => "the program ending with threads still held",
@@ -488,7 +493,8 @@ impl Told {
             | Self::Spawned
             | Self::BlindSpot
             | Self::Attached
-            | Self::Recomposed => true,
+            | Self::Recomposed
+            | Self::Missed => true,
             Self::Stopped | Self::Exited | Self::Finishing | Self::Ended | Self::StillRunning => {
                 false
             }
@@ -610,6 +616,9 @@ pub mod mark {
     /// turns up whichever way it is carried: in the record as data, and in the
     /// sentence the record renders to
     pub const RECOMPOSED: &str = "WhyDidThisRerender";
+
+    /// the event the missed catch [`super::say`] makes names
+    pub const MISSED: &str = "myapp.charged_elsewhere";
 }
 
 /// what a report is called, worked out by being handed one
@@ -658,6 +667,10 @@ impl Reporting for Naming {
         // front end with no data channel shows, and the name is in both
         self.heard
             .push((Told::Recomposed, recomposed.record.to_string()));
+    }
+
+    fn missed(&mut self, missed: crate::Missed) {
+        self.heard.push((Told::Missed, missed.to_string()));
     }
 }
 
@@ -717,8 +730,8 @@ fn recomposed() -> TraceRecord {
 pub fn say(to: &mut dyn Reporting) {
     to.logged(LogRecord {
         breakpoint: 1,
-        file: "/tmp/fake.py".to_string(),
-        line: 3,
+        file: Some("/tmp/fake.py".to_string()),
+        line: Some(3),
         thread: mark::RUNNING,
         hit: 1,
         message: mark::LOGGED.to_string(),
@@ -747,6 +760,11 @@ pub fn say(to: &mut dyn Reporting) {
     to.recomposed(Recomposed {
         record: recomposed(),
         dropped_before: 3,
+    });
+    to.missed(crate::Missed::InASubinterpreter {
+        catchpoints: vec![1],
+        event: mark::MISSED.to_string(),
+        interpreter: 2,
     });
 }
 

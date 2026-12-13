@@ -60,6 +60,8 @@ struct Aside {
     joined: Vec<SessionId>,
     /// the trace records the ui runtime wrote while it was
     recomposed: Vec<Recomposed>,
+    /// the catches the agent did not stop for while it was
+    missed: Vec<bpd_core::Missed>,
 }
 
 impl Aside {
@@ -69,6 +71,7 @@ impl Aside {
             blind: Vec::new(),
             joined: Vec::new(),
             recomposed: Vec::new(),
+            missed: Vec::new(),
         }
     }
 }
@@ -105,6 +108,13 @@ impl Reporting for Aside {
     /// reading a gap in the stream as a ui that stood still
     fn recomposed(&mut self, recomposed: Recomposed) {
         self.recomposed.push(recomposed);
+    }
+
+    /// collected rather than dropped: a catch the agent did not stop for is a
+    /// fact about the program, and the script that was running is not who it
+    /// was for
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        self.missed.push(missed);
     }
 }
 
@@ -201,6 +211,9 @@ struct Attached {
     /// client watching the stream reads a missing record as a scope that did
     /// not run
     pending_recomposed: Vec<Recomposed>,
+    /// catches the agent did not stop for, said while the engine was waiting
+    /// for an answer — kept for the next wait, for the reason a log record is
+    pending_missed: Vec<bpd_core::Missed>,
     /// the verified source map this session's breakpoints go through
     ///
     /// `None` is the ordinary case — a program written in python has nothing to
@@ -785,6 +798,7 @@ impl Debuggee {
         self.attached[at]
             .pending_recomposed
             .extend(aside.recomposed);
+        self.attached[at].pending_missed.extend(aside.missed);
         answer
     }
 
@@ -1490,6 +1504,9 @@ impl Debuggee {
         for recomposed in self.attached[at].pending_recomposed.drain(..) {
             reporting.recomposed(recomposed);
         }
+        for missed in self.attached[at].pending_missed.drain(..) {
+            reporting.missed(missed);
+        }
         let mut rebound = std::mem::take(&mut self.attached[at].pending_rebinds);
 
         let started = Instant::now();
@@ -1557,6 +1574,7 @@ impl Debuggee {
                 // and the message that says a silence about one has stopped
                 // being evidence
                 Some(FromAgent::BlindTo { blindspot }) => reporting.blind_to(blindspot),
+                Some(FromAgent::Missed { missed }) => reporting.missed(missed),
                 // the ui runtime wrote a record and a client is watching. it
                 // is already appended — the agent reads it off the runtime's
                 // own announcement, after the fact — so this is news
@@ -1627,6 +1645,7 @@ impl Attached {
             pending_blind: Vec::new(),
             pending_joined: Vec::new(),
             pending_recomposed: Vec::new(),
+            pending_missed: Vec::new(),
             map: None,
             mapped: false,
             snapshots: Vec::new(),
@@ -1731,6 +1750,7 @@ impl Attached {
         self.pending_blind.extend(aside.blind);
         self.pending_joined.extend(aside.joined);
         self.pending_recomposed.extend(aside.recomposed);
+        self.pending_missed.extend(aside.missed);
 
         match answer {
             FromAgent::SourcesMapped { files } if files == sent => {
@@ -1935,6 +1955,9 @@ impl Attached {
         for recomposed in self.pending_recomposed.drain(..) {
             reporting.recomposed(recomposed);
         }
+        for missed in self.pending_missed.drain(..) {
+            reporting.missed(missed);
+        }
         self.session.send(&FromEngine::Detach)?;
         loop {
             match self.session.next_event()? {
@@ -1950,6 +1973,7 @@ impl Attached {
                 Some(FromAgent::Logged { record }) => reporting.logged(record),
                 Some(FromAgent::Spawned { child }) => reporting.spawned(child),
                 Some(FromAgent::BlindTo { blindspot }) => reporting.blind_to(blindspot),
+                Some(FromAgent::Missed { missed }) => reporting.missed(missed),
                 Some(FromAgent::Recomposed {
                     record,
                     dropped_before,
@@ -2594,6 +2618,7 @@ impl Attached {
                 Some(FromAgent::Logged { record }) => self.pending_logs.push(record),
                 Some(FromAgent::Spawned { child }) => self.pending_spawns.push(child),
                 Some(FromAgent::BlindTo { blindspot }) => self.pending_blind.push(blindspot),
+                Some(FromAgent::Missed { missed }) => self.pending_missed.push(missed),
                 Some(FromAgent::Recomposed {
                     record,
                     dropped_before,

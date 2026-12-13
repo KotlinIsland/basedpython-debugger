@@ -38,7 +38,7 @@ pub(crate) fn around(
     around: u32,
 ) -> PyResult<Source> {
     let code = frame.getattr("f_code")?;
-    let file: String = code.getattr("co_filename")?.extract()?;
+    let file: String = crate::frames::filename(&code)?;
     let line: u32 = crate::frames::line_now(frame)?;
 
     if let Some(table) = crate::sources::staged_as(&file) {
@@ -246,7 +246,7 @@ pub(crate) fn proved(
     python: Python<'_>,
     code: &Bound<'_, PyAny>,
 ) -> PyResult<Result<Vec<u8>, Unverified>> {
-    let file: String = code.getattr("co_filename")?.extract()?;
+    let file: String = crate::frames::filename(code)?;
     if let Some(table) = crate::sources::staged_as(&file) {
         return Ok(staged_proof(python, code, &file, &table)?.map(|staged| staged.by));
     }
@@ -265,7 +265,7 @@ pub(crate) fn numbered(
     python: Python<'_>,
     code: &Bound<'_, PyAny>,
 ) -> PyResult<Result<Vec<u8>, Unverified>> {
-    let file: String = code.getattr("co_filename")?.extract()?;
+    let file: String = crate::frames::filename(code)?;
     if let Some(table) = crate::sources::staged_as(&file) {
         return Ok(staged_proof(python, code, &file, &table)?.map(|staged| staged.by));
     }

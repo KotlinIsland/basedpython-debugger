@@ -527,6 +527,11 @@ pub(crate) fn report_uncaught(python: Python<'_>, error: PyErr) -> PyErr {
         return error;
     }
 
+    // the print is the program's, as cpython makes it for a program it runs
+    // itself: `sys.excepthook` is raised from inside it, with only the
+    // bootstrap's frame under it
+    let printing = crate::catches::the_programs_own();
     error.print(python);
+    drop(printing);
     PySystemExit::new_err(1)
 }

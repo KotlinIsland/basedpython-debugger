@@ -192,6 +192,15 @@ pub enum FromAgent {
         blindspot: bpd_core::Blindspot,
     },
 
+    /// a catchpoint named an event the program raised, and the agent did not
+    /// stop for it
+    ///
+    /// sent from the audit hook as it happens, and never in answer to anything
+    Missed {
+        /// which catchpoints, which event, and why nothing stopped
+        missed: bpd_core::Missed,
+    },
+
     /// the stack of one held thread
     ///
     /// **only** a held thread's. a running thread's frames are moving, and a
@@ -1212,8 +1221,8 @@ mod tests {
         let sent = FromAgent::Logged {
             record: LogRecord {
                 breakpoint: 1,
-                file: "/tmp/program.py".to_string(),
-                line: 9,
+                file: Some("/tmp/program.py".to_string()),
+                line: Some(9),
                 thread: 8_482_561_408,
                 hit: 4,
                 message: "value is 4".to_string(),

@@ -441,6 +441,16 @@ pub const fn carriage_of(told: Told) -> Carried {
              or a frame, and one on `important` whenever the count is above zero",
         ),
 
+        // `important`, for the reason a blind spot is: it is about a stop that
+        // did not happen, and a client that filed it with ordinary notices
+        // would let the user read the catchpoint's silence as the event's
+        Told::Missed => Carried::Pushed(
+            "an `output` event on the `important` category, carrying the core's \
+             sentence: which catchpoints, which event, and why bpd did not stop \
+             — a subinterpreter raised it, said once per interpreter and event, \
+             or bpd failed deciding it",
+        ),
+
         Told::Stopped => Carried::Pushed(
             "a `stopped` event naming the thread and the reason, with \
              `allThreadsStopped` only when the world really was stopped",

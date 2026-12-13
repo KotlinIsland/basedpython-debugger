@@ -79,6 +79,9 @@ struct Entry {
     stop: u64,
     thread: u64,
     mailbox: Arc<Mailbox>,
+    /// whether the thread was held with no python frame on it, which a step
+    /// cannot start from
+    frameless: bool,
 }
 
 /// the last stop number handed out, so no two stops share one
@@ -178,10 +181,15 @@ pub(crate) fn enter(
     // the thread holding it is looked up. what it buys is that the number
     // survives a fork while the table does not
     let stop = MINTED.fetch_add(1, Ordering::Relaxed) + 1;
+    let frameless = matches!(
+        reason,
+        StopReason::Caught { file: None, .. } | StopReason::CatchFailed { file: None, .. }
+    );
     registry().held.push(Entry {
         stop,
         thread,
         mailbox: Arc::clone(&mailbox),
+        frameless,
     });
 
     attach::send(&FromAgent::Stopped {
@@ -373,6 +381,16 @@ fn step(stop: u64, kind: StepKind, target: Option<u32>) {
         });
         return;
     };
+    // refused here, while the thread is still held, rather than after it was
+    // let go and found nothing to arm the step on
+    if registry.held[index].frameless {
+        let thread = registry.held[index].thread;
+        drop(registry);
+        attach::send(&FromAgent::Refused {
+            reason: Refusal::NoFrameToStepFrom { stop, thread },
+        });
+        return;
+    }
 
     let entry = registry.held.remove(index);
     drop(registry);

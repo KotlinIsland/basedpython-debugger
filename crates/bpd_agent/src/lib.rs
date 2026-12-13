@@ -22,6 +22,7 @@ mod cells;
 #[cfg(unix)]
 mod children;
 mod code;
+mod compiled;
 mod conditions;
 mod events;
 mod exceptions;
@@ -53,6 +54,7 @@ mod source;
 mod sources;
 mod spawns;
 mod staged;
+mod stdlib;
 mod steps;
 mod stops;
 mod storage;
@@ -417,6 +419,7 @@ fn claim(python: Python<'_>) -> PyResult<()> {
 /// native call per code object, once, and it is the only way to see the ones
 /// `exec` builds while the program runs
 fn arm(python: Python<'_>) -> PyResult<()> {
+    compiled::remember(python)?;
     let monitoring = monitoring(python)?;
     events::install(
         python,
@@ -611,7 +614,7 @@ fn on_line<'py>(
     // line the generated one came from. `line` itself stays the generated line
     // everywhere it decides anything: it is what the breakpoint table is keyed
     // by and what the interpreter offered
-    let at = sources::locate(code.getattr("co_filename")?.extract()?, line);
+    let at = sources::locate(frames::filename(code)?, line);
     let (file, reported) = (at.file, at.line);
     let thread = events::thread_ident(python)?;
 
@@ -760,7 +763,7 @@ fn on_instruction<'py>(
     let line: u32 = events::current_frame(python)?
         .getattr("f_lineno")?
         .extract()?;
-    let at = sources::locate(code.getattr("co_filename")?.extract()?, line);
+    let at = sources::locate(frames::filename(code)?, line);
     let thread = events::thread_ident(python)?;
     session::stop(
         python,
@@ -907,8 +910,8 @@ fn fire_the_breakpoints(
     };
 
     let at = conditions::Location {
-        file,
-        line: reported,
+        file: Some(file),
+        line: Some(reported),
         thread,
     };
     // held across every expression of every breakpoint on this line, so a
@@ -959,8 +962,8 @@ fn rendering_a_template_node(python: Python<'_>) -> PyResult<()> {
 
     let thread = events::thread_ident(python)?;
     let at = conditions::Location {
-        file: &hit.file,
-        line: hit.line,
+        file: Some(&hit.file),
+        line: Some(hit.line),
         thread,
     };
 
@@ -1296,7 +1299,7 @@ fn uncaught(
 /// where a running frame is, as a client should be told it
 fn at_of(code: &Bound<'_, PyAny>, frame: &Bound<'_, PyAny>) -> PyResult<sources::Reported> {
     Ok(sources::locate(
-        code.getattr("co_filename")?.extract()?,
+        frames::filename(code)?,
         frames::line_now(frame)?,
     ))
 }

@@ -37,7 +37,7 @@ pub(crate) fn of(
     frame: &Bound<'_, PyAny>,
 ) -> PyResult<Result<Vec<StepInTarget>, Unverified>> {
     let code = frame.getattr("f_code")?;
-    let file: String = code.getattr("co_filename")?.extract()?;
+    let file: String = crate::frames::filename(&code)?;
     let lasti: u32 = frame
         .getattr("f_lasti")?
         .extract::<i64>()?
@@ -50,7 +50,7 @@ pub(crate) fn of(
         return Ok(Ok(Vec::new()));
     }
 
-    let dis = python.import("dis")?;
+    let dis = crate::stdlib::dis(python)?;
     let mut calls = Vec::new();
     for instruction in dis.call_method1("get_instructions", (&code,))?.try_iter()? {
         let instruction = instruction?;
@@ -120,7 +120,7 @@ struct Spanned {
 /// every call of `code`, with the text of `source` its position spans
 fn spans(code: &Bound<'_, PyAny>, source: &[u8]) -> PyResult<Vec<Spanned>> {
     let lines: Vec<&[u8]> = source.split(|byte| *byte == b'\n').collect();
-    let dis = code.py().import("dis")?;
+    let dis = crate::stdlib::dis(code.py())?;
     let mut spanned = Vec::new();
     for instruction in dis.call_method1("get_instructions", (code,))?.try_iter()? {
         let instruction = instruction?;

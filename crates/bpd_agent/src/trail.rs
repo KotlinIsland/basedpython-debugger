@@ -421,7 +421,7 @@ pub(crate) fn taken(python: Python<'_>) -> PyResult<bpd_core::Trail> {
             Some(held) => {
                 let code = held.code.bind(python);
                 (
-                    code.getattr("co_filename")?.extract()?,
+                    crate::frames::filename(code)?,
                     code.getattr("co_qualname")?.extract()?,
                 )
             }
