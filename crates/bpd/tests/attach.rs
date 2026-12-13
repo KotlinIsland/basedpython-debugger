@@ -784,3 +784,46 @@ fn a_program_with_subinterpreters_is_attached_to_in_its_main_interpreter() {
     target.until("done", Duration::from_mins(1));
     assert!(target.ended().success());
 }
+
+/// a program that forbids debugger scripts the way PEP 768 says one can, with
+/// an audit hook refusing `cpython.remote_debugger_script`
+#[cfg(unix)]
+const FORBIDS_DEBUGGERS: &str = r#"import sys
+
+def forbid(event, args):
+    if event == "cpython.remote_debugger_script":
+        raise RuntimeError("remote debugger scripts are not allowed here")
+
+sys.addaudithook(forbid)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_program_whose_audit_hook_forbids_debugger_scripts_is_refused_for_that() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        &format!("{FORBIDS_DEBUGGERS}{LOOPING}"),
+        &[],
+        |_| {},
+    );
+    // well inside the wait for a script that started and went quiet, which is
+    // not what this is: the script never ran
+    let output = attach_within(&bpd, target.pid(), Duration::from_secs(20));
+    let (stdout, stderr) = said(&output);
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("did not run bpd's script")
+            && stderr.contains("cpython.remote_debugger_script"),
+        "the refusal says the script never ran, and the likeliest why: {stderr}"
+    );
+    assert!(target.running(), "the refusal ended the program");
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+}

@@ -64,6 +64,14 @@ use crate::Listener;
 use crate::launch::Debuggee;
 use crate::{Error, Result};
 
+/// how long the script is given, once the request is taken, to mark that it
+/// started
+///
+/// the interpreter opens and runs it in the same handling of its eval breaker
+/// that took the request, so this is the time to read and compile a few lines
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const STARTED_WITHIN: Duration = Duration::from_secs(5);
+
 /// how many interpreters the runtime's list is walked through before it is
 /// taken to be read wrongly
 ///
@@ -390,6 +398,22 @@ pub enum Refused {
         pid: u32,
         /// what the agent said, or the exception the script caught
         reason: String,
+    },
+
+    /// the interpreter took the request and the script did not start
+    #[error(
+        "pid {pid}'s interpreter took bpd's request and did not run bpd's script \
+         within {}s. a program can forbid it — an audit hook of its own that \
+         refuses `cpython.remote_debugger_script`, which cpython reports on the \
+         program's stderr — and that is what this looks like. launch the program \
+         under bpd instead",
+        within.as_secs()
+    )]
+    NotRun {
+        /// the target
+        pid: u32,
+        /// how long it was given
+        within: Duration,
     },
 
     /// the agent connected and then said nothing
@@ -957,6 +981,8 @@ struct Files {
     script: PathBuf,
     handoff: PathBuf,
     refusal: PathBuf,
+    /// made by the script as the first thing it does
+    started: PathBuf,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -985,6 +1011,7 @@ impl Files {
         let handoff = directory.path().join("handoff");
         let script = directory.path().join("attach.py");
         let refusal = directory.path().join("refused");
+        let started = directory.path().join("started");
 
         let contents = bpd_protocol::handoff::Handoff {
             endpoint: listener.endpoint()?.to_string(),
@@ -995,13 +1022,17 @@ impl Files {
         .render();
         private_file(&handoff, contents.as_bytes())?;
         private_file(&refusal, b"")?;
-        private_file(&script, script_for(agent, &handoff, &refusal).as_bytes())?;
+        private_file(
+            &script,
+            script_for(agent, &handoff, &refusal, &started).as_bytes(),
+        )?;
 
         Ok(Self {
             directory,
             script,
             handoff,
             refusal,
+            started,
         })
     }
 
@@ -1017,6 +1048,7 @@ impl Files {
         let reached_by = Instant::now() + REACHED_WITHIN;
         let mut taken = false;
         let mut answered_by = reached_by + ANSWERED_WITHIN;
+        let mut started_by = reached_by + STARTED_WITHIN;
 
         let session = loop {
             if let Some(session) = listener.arrived_with_session_token()? {
@@ -1031,6 +1063,7 @@ impl Files {
             if !taken && !target.pending(handle)? {
                 taken = true;
                 answered_by = Instant::now() + ANSWERED_WITHIN;
+                started_by = Instant::now() + STARTED_WITHIN;
             }
             let now = Instant::now();
             if !taken && now >= reached_by {
@@ -1045,6 +1078,17 @@ impl Files {
                 // about to: it is waited for like any other
                 taken = true;
                 answered_by = now + ANSWERED_WITHIN;
+                started_by = now + STARTED_WITHIN;
+            }
+            // the script marks that it started before it does anything else,
+            // and it starts the moment the request is taken: one that has not
+            // was not run at all
+            if taken && now >= started_by && !self.started.exists() {
+                return Err(Refused::NotRun {
+                    pid,
+                    within: STARTED_WITHIN,
+                }
+                .into());
             }
             if taken && now >= answered_by {
                 return Err(Refused::Silent {
@@ -1139,6 +1183,9 @@ impl Files {
 /// `sys.modules` — from an earlier attach — is used only if it is that same
 /// file, because an extension module cannot be loaded twice into one process
 ///
+/// its first act is to make the `started` file, which is how bpd tells a
+/// script that ran and went quiet from one the interpreter never ran
+///
 /// it does nothing when the handoff is gone: bpd took the request back, or
 /// ended, and a script that ran anyway is the interpreter taking the request in
 /// the moment bpd did — see [`Target::withdraw`]
@@ -1156,12 +1203,16 @@ impl Files {
 /// `_thread.interrupt_main()` nor `signal.raise_signal(SIGINT)` in a script
 /// `sys.remote_exec` ran reached the program. the attach is refused naming it
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
+fn script_for(agent: &Path, handoff: &Path, refusal: &Path, started: &Path) -> String {
     let literal = |path: &Path| python_string(&path.display().to_string());
     format!(
         "def _bpd_attach():\n\
         \x20   import os, sys\n\
         \x20   if not os.path.exists({handoff}):\n\
+        \x20       return\n\
+        \x20   try:\n\
+        \x20       open({started}, \"w\").close()\n\
+        \x20   except OSError:\n\
         \x20       return\n\
         \x20   try:\n\
         \x20       path = {agent}\n\
@@ -1190,6 +1241,7 @@ fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
         agent = literal(agent),
         handoff = literal(handoff),
         refusal = literal(refusal),
+        started = literal(started),
     )
 }
 
