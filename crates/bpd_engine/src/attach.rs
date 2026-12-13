@@ -386,6 +386,20 @@ pub enum Refused {
         reason: String,
     },
 
+    /// the agent connected and then said nothing
+    #[error(
+        "pid {pid}'s agent connected to bpd and said neither that it was attached \
+         nor why not within {}s. bpd hung up, and the agent gives the program back \
+         once it sees that",
+        within.as_secs()
+    )]
+    Unfinished {
+        /// the target
+        pid: u32,
+        /// how long it was given
+        within: Duration,
+    },
+
     /// the script started and said nothing in time
     #[error(
         "pid {pid} started bpd's attach script and neither connected nor said \
@@ -871,8 +885,16 @@ impl Files {
             std::thread::sleep(crate::ATTACH_POLL);
         };
 
-        // the agent's first word is that it is attached, or why it is not
+        // the agent's first word is that it is attached, or why it is not. it
+        // is bounded like everything else here: an attach always answers
         let mut session = session;
+        if !session.readable_by(Instant::now() + ANSWERED_WITHIN)? {
+            return Err(Refused::Unfinished {
+                pid,
+                within: ANSWERED_WITHIN,
+            }
+            .into());
+        }
         match session.next_event()? {
             Some(FromAgent::AttachedRunning) => {
                 // the agent deleted the handoff before it connected and the
@@ -892,13 +914,31 @@ impl Files {
                 event: format!("{other:?}"),
                 expected: "word that the agent is attached",
             }),
-            None => Err(Refused::InTarget {
-                pid,
-                reason: self.refused()?.unwrap_or_else(|| {
-                    "it connected and then hung up without saying why".to_owned()
-                }),
+            // the agent hangs up when what it does after connecting fails, and
+            // the script writes why the moment the agent has returned — after
+            // the hang up, so it is waited for here
+            None => {
+                let by = Instant::now() + ANSWERED_WITHIN;
+                loop {
+                    if let Some(reason) = self.refused()? {
+                        return Err(Refused::InTarget { pid, reason }.into());
+                    }
+                    if !handle.alive() {
+                        return Err(Refused::Exited { pid }.into());
+                    }
+                    if Instant::now() >= by {
+                        return Err(Refused::InTarget {
+                            pid,
+                            reason: format!(
+                                "it connected, hung up, and wrote no reason within {}s",
+                                ANSWERED_WITHIN.as_secs()
+                            ),
+                        }
+                        .into());
+                    }
+                    std::thread::sleep(crate::ATTACH_POLL);
+                }
             }
-            .into()),
         }
     }
 

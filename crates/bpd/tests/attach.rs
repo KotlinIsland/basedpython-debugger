@@ -488,3 +488,108 @@ fn on_windows_attaching_is_refused_as_not_built_naming_the_platforms_it_is() {
         "{stdout}{stderr}"
     );
 }
+
+/// attach, and fail the test rather than hang it when bpd does not answer
+#[cfg(unix)]
+fn attach_within(bpd: &Path, pid: u32, patience: Duration) -> Output {
+    let mut child = Command::new(bpd)
+        .args(["attach", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary was built by the same cargo invocation as this test");
+    let deadline = std::time::Instant::now() + patience;
+    while child
+        .try_wait()
+        .expect("the attach is a child of this test")
+        .is_none()
+    {
+        if std::time::Instant::now() >= deadline {
+            drop(child.kill());
+            let output = child.wait_with_output().expect("the attach was killed");
+            let (stdout, stderr) = said(&output);
+            panic!(
+                "`bpd attach` did not answer within {patience:?}, having said\n{stdout}{stderr}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().expect("the attach has ended")
+}
+
+/// a program that refuses new audit hooks while `refuse` exists, as a
+/// hardened one does, with the exception the file names, and its own stderr in
+/// a file the test can read
+///
+/// two exceptions because cpython treats them differently: one derived from
+/// `RuntimeError` is cleared and the hook silently not added, and any other is
+/// raised to whoever added it
+#[cfg(unix)]
+const REFUSES_HOOKS: &str = r#"import os, sys
+errors = open("stderr.txt", "w")
+os.dup2(errors.fileno(), 2)
+
+def guard(event, args):
+    if event == "sys.addaudithook" and os.path.exists("refuse"):
+        kind = {"value": ValueError, "runtime": RuntimeError}[open("refuse").read()]
+        raise kind("this program takes no new audit hooks")
+
+sys.addaudithook(guard)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_failure_after_the_agent_connected_is_answered_with_its_cause_and_leaves_nothing_behind() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        &format!("{REFUSES_HOOKS}{LOOPING}"),
+        &[],
+        |_| {},
+    );
+
+    // the agent connects and arms before it adds the audit hook that watches
+    // for children, so this is a failure the engine hears of after the
+    // connection is made, where it used to wait for ever. and the hook cpython
+    // drops without a word is found missing rather than believed added
+    for (kind, says) in [
+        ("value", "this program takes no new audit hooks"),
+        ("runtime", "an audit hook of the program's refused it"),
+    ] {
+        std::fs::write(directory.path().join("refuse"), kind).expect("the marker can be written");
+        let output = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+        let (stdout, stderr) = said(&output);
+        assert!(!output.status.success(), "{kind}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("bpd's agent could not start in pid") && stderr.contains(says),
+            "{kind}: the attach says what stopped it: {stderr}"
+        );
+        assert!(target.running(), "{kind}: the refusal ended the program");
+    }
+
+    // everything taken back, the tool id included: nothing is held by a
+    // session that never began
+    std::fs::remove_file(directory.path().join("refuse")).expect("the marker is there");
+    let again = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+    let (stdout, stderr) = said(&again);
+    assert!(
+        again.status.success() && stdout.contains("detached, and pid"),
+        "the attach after it is not refused: {stdout}{stderr}"
+    );
+
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+    let printed = std::fs::read_to_string(directory.path().join("stderr.txt"))
+        .expect("the program wrote its stderr there");
+    assert!(
+        printed.is_empty(),
+        "bpd said nothing on the program's stderr, and it said {printed:?}"
+    );
+}

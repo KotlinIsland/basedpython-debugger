@@ -69,13 +69,35 @@ pub(crate) fn arrive(python: Python<'_>, path: &str) -> PyResult<()> {
     .map_err(PyRuntimeError::new_err)?;
 
     crate::claim(python)?;
-    if let Err(error) = open(python, &handoff) {
-        return Err(match give_back(python) {
+    // a panic is a bug in bpd, and one here would skip everything below and
+    // leave the tool id held, the engine waiting and the session open. it is
+    // a failure of the attach like any other, said by the refusal it becomes
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(python, &handoff)))
+        .unwrap_or_else(|panic| {
+            let said = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic with no message");
+            Err(PyRuntimeError::new_err(format!(
+                "bpd's agent panicked while attaching, which is a bug in bpd: {said}"
+            )))
+        });
+    if let Err(error) = opened {
+        let error = match give_back(python) {
             Ok(()) => error,
             Err(undo) => PyRuntimeError::new_err(format!(
                 "{error}, and taking back what was armed failed too: {undo}"
             )),
-        });
+        };
+        // the connection is closed here, before the script writes why, so the
+        // engine — which has stopped reading the refusal file once the agent
+        // connected — sees the end of the stream and goes back to it. and a
+        // session that never began is not one the engine going away gives
+        // back a second time: closing it marks it finished, so its reader
+        // returns rather than freeing a tool id that is free already
+        attach::hang_up_detached();
+        return Err(error);
     }
     Ok(())
 }

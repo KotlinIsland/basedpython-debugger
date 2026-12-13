@@ -220,14 +220,15 @@ include!(concat!(env!("OUT_DIR"), "/audit_hook.rs"));
 pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     // a program bpd attached to again already has the hook: cpython cannot
     // take one off, and a second would report every child twice
-    if HOOKED.swap(true, Ordering::SeqCst) {
+    //
+    // set once the hook is known to be on, and not before: an attach whose
+    // hook was refused is taken back, and the next one has to try again
+    if HOOKED.load(Ordering::SeqCst) {
         return Ok(());
     }
     let sys = PyModule::import(python, "sys")?;
     let executable: String = sys.getattr("executable")?.extract()?;
-    INTERPRETER
-        .set(resolve(&executable))
-        .unwrap_or_else(|_| unreachable!("the agent installs the audit hook once"));
+    INTERPRETER.get_or_init(|| resolve(&executable));
     ATTACHED.store(std::process::id(), Ordering::Relaxed);
 
     let version = sys.getattr("version_info")?;
@@ -241,15 +242,41 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     #[expect(unsafe_code, reason = "see the extern block above")]
     let added = unsafe { PySys_AddAuditHook(saw, std::ptr::null_mut()) };
     if added != 0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "cpython refused the audit hook bpd watches child processes with. \
-             without it bpd cannot tell that the program started another \
-             process, and a session pointed at a supervisor would look like a \
-             breakpoint that never binds",
-        ));
+        let raised = PyErr::take(python).map_or_else(String::new, |error| {
+            format!(" — {}", crate::conditions::capture(python, &error))
+        });
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "cpython refused the audit hook bpd watches child processes \
+             with{raised}. {WITHOUT_IT}"
+        )));
     }
+    // a hook of the program's that refuses `sys.addaudithook` with a
+    // `RuntimeError` is not reported: `PySys_AddAuditHook` clears it and
+    // returns 0 without adding anything. so the hook is asked to see an event
+    // of bpd's own, and is believed on only if it did
+    SEEN_OURS.store(false, Ordering::SeqCst);
+    sys.call_method1("audit", (OURS.to_str().expect("the event name is ascii"),))?;
+    if !SEEN_OURS.load(Ordering::SeqCst) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "cpython did not add the audit hook bpd watches child processes \
+             with: an audit hook of the program's refused it with a \
+             `RuntimeError`, which cpython drops without saying. {WITHOUT_IT}"
+        )));
+    }
+    HOOKED.store(true, Ordering::SeqCst);
     Ok(())
 }
+
+/// what is lost when the audit hook is not on
+const WITHOUT_IT: &str = "without it bpd cannot tell that the program started another \
+                          process, and a session pointed at a supervisor would look like a \
+                          breakpoint that never binds";
+
+/// the event bpd raises to find out whether its hook is on
+const OURS: &CStr = c"bpd.audit_hook_installed";
+
+/// whether the hook has seen [`OURS`] since it was last raised
+static SEEN_OURS: AtomicBool = AtomicBool::new(false);
 
 /// take the watch list for this interpreter, and the blind spot that comes with
 /// it
@@ -266,9 +293,10 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
 fn watch_what_this_interpreter_raises(major: u8, minor: u8) {
     let before_314 = (major, minor) < (3, 14);
 
-    WATCHED
-        .set(bpd_core::audit::watched(major, minor))
-        .unwrap_or_else(|_| unreachable!("the agent installs the audit hook once"));
+    // set by the first attempt to install the hook and found set by the next
+    // one, when the first was refused and taken back: both are this process's
+    // interpreter, so the value is the same
+    WATCHED.get_or_init(|| bpd_core::audit::watched(major, minor));
 
     // windows reaches a `multiprocessing` spawn child through
     // `_winapi.CreateProcess`, which has been an audit event since 3.8 — so the
@@ -281,9 +309,7 @@ fn watch_what_this_interpreter_raises(major: u8, minor: u8) {
             interpreter: format!("{major}.{minor}"),
         })
     };
-    OF_THIS_INTERPRETER
-        .set(here.clone())
-        .unwrap_or_else(|_| unreachable!("the agent installs the audit hook once"));
+    OF_THIS_INTERPRETER.get_or_init(|| here.clone());
     *lock() = here;
 }
 
@@ -358,6 +384,10 @@ unsafe extern "C" fn saw(
 ) -> c_int {
     // SAFETY: cpython passes a nul-terminated static string for every event
     let name = unsafe { CStr::from_ptr(event) };
+    if name == OURS {
+        SEEN_OURS.store(true, Ordering::SeqCst);
+        return 0;
+    }
     let watched = WATCHED
         .get()
         .unwrap_or_else(|| unreachable!("the hook is not installed before `install` ran"))

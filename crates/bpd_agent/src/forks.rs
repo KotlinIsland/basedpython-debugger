@@ -172,7 +172,10 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     // a program bpd attached to again already has them: `os.register_at_fork`
     // has no way to take one off, and a second set would give the session up
     // twice in every child
-    if REGISTERED.swap(true, Ordering::SeqCst) {
+    //
+    // marked once they are registered, and not before: an attach that failed
+    // before they were is taken back, and the next one registers them
+    if REGISTERED.load(Ordering::SeqCst) {
         return Ok(());
     }
     let arguments = PyDict::new(python);
@@ -187,6 +190,7 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     // variables back out of `os.environ` — so this adds nothing to the
     // debuggee's `sys.modules`
     PyModule::import(python, "os")?.call_method("register_at_fork", (), Some(&arguments))?;
+    REGISTERED.store(true, Ordering::SeqCst);
     Ok(())
 }
 
