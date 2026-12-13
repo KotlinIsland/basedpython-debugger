@@ -145,15 +145,64 @@ stack marking — so the stack offers the frame and the retry is abandoned with
 cpython's words, and the handler then runs as written. a different exception is
 held rather than discarded because the retry was asked for against the one in
 flight then, and discarding one nobody has seen would be deciding about it for
-them. the last three have no test that reaches them, and the argument for each
-is the same as a rewind's: the handler walk and the direct-call check exclude
-them, and they are kept because the argument rests on measurements of cpython
-rather than on promises it makes
+them. `caught` and `another_exception` are each reached by a test with an
+ordinary program. the last three are not reached by any program, and why is
+specific to each:
 
-the known gap is the rewind's too: a breakpoint, an exception stop, a pause or a
-stopped world holding the thread while the exception propagates takes the retry
-off, and neither stop arrives. a `finally` with a breakpoint in a frame the
-exception passes through is the ordinary way to meet it
+- **`handler_elsewhere`.** once the exception has left the retried frame, the
+    caller is suspended at nothing: cpython jumps it straight to the handler, and
+    every instruction from there to the one the walk predicts is from the list the
+    walk allows — `PUSH_EXC_INFO`, stack shuffles, loads of a local or a constant
+    — none of which runs code, jumps or ends a line. so the first instruction of
+    the caller that can deliver a `LINE` is the predicted one, and a line event
+    anywhere else would mean an instruction ran that the walk did not read. the
+    check is there for the walk being wrong about a shape, which is bpd's defect
+    rather than the program's, and its sentence asks for the shape
+- **`caller_left`.** a retry is offered only when a handler covers the call and
+    reaches a line before running anything, so the exception arriving in the
+    caller is followed by that line event. leaving the caller without one would
+    need cpython to skip a line event its own line table and handler say it
+    delivers
+- **`landed_elsewhere`**, for the reason a rewind's is unreachable. cpython
+    moves a frame only to a place whose operand stack is no deeper than where it
+    is — measured: out of a `with` works, back into one answers `incompatible
+    stacks` — and a line event is at a block boundary, so a range that starts
+    in the middle of an expression is never chosen. what is left is the copies
+    cpython makes of a `finally` body, and those are refused up front as
+    `CopiedLine`
+
+they are kept because each argument rests on measurements of cpython rather than
+on promises it makes
+
+### something else holding the thread on the way
+
+the frames an exception leaves run their own cleanup, which is program code,
+and a breakpoint in a `finally` is ordinary. so is an exception stop raised
+from one, or a pause. any of them holds the thread before the exception has
+reached the caller, and the retry cannot outlive the hold: at that stop the
+client may step, jump or ask for another restart, and a retry left armed under
+any of them would be carried out against a program it no longer describes. so it
+is taken off there — and **the stop that took it off says so**, in
+`taken_off` on the stop: which restart, the stop that arranged it, and what the
+program does instead, which for a retry is that the exception goes on
+propagating and the caller's handler runs as written
+
+DAP has no field on `stopped` for it, so it is a console line sent before the
+`stopped` event — `stop 7: the retry of`flaky`arranged at stop 5 was taken
+off, …` — so that a client reading the stack on that event has already been
+told. MCP carries it on the stop as `taken_off`, with the same sentence as its
+`note`. both come from `bpd_core::TakenOff`
+
+a **stopped world** is the one hold that does not take it off. parking is not
+a stop of the parked thread's: nothing is asked of a parked thread, and it goes
+on from the same line when the world is let go, so a retry it was carrying out
+is still true of it and is carried out then. it used to be taken off there, with
+no stop of that thread's to say so on
+
+`a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so` and
+`a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`
+are the two, and both failed before this: the first stop carried nothing, and
+the parked retry never landed
 
 ### the two things the move does besides moving, put back
 
@@ -171,7 +220,8 @@ exception passes through is the ordinary way to meet it
     frame to `None` and warns about it into the program's stderr. the line runs
     again from its start and was checked against those names as the program left
     them, so they are bound first, which keeps cpython quiet, and emptied again
-    after the move through the calibrated layout
+    after the move through the calibrated layout. the rewind makes the same move
+    and does the same — see [jumps](jumps.md#the-callers-move-and-its-unbound-locals)
 
 ### what a retry does not undo
 
@@ -258,3 +308,5 @@ nothing was added to `parity.rs` because no capability was
 | `running_a_frame_again_where_it_stands_is_refused_at_a_raise_with_cpythons_words`       | `in_place` at a raise                                           |
 | `a_stop_no_frame_can_be_moved_from_offers_no_restart_and_refuses_every_one`             | the entry stop and a step out's landing                         |
 | `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`     | the cpython behaviour the put back answers                      |
+| `a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`               | `taken_off` on the stop, and the exception goes on              |
+| `a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`          | parking leaves the retry armed                                  |

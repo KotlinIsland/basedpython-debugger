@@ -842,26 +842,79 @@ an exception leaving the caller before it reaches a line, and a third is the
 rewind landing somewhere other than the line it asked for — `Abandoned` is
 `non_exhaustive`, and this is not a closed set
 
-## and the gap that is known rather than closed
+no ordinary shape reaches a refusal there. every block shape was measured on
+3.13, 3.14 and 3.14t — a call in a `for` body, a `while` body, a `try`, a
+`try/finally`, a `with`, an `if`, a nested `for`, and each of those as the
+**last** statement of its block — and cpython accepted the rewind in all of
+them, including from a loop header back into its body
 
-**a restart cancelled by something else is not announced.** the client was told
-the restart was arranged; if a breakpoint, an exception, a pause or a stopped
-world holds the thread before the fresh frame is entered, the restart is taken
-off — it has to be, because an operation left armed keeps the interpreter from
-forgetting a single location for the rest of the run — and the client learns only
-about the stop it got
+## a restart something else holds the thread during
 
-saying so needs a report the debugger makes without being asked, which is a
-`Told` in `crates/bpd_core/src/parity.rs` and a `carriage_of` arm in both front
-ends. it is written down here rather than left for somebody to find
+the client was told the restart was arranged. if a breakpoint, an exception, a
+pause or a fork holds the thread before the restart is done, it is taken off
+there — the client may step, jump or ask for another restart at that stop, and
+an operation left armed under any of them would be carried out against a
+program it no longer describes. **the stop that took it off says so**:
+`taken_off` on `bpd_core::Stop`, naming the stop that arranged it, the frame,
+and what the program does instead, which is not the same at every point:
 
-no ordinary shape reaches either. every block shape was measured on 3.13, 3.14
-and 3.14t — a call in a `for` body, a `while` body, a `try`, a `try/finally`, a
-`with`, an `if`, a nested `for`, and each of those as the **last** statement of
-its block — and cpython accepted the rewind in all of them, including from a loop
-header back into its body. what the report exists for is that half a restart is a
-frame that returned and never came back, and a silence there would be
-indistinguishable from a restart that worked
+| how far it had got                         | `midway`        | what the program does instead                                                                |
+| ------------------------------------------ | --------------- | -------------------------------------------------------------------------------------------- |
+| a retry's exception had not been discarded | `propagating`   | the exception goes on, and the caller's handler runs as written                              |
+| the frame had been made to return          | `returned`      | the caller goes on from the call with the value the forced return loaded, and is not rewound |
+| the caller had been moved back to the call | `calling_again` | the call is made again, and runs on without the stop at its first line                       |
+| an unwind's frames above had not all left  | `unwinding`     | the frames already forced out returned what they loaded, the rest go on, nothing is reset    |
+
+DAP carries it as a console line sent **before** the `stopped` event, because
+`stopped` has no field for it and a client reading the stack on that event has to
+have been told already. MCP carries it on the stop as `taken_off`, with the
+sentence as its `note`. it is a field on the stop rather than a `Told` of its
+own, because it is a fact about why that stop's thread is not doing what it was
+told it would — and a report sent beside the stop is one a client can read in
+the wrong order
+
+what reaches the first two is ordinary. a forced return frees the frame's
+locals, so a `__del__` with a breakpoint in it holds the thread while the frame
+has returned and its caller is not yet rewound —
+`a_rewind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so`.
+for an unwind it is a `__del__` the target's own tail runs storing what the frame
+above returned —
+`an_unwind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so`
+— and not one of the forced-out frame's locals, because the unwind holds the
+frames above the target and a frame it holds keeps its locals until it is let
+go. a retry's is any `finally` — see
+[restarts at an exception stop](restarts.md#something-else-holding-the-thread-on-the-way).
+all three failed before the field existed: the stop carried nothing, and the
+client was left waiting for a `restarted` stop that was never coming
+
+`calling_again` has no test that reaches it. between the rewind and the fresh
+frame's first line the caller runs the prefix of its line, which was checked to
+be loads, and the frame runs its `RESUME` — so the only program code that can
+run there is what the interpreter's eval breaker runs at that `RESUME`: a signal
+handler, or a finaliser the garbage collector reaches. both are real and neither
+is something a test can place on one instruction
+
+a **stopped world** does not take it off. parking is not a stop of the parked
+thread's: nothing is asked of a parked thread, and it goes on from the same line
+when the world is let go, so what it was carrying out is still true of it
+
+## the caller's move, and its unbound locals
+
+the rewind moves the caller back to the call, and that move is an assignment to
+`f_lineno` like any other: cpython binds every unbound local of the caller to
+`None` and warns about it into the program's stderr. it used to be left that
+way, so a caller's local assigned after the call read `None` rather than raising
+`UnboundLocalError` when the line ran again, and the program's own
+`warnings.showwarning` was handed `assigning None to 1 unbound local` about a
+move it never made — measured, and
+`a_rewind_leaves_the_callers_unbound_locals_unbound` failed on both. the line runs
+again from its start and was checked against those names as the program left
+them, so they are bound first, which keeps cpython quiet, and emptied again
+after the move through the calibrated layout — the same move a
+[retry](restarts.md#the-two-things-the-move-does-besides-moving-put-back) makes.
+`bound_to_none` in the answer is about the **restarted** frame's own move to its
+exit, which is reported rather than undone: that frame is about to return, and
+the names are gone with it
 
 ## stepping and breakpoints across a jump
 
