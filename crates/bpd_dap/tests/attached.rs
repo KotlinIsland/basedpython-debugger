@@ -54,6 +54,7 @@ impl Session for Attached {
                             line: 2,
                         },
                         holding: Vec::new(),
+                        taken_off: None,
                     }
                     .in_session(SessionId::new(
                         std::num::NonZeroU64::new(1).expect("1 is not zero"),

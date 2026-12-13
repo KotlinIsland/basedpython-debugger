@@ -25,6 +25,8 @@ pub struct Reported {
     pub reason: StopReason,
     /// what this thread was holding, of the things another thread can wait for
     pub holding: Vec<Holding>,
+    /// the restart an earlier stop arranged that this one took off
+    pub taken_off: Option<Box<TakenOff>>,
 }
 
 impl Reported {
@@ -37,6 +39,7 @@ impl Reported {
             thread: self.thread,
             reason: self.reason,
             holding: self.holding,
+            taken_off: self.taken_off,
         }
     }
 }
@@ -77,6 +80,13 @@ pub struct Stop {
     /// [`Holding`], and the way to see the consequence either way is to ask
     /// what the other threads are doing
     pub holding: Vec<Holding>,
+    /// the restart an earlier stop arranged that this one took off, if it took
+    /// one off
+    ///
+    /// the client was told that restart was arranged, and without this it
+    /// would go on believing a frame is about to run again when nothing will
+    /// make it — see [`TakenOff`]
+    pub taken_off: Option<Box<TakenOff>>,
 }
 
 /// something a held thread holds that other threads can be waiting for
@@ -503,6 +513,41 @@ pub enum Abandoned {
         /// the offset cpython chose
         landed: u32,
     },
+
+    /// a retry: control came back to the caller without the exception
+    ///
+    /// something between the raise and the caller caught it — an `except`, an
+    /// `__exit__` that returned true, a `finally` that returned — so the call
+    /// finished the way the program's own code decided, and there is nothing
+    /// left to retry. the program went on exactly as it would have, and the
+    /// thread is held at the first point bpd saw it back in the caller
+    Caught,
+
+    /// a retry: a different exception reached the caller
+    ///
+    /// a `finally` or an `__exit__` on the way raised one of its own. the
+    /// retry was asked for against the exception that was in flight then, and
+    /// discarding one nobody has seen would be deciding about it for them — so
+    /// the thread is held where it arrived, with it in flight
+    AnotherException {
+        /// the exception that arrived instead
+        error: PythonError,
+    },
+
+    /// a retry: the caller's line event was not where its handler was read to
+    /// deliver it
+    ///
+    /// the handler was walked off the bytecode to the instruction cpython
+    /// delivers its first line event at, and that walk has matched the
+    /// interpreter in every shape measured. this is it not matching. the caller
+    /// is not moved from somewhere nobody read, so the thread is held there,
+    /// with the exception still in flight
+    HandlerElsewhere {
+        /// the offset the handler was read to reach its line at
+        expected: u32,
+        /// the offset the line event came at
+        reached: u32,
+    },
 }
 
 impl std::fmt::Display for Abandoned {
@@ -522,6 +567,118 @@ impl std::fmt::Display for Abandoned {
                  what bpd checked. cpython picks the destination of a move by \
                  stack depth rather than by offset order, and a line with more \
                  than one copy of its instructions can land on either"
+            ),
+            Self::Caught => formatter.write_str(
+                "control came back to the caller without the exception — \
+                 something on the way caught it, so the call finished the way \
+                 the program decided and there was nothing left to retry",
+            ),
+            Self::AnotherException { error } => write!(
+                formatter,
+                "a different exception reached the caller — `{error}`, raised by \
+                 cleanup on the way — and the retry was asked for against the one \
+                 that was in flight before it, so it is held here with this one \
+                 in flight instead of discarding it unseen"
+            ),
+            Self::HandlerElsewhere { expected, reached } => write!(
+                formatter,
+                "the caller's handler was read to deliver its line event at \
+                 offset {expected}, and cpython delivered it at {reached}. that \
+                 is bpd's reading of the bytecode being wrong rather than \
+                 anything about the program, so the caller was not moved from a \
+                 place nobody had read — please report the shape. the exception \
+                 is still in flight"
+            ),
+        }
+    }
+}
+
+/// a restart an earlier stop arranged, which the stop carrying this took off
+///
+/// a restart lets its thread go and is carried out over the events that follow.
+/// if something else holds the thread first — a breakpoint in a `finally` the
+/// exception runs on its way, in a `__del__` a forced return runs, a pause, an
+/// exception stop — it is taken off there: the client may step, jump or ask for
+/// another restart at that stop, and an operation left armed under any of them
+/// would be carried out against a program it no longer describes
+///
+/// the client was told it was arranged, so being taken off is said **on the
+/// stop that did it** rather than left for the client to infer. what that stop
+/// is, is the reason: a breakpoint, a pause, an exception. what this says is
+/// which restart, and where the program now goes instead, because that is not
+/// the same for every point at which one is taken off
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TakenOff {
+    /// the stop whose restart this was
+    pub arranged_at: u64,
+    /// `co_qualname` of the frame that was being restarted or retried
+    pub function: String,
+    /// how far it had got, which is what the program does instead
+    pub midway: Midway,
+}
+
+/// how far a restart had got when it was taken off
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "midway", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Midway {
+    /// a retry whose exception had not yet been discarded
+    Propagating,
+    /// a rewind whose frame had been made to return, and whose caller had not
+    /// yet been moved back to the call
+    Returned {
+        /// `co_qualname` of the caller
+        caller: String,
+    },
+    /// a rewind or a retry whose caller had been moved back to the call, and
+    /// whose fresh frame had not reached its first line
+    CallingAgain,
+    /// an unwind whose frames above the target had not all left yet
+    Unwinding,
+}
+
+impl std::fmt::Display for TakenOff {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            arranged_at,
+            function,
+            midway,
+        } = self;
+        let what = match midway {
+            Midway::Propagating => "retry",
+            Midway::Returned { .. } | Midway::CallingAgain | Midway::Unwinding => "restart",
+        };
+        write!(
+            formatter,
+            "the {what} of `{function}` arranged at stop {arranged_at} was taken \
+             off, because this stop held the thread before it was done. "
+        )?;
+        match midway {
+            Midway::Propagating => write!(
+                formatter,
+                "the exception goes on propagating as the program's own: nothing \
+                 will move the caller back to the call, so `{function}` is not \
+                 run again, and the caller's handler runs as written"
+            ),
+            Midway::Returned { caller } => write!(
+                formatter,
+                "`{function}` had already been made to return, and `{caller}` \
+                 goes on from the call with the value that return loaded — a \
+                 value the program did not compute — and the call is not made \
+                 again"
+            ),
+            Midway::CallingAgain => write!(
+                formatter,
+                "the caller had already been moved back to the call, so \
+                 `{function}` is being called again, and it runs on without the \
+                 stop at its first line the restart would have made"
+            ),
+            Midway::Unwinding => write!(
+                formatter,
+                "the frames above `{function}` that had already been made to \
+                 return returned a value the program did not compute, the ones \
+                 that had not go on from where they are, and `{function}` is \
+                 not reset"
             ),
         }
     }
@@ -587,6 +744,37 @@ impl std::fmt::Display for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_taken_off_says_where_the_program_goes_instead() {
+        // what the program does instead is the half a client cannot work out,
+        // and it differs by how far the restart got
+        for (midway, kind, instead) in [
+            (Midway::Propagating, "retry", "goes on propagating"),
+            (
+                Midway::Returned {
+                    caller: "main".to_string(),
+                },
+                "restart",
+                "`main` goes on from the call",
+            ),
+            (Midway::CallingAgain, "restart", "is being called again"),
+            (Midway::Unwinding, "restart", "is not reset"),
+        ] {
+            let said = TakenOff {
+                arranged_at: 4,
+                function: "flaky".to_string(),
+                midway,
+            }
+            .to_string();
+            for wanted in [
+                format!("the {kind} of `flaky` arranged at stop 4 was taken off"),
+                instead.to_string(),
+            ] {
+                assert!(said.contains(&wanted), "expected {wanted:?} in {said:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_mode_says_what_was_moving_while_the_answer_was_taken() {

@@ -976,6 +976,24 @@ restartable unless it says otherwise, so every frame carries `canRestart`, and
 it is `false` exactly where `restartFrame` would certainly be refused — see
 [which frames are offered a restart](jumps.md#which-frames-are-offered-a-restart)
 
+at an exception stop `restartFrame` is a **retry**: the exception is let go,
+the frames it leaves run their own cleanup, and the caller is moved back to the
+call at its handler's first line event — see
+[restarts at an exception stop](restarts.md). it is answered at once, the
+thread is let go, and the `stopped` event with reason `restart` goes out when
+the retried call lands, as for a rewind. a retry abandoned on the way is a
+`stopped` event that is not reason `restart`, naming why. a restart or a retry
+that another stop held the thread before — a breakpoint in a `finally` the
+exception runs, a pause — is taken off, and that stop's `stopped` event is
+preceded by a console line saying which restart, arranged at which stop, and
+what the program does instead; `stopped` has no field for it, and it is sent
+first so that a client reading the stack on the event has already been told —
+see [a restart something else holds the thread during](jumps.md#a-restart-something-else-holds-the-thread-during).
+`canRestart` at an
+exception stop says whether that frame can be retried, and at the entry stop
+and a step out's landing it is `false` on every frame, because cpython moves no
+frame from either
+
 not advertised, and why:
 
 | capability                                                                                                                      | why not                                                                                                                                                                  |

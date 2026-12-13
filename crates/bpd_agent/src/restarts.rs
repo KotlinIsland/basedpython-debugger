@@ -39,7 +39,7 @@
 
 use std::cell::RefCell;
 
-use bpd_core::{Abandoned, StopReason};
+use bpd_core::{Abandoned, Midway, StopReason, TakenOff};
 use pyo3::prelude::*;
 
 use crate::armed::{self, Interest};
@@ -67,6 +67,8 @@ struct Restart {
     from: u32,
     /// `co_qualname` of what is being restarted, for the stop that says so
     function: String,
+    /// the stop that arranged it, for the stop that takes it off
+    arranged_at: u64,
     /// the code object the fresh frame runs
     code: Py<PyAny>,
     /// the code objects it has armed, so they can be put back as they were
@@ -78,6 +80,9 @@ struct Restart {
 /// how far along a restart is
 #[derive(Debug)]
 enum Phase {
+    /// a retry: the exception is propagating, and the rewind is made at the
+    /// caller's handler line once it has arrived there
+    Propagating(Propagating),
     /// waiting for a line event in the caller, which is where the rewind is made
     Rewinding,
     /// the caller was rewound; waiting for the frame its call builds
@@ -87,6 +92,84 @@ enum Phase {
         /// the frame itself, so a recursive call is not mistaken for it
         frame: Py<PyAny>,
     },
+}
+
+/// a retry's exception on its way to the caller
+///
+/// the frame being retried is directly below the caller — that was checked —
+/// so the exception's arrival in the caller **is** it leaving that frame, and
+/// that is the event read: a `PY_UNWIND` of the frame, with the same exception.
+/// what else can happen to it is the frame returning instead, because something
+/// on the way caught it, or a different exception leaving it
+#[derive(Debug)]
+struct Propagating {
+    /// the frame being retried
+    frame: Py<PyAny>,
+    /// the exception that was let go
+    exception: Py<PyAny>,
+    /// whether it has reached the caller yet
+    arrival: Arrival,
+    /// the handler's line event, as the bytecode was read to deliver it
+    handler_offset: u32,
+}
+
+/// whether a retry's exception has reached the caller
+#[derive(Debug)]
+enum Arrival {
+    /// it is still in the frames above
+    NotYet,
+    /// it left the frame being retried, into the caller
+    Arrived {
+        /// what `sys.exception()` was at that moment — `None` when nothing was
+        /// being handled
+        ///
+        /// the caller's handler can begin with `PUSH_EXC_INFO`, and a `with`'s
+        /// delivers its line event **before** it: the rewind then pops the raw
+        /// exception as though it were a saved one, and the exception being
+        /// discarded becomes the handled one for the rest of the run. measured
+        /// on 3.13, 3.14, 3.14t and 3.15, and restored exactly by putting this
+        /// back
+        handled: Option<Py<PyAny>>,
+    },
+}
+
+impl Arrival {
+    /// the exception's arrival, now
+    fn now(python: Python<'_>) -> Self {
+        Self::Arrived {
+            handled: handled_exception(python).map(Bound::unbind),
+        }
+    }
+}
+
+/// what `sys.exception()` answers, read without running anything of the program
+fn handled_exception(python: Python<'_>) -> Option<Bound<'_, PyAny>> {
+    // SAFETY: `PyErr_GetHandledException` is public api since 3.11 and returns
+    // a new reference or null, and this thread holds the interpreter
+    #[expect(
+        unsafe_code,
+        reason = "the handled exception has no python-level setter, and the \
+                  getter is read here so the two sides are the same api"
+    )]
+    unsafe {
+        Bound::from_owned_ptr_or_opt(python, pyo3::ffi::PyErr_GetHandledException())
+    }
+}
+
+/// make `handled` what `sys.exception()` answers again
+fn put_back_handled(handled: Option<&Bound<'_, PyAny>>) {
+    let pointer = handled.map_or(std::ptr::null_mut(), Bound::as_ptr);
+    // SAFETY: `PyErr_SetHandledException` is public api since 3.11, takes a
+    // borrowed reference or null for none, and this thread holds the
+    // interpreter
+    #[expect(
+        unsafe_code,
+        reason = "the handled exception has no python-level setter — see \
+                  `Arrival::Arrived`"
+    )]
+    unsafe {
+        pyo3::ffi::PyErr_SetHandledException(pointer);
+    }
 }
 
 thread_local! {
@@ -115,9 +198,15 @@ pub(crate) enum Rewind {
 /// called from inside the stop that asked for it, with the frame already moved
 /// to its exit. the caller is the frame the rewind will be made in, and it
 /// is `f_back` of the frame that was forced out
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one thing the restart was decided against, carried from \
+              the stop that decided it to the events that carry it out"
+)]
 pub(crate) fn arm(
     python: Python<'_>,
     thread: u64,
+    arranged_at: u64,
     caller: &Bound<'_, PyAny>,
     call_line: u32,
     from: u32,
@@ -134,6 +223,7 @@ pub(crate) fn arm(
         call_line,
         from,
         function,
+        arranged_at,
         code: code.clone().unbind(),
         watching: Vec::new(),
         phase: Phase::Rewinding,
@@ -142,7 +232,13 @@ pub(crate) fn arm(
     // only the caller, until the rewind has been made. the fresh frame does not
     // exist yet and `PY_START` for the whole program is what would catch it, so
     // it is paid for from the rewind onwards rather than from here
-    watch(python, &mut restart, &caller.getattr("f_code")?, false)?;
+    watch(
+        python,
+        &mut restart,
+        &caller.getattr("f_code")?,
+        false,
+        false,
+    )?;
     RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
 
     // a line of the caller that has already run told the interpreter never to
@@ -151,26 +247,101 @@ pub(crate) fn arm(
     session::refresh_events(python)
 }
 
-/// take this thread's restart off, wherever it got to
+/// begin a retry on the thread that is about to be let go
 ///
-/// a no-op when there is none, so a path that decided to hold the thread for
+/// called from inside the exception stop that asked for it, with nothing
+/// moved. what is watched is the frame being retried, for its return, and the
+/// caller, for its handler's line; the exception leaving the frame is a
+/// `PY_UNWIND`, which is armed process wide for as long as anything is armed
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one thing the retry was decided against, carried from \
+              the stop that decided it to the events that carry it out"
+)]
+pub(crate) fn arm_retry(
+    python: Python<'_>,
+    thread: u64,
+    arranged_at: u64,
+    frame: &Bound<'_, PyAny>,
+    caller: &Bound<'_, PyAny>,
+    exception: &Bound<'_, PyAny>,
+    line: &crate::bytecode::RetryLine,
+    function: String,
+    code: &Bound<'_, PyAny>,
+    leaving_now: bool,
+) -> PyResult<()> {
+    crate::steps::cancel(python)?;
+
+    let mut restart = Restart {
+        thread,
+        caller: caller.clone().unbind(),
+        call_line: line.line,
+        from: line.from,
+        function,
+        arranged_at,
+        code: code.clone().unbind(),
+        watching: Vec::new(),
+        phase: Phase::Propagating(Propagating {
+            frame: frame.clone().unbind(),
+            exception: exception.clone().unbind(),
+            arrival: if leaving_now {
+                Arrival::now(python)
+            } else {
+                Arrival::NotYet
+            },
+            handler_offset: line.handler_offset,
+        }),
+    };
+    armed::hold(thread, Interest::default());
+    // the caller for its handler's line, and the frame for its return. one
+    // code object when the call is a recursion, and the two asks are joined
+    watch(
+        python,
+        &mut restart,
+        &caller.getattr("f_code")?,
+        false,
+        false,
+    )?;
+    watch(python, &mut restart, code, false, true)?;
+    RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
+
+    armed::restart_locations(python)?;
+    session::refresh_events(python)
+}
+
+/// take this thread's restart off, wherever it got to, and say what was
+///
+/// nothing when there is none, so a path that decided to hold the thread for
 /// some other reason can call it unconditionally — and every such path does,
 /// because one left armed keeps `armed_anywhere()` true and stops the
 /// interpreter forgetting a single location for the rest of the run
 ///
-/// **a cancelled restart is not separately announced, and that is a known gap.**
-/// the client was told `Arranged`, and if something else holds the thread before
-/// the fresh frame is entered it learns only about the stop it got. saying so
-/// needs a report the debugger makes without being asked, which is a
-/// [`bpd_core::Told`] and a `carriage_of` arm in both front ends; it is written
-/// down in the restart section of `docs/development/jumps.md` rather than left
-/// for somebody to discover
-pub(crate) fn cancel(python: Python<'_>) -> PyResult<()> {
-    let taken = RESTART.with(|cell| cell.borrow_mut().take());
-    match taken {
-        Some(restart) => release(python, &restart),
-        None => Ok(()),
-    }
+/// what it answers goes on the stop the thread is about to be held in. the
+/// client was told the restart was arranged, and a restart taken off without
+/// that would leave it believing a frame is about to run again — see
+/// [`TakenOff`]
+pub(crate) fn cancel(python: Python<'_>) -> PyResult<Option<TakenOff>> {
+    let Some(restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
+        return Ok(None);
+    };
+    let midway = match &restart.phase {
+        Phase::Propagating(_) => Midway::Propagating,
+        Phase::Rewinding => Midway::Returned {
+            caller: restart
+                .caller
+                .bind(python)
+                .getattr("f_code")?
+                .getattr("co_qualname")?
+                .extract()?,
+        },
+        Phase::Entering | Phase::Landing { .. } => Midway::CallingAgain,
+    };
+    release(python, &restart)?;
+    Ok(Some(TakenOff {
+        arranged_at: restart.arranged_at,
+        function: restart.function,
+        midway,
+    }))
 }
 
 /// a line is about to run, and a restart may want to rewind instead of it
@@ -184,7 +355,7 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
     let Some(mut restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
         return Ok(Rewind::NotMine);
     };
-    if !matches!(restart.phase, Phase::Rewinding) {
+    if !matches!(restart.phase, Phase::Rewinding | Phase::Propagating(_)) {
         RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
         return Ok(Rewind::NotMine);
     }
@@ -197,11 +368,43 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
         return Ok(Rewind::NotMine);
     }
 
-    // the assignment runs the warnings machinery, which is the program's own
-    // code, for the reason any other jump suppresses it
-    let moved = {
-        let _suppressed = crate::conditions::suppress();
-        frame.setattr("f_lineno", restart.call_line)
+    let moved = match &restart.phase {
+        Phase::Propagating(propagating) => {
+            let Arrival::Arrived { handled } = &propagating.arrival else {
+                unreachable!(
+                    "the frame being retried was checked to be called by the \
+                     caller directly, so the caller is suspended in that call \
+                     until the frame leaves — by a return, which ends the retry, \
+                     or by an unwind, which is its arrival"
+                )
+            };
+            let reached: u32 = frame.getattr("f_lasti")?.extract()?;
+            if reached != propagating.handler_offset {
+                let at = frames::describe_where(&frame)?;
+                let reason = StopReason::RestartAbandoned {
+                    function: restart.function.clone(),
+                    wanted: reported_line(&frame, restart.call_line)?,
+                    file: at.file,
+                    line: at.line,
+                    why: Abandoned::HandlerElsewhere {
+                        expected: propagating.handler_offset,
+                        reached,
+                    },
+                };
+                release(python, &restart)?;
+                return Ok(Rewind::Abandoned(reason));
+            }
+            let handled = handled.as_ref().map(|handled| handled.bind(python).clone());
+            let moved = move_the_caller(&frame, restart.call_line)?;
+            if moved.is_ok() {
+                put_back_handled(handled.as_ref());
+            }
+            moved
+        }
+        Phase::Rewinding => move_the_caller(&frame, restart.call_line)?,
+        Phase::Entering | Phase::Landing { .. } => {
+            unreachable!("only the two phases that wait on a caller's line reach here")
+        }
     };
     if let Err(error) = moved {
         let at = frames::describe_where(&frame)?;
@@ -257,10 +460,70 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
     restart.phase = Phase::Entering;
     armed::amend(restart.thread, |interest| interest.entering = true);
     let code = restart.code.bind(python).clone();
-    watch(python, &mut restart, &code, false)?;
+    watch(python, &mut restart, &code, false, false)?;
     RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
     session::refresh_events(python)?;
     Ok(Rewind::Rewound)
+}
+
+/// move a caller back to the line of its call, for a rewind or a retry
+///
+/// the move does two things to the caller besides moving it, and both are put
+/// back, because neither is something the program did:
+///
+/// - it binds every unbound local to `None`, and warns about it into the
+///   program's stderr. the line runs again from its start, and a fresh pass
+///   over it reads those names as the program left them — `Moved::NotYet` is
+///   what the line was checked against. so they are bound first, which keeps
+///   cpython quiet, and emptied again after. the rewind used to leave them
+///   bound: a caller's local assigned after the call read `None` rather than
+///   raising `UnboundLocalError`, and the program was warned about a move it
+///   never made
+/// - from a `with`'s handler a retry's move leaves the discarded exception as
+///   the handled one — see [`Arrival::Arrived`]. that is put back by the retry,
+///   after this: a rewind has nothing to put back, being made at a line with
+///   nothing in flight
+///
+/// the outer result is bpd failing; the inner one is cpython's answer to the
+/// move
+fn move_the_caller(caller: &Bound<'_, PyAny>, call_line: u32) -> PyResult<PyResult<()>> {
+    let python = caller.py();
+    let place = frames::Place::of(caller)?;
+    let unbound: Vec<String> = place
+        .unbound()?
+        .into_iter()
+        .filter(|(scope, _)| *scope == bpd_core::Scope::Local)
+        .map(|(_, name)| name)
+        .collect();
+    let named: Vec<(bpd_core::Scope, String)> = unbound
+        .iter()
+        .map(|name| (bpd_core::Scope::Local, name.clone()))
+        .collect();
+    frames::bind_the_unbound(python, &place, &named)?;
+
+    // suppressed for the reason any other jump is: an assignment to `f_lineno`
+    // can run the warnings machinery, which is the program's own code
+    let moved = {
+        let _suppressed = crate::conditions::suppress();
+        caller.setattr("f_lineno", call_line)
+    };
+
+    // emptied again whether the move was taken or not: a refused move moved
+    // nothing, and the handler then runs with the frame as the program left it
+    let code = caller.getattr("f_code")?;
+    let names: Vec<String> = code.getattr("co_varnames")?.extract()?;
+    let keep: Vec<bool> = (0..crate::interpframe::nlocalsplus(&code)?)
+        .map(|slot| names.get(slot).is_none_or(|name| !unbound.contains(name)))
+        .collect();
+    match crate::interpframe::unbind_locals(caller, &keep)? {
+        Ok(()) => Ok(moved),
+        Err(why) => unreachable!(
+            "a rewind or a retry is decided only after the caller's data was \
+             read through the calibrated layout and held its own code object — \
+             that is how it was found to be called directly — and neither a \
+             move nor a propagating exception changes either: {why:?}"
+        ),
+    }
 }
 
 /// this thread entered a frame — the fresh one, if it is the call's own
@@ -322,15 +585,47 @@ pub(crate) fn entered_frame(python: Python<'_>) -> PyResult<()> {
 ///
 /// the frame that was forced out is gone either way, and a restart that quietly
 /// did half of itself is what this exists to prevent
-pub(crate) fn left_frame(python: Python<'_>) -> PyResult<Option<StopReason>> {
-    let Some(restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
+pub(crate) fn left_frame(
+    python: Python<'_>,
+    unwinding: &Bound<'_, PyAny>,
+) -> PyResult<Option<StopReason>> {
+    let Some(mut restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
         return Ok(None);
     };
     let leaving = events::current_frame(python)?;
+
+    // a retry's exception leaving the frame it retries is its arrival in the
+    // caller — the call is direct, so there is nothing between them
+    if let Phase::Propagating(propagating) = &mut restart.phase
+        && matches!(propagating.arrival, Arrival::NotYet)
+        && leaving.is(propagating.frame.bind(python))
+    {
+        if unwinding.is(propagating.exception.bind(python)) {
+            propagating.arrival = Arrival::now(python);
+            RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
+            return Ok(None);
+        }
+        let at = frames::describe_where(&leaving)?;
+        let reason = StopReason::RestartAbandoned {
+            function: restart.function.clone(),
+            wanted: reported_line(restart.caller.bind(python), restart.call_line)?,
+            file: at.file,
+            line: at.line,
+            why: Abandoned::AnotherException {
+                error: capture(python, &PyErr::from_value(unwinding.clone())),
+            },
+        };
+        release(python, &restart)?;
+        return Ok(Some(reason));
+    }
+
     // `Landing` is not here: the fresh frame exists and leaving the caller
     // cannot happen before it, because the caller is suspended in the call that
     // built it
-    let waiting_on_the_caller = matches!(restart.phase, Phase::Rewinding | Phase::Entering);
+    let waiting_on_the_caller = matches!(
+        restart.phase,
+        Phase::Rewinding | Phase::Entering | Phase::Propagating(_)
+    );
     if !waiting_on_the_caller || !leaving.is(restart.caller.bind(python)) {
         RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
         return Ok(None);
@@ -343,6 +638,43 @@ pub(crate) fn left_frame(python: Python<'_>) -> PyResult<Option<StopReason>> {
         file: at.file,
         line: at.line,
         why: Abandoned::CallerLeft,
+    };
+    release(python, &restart)?;
+    Ok(Some(reason))
+}
+
+/// a frame of a code object a retry watches is returning
+///
+/// the frame the retry let its exception go from returning, rather than being
+/// left by it, means something on the way caught it — an `except`, an
+/// `__exit__` that answered true, a `finally` that returned. the program has
+/// already gone on the way it decided, and the thread is held where the frame
+/// returns, with the caller about to receive its value
+pub(crate) fn returned(python: Python<'_>) -> PyResult<Option<StopReason>> {
+    let Some(restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
+        return Ok(None);
+    };
+    let returning = events::current_frame(python)?;
+    let caught = matches!(
+        &restart.phase,
+        Phase::Propagating(Propagating {
+            arrival: Arrival::NotYet,
+            frame,
+            ..
+        }) if returning.is(frame.bind(python))
+    );
+    if !caught {
+        RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
+        return Ok(None);
+    }
+
+    let at = frames::describe_where(&returning)?;
+    let reason = StopReason::RestartAbandoned {
+        function: restart.function.clone(),
+        wanted: reported_line(restart.caller.bind(python), restart.call_line)?,
+        file: at.file,
+        line: at.line,
+        why: Abandoned::Caught,
     };
     release(python, &restart)?;
     Ok(Some(reason))
@@ -383,25 +715,33 @@ fn watch(
     restart: &mut Restart,
     code: &Bound<'_, PyAny>,
     py_start: bool,
+    py_return: bool,
 ) -> PyResult<()> {
     let wanted = events::Local {
-        // the only event a restart reads on a code object. the rewind is made
-        // from one in the caller and the landing from one in the fresh frame
+        // the rewind is made from a line event in the caller and the landing
+        // from one in the fresh frame
         line: true,
         // a restart lands on a line of a frame it started itself, never
         // mid-line in a caller, so it never needs the instruction a step out
         // does
         instruction: false,
-        // **not** asked for. a restart reads `PY_RETURN` nowhere: the caller
+        // asked for by a retry only, on the frame it let the exception go
+        // from: that frame returning is how something catching the exception
+        // on the way is seen. a rewind reads `PY_RETURN` nowhere — the caller
         // being left is caught by `PY_UNWIND`, which cannot be a local event at
-        // all — `set_local_events` refuses it — so it is armed globally by
-        // `refresh_events` for as long as anything is armed. arming a return
-        // here bought an event nothing read
-        py_return: false,
+        // all, so it is armed globally by `refresh_events` for as long as
+        // anything is armed
+        py_return,
         py_start,
     };
+    // joined rather than replaced: a recursion is one code object asked for by
+    // both the caller's watch and the frame's
     armed::amend(restart.thread, |interest| {
-        interest.watching.insert(code.as_ptr() as usize, wanted);
+        interest
+            .watching
+            .entry(code.as_ptr() as usize)
+            .and_modify(|had| *had = *had | wanted)
+            .or_insert(wanted);
     });
     restart.watching.push(code.clone().unbind());
     session::refresh_code(python, code)

@@ -359,6 +359,17 @@ impl std::fmt::Display for Refusal {
                  to be what the frame runs would name something else. a step in \
                  with no target still goes into the next call"
             ),
+            // nothing was read to refuse this one: it is the event the thread
+            // is in, so saying it was decided off the bytecode would be false
+            Self::NotRestartable {
+                frame,
+                function,
+                reason: reason @ Blocked::NotAtALine { .. },
+            } => write!(
+                formatter,
+                "{frame} runs `{function}` and cannot be run again here. \
+                 {reason}. nothing was moved and none of the program's code ran"
+            ),
             Self::NotRestartable {
                 frame,
                 function,

@@ -32,6 +32,7 @@ mod files;
 #[cfg(unix)]
 mod forks;
 mod frames;
+mod held;
 mod inplace;
 mod interpframe;
 mod libraries;
@@ -460,6 +461,10 @@ fn on_py_start<'py>(
         return Ok(python.None().into_bound(python));
     };
     let _ours = catches::ours();
+    // a stop made here is the entry stop or a template breakpoint, and cpython
+    // moves no frame from a `PY_START` — see `crate::held`
+    let _held = held::unmovable(bpd_core::HeldIn::Start);
+
     // the one code object this event is armed *locally* on, and the one place
     // in the agent where deciding needs the frame — the question is which
     // django node is about to render, and the node is only reachable there.
@@ -551,6 +556,7 @@ fn on_line<'py>(
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
     }
+    let _held = held::enter(held::Inside::Line);
 
     // where the program went, before anything decides whether to stop. it is
     // the one mode that turns off the `DISABLE` this whole design rests on, so
@@ -620,9 +626,10 @@ fn on_line<'py>(
     let restarted = restarts::reached_line(python)?;
 
     if let Some((breakpoint, raised)) = failure {
-        left_armed_here(python)?;
-        session::stop(
+        let taken_off = left_armed_here(python)?;
+        session::stop_taking_off(
             python,
+            taken_off,
             thread,
             StopReason::EvaluationFailed {
                 breakpoint,
@@ -638,9 +645,10 @@ fn on_line<'py>(
         // on the same line: the thread is held exactly where either was going
         // to put it, and a breakpoint reported as one of them would be one the
         // client never saw fire
-        left_armed_here(python)?;
-        session::stop(
+        let taken_off = left_armed_here(python)?;
+        session::stop_taking_off(
             python,
+            taken_off,
             thread,
             StopReason::Breakpoint {
                 breakpoints: stopping,
@@ -667,16 +675,23 @@ fn on_line<'py>(
         // nothing on this line decided to stop, so a stopped world still has to
         // catch the thread here — otherwise a line that holds a breakpoint
         // whose condition was false would be the one place a thread escapes
-        left_armed_here(python)?;
+        //
+        // a restart or an unwind is **left armed** across it. a parked thread
+        // is asked nothing — no step, jump or restart is addressed to one —
+        // and it goes on from this line when the world is let go, so what it
+        // was carrying out is still true of it. taking it off here would be
+        // taking it off with no stop of this thread's to say so on
+        steps::cancel(python)?;
         world::park(python, thread);
     } else if pause::pausing() && line != 0 && !frames::is_launchers(code) && pause::claim() {
         // a launcher's line is not the program's, and line 0 is not a line —
         // see `bpd_core::NO_LINE` — so a pause is left for the first line that
         // is both
         pause::disarm(python)?;
-        left_armed_here(python)?;
-        session::stop(
+        let taken_off = left_armed_here(python)?;
+        session::stop_taking_off(
             python,
+            taken_off,
             thread,
             StopReason::Paused {
                 file,
@@ -718,6 +733,7 @@ fn on_instruction<'py>(
     let Some(kind) = steps::reached_instruction(python)? else {
         return Ok(python.None().into_bound(python));
     };
+    let _held = held::unmovable(bpd_core::HeldIn::Instruction);
 
     // the caller is part way through the line the call was written on, which
     // is what `f_lineno` reads off the instruction it is at. reported through
@@ -751,10 +767,21 @@ fn on_instruction<'py>(
 /// held in — and worse, it keeps `armed::armed_anywhere()` true, which is what
 /// stops the interpreter being told to forget a location. one leaked that way
 /// costs the whole process its `DISABLE` for the rest of the run
-pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<()> {
+///
+/// what it answers is the restart it took off, which the stop the thread is
+/// about to be held in carries — see [`bpd_core::TakenOff`]. a thread carries
+/// out one restart or one unwind at a time, never both: each is armed only at
+/// the end of a stop, and the hold that made that stop took the other off
+pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<Option<bpd_core::TakenOff>> {
     steps::cancel(python)?;
-    restarts::cancel(python)?;
-    unwinds::cancel(python)
+    let restart = restarts::cancel(python)?;
+    let unwind = unwinds::cancel(python)?;
+    assert!(
+        restart.is_none() || unwind.is_none(),
+        "a thread was carrying out a restart and an unwind at once: {restart:?} \
+         and {unwind:?}"
+    );
+    Ok(restart.or(unwind))
 }
 
 /// whether an unwind took this line, so that nothing else on it decides anything
@@ -919,9 +946,10 @@ fn rendering_a_template_node(python: Python<'_>) -> PyResult<()> {
     session::announce_rebinding(breakpoints::arm_after(python, &acted)?);
 
     if let Some((breakpoint, raised)) = failure {
-        left_armed_here(python)?;
-        return session::stop(
+        let taken_off = left_armed_here(python)?;
+        return session::stop_taking_off(
             python,
+            taken_off,
             thread,
             StopReason::EvaluationFailed {
                 breakpoint,
@@ -936,9 +964,10 @@ fn rendering_a_template_node(python: Python<'_>) -> PyResult<()> {
     if stopping.is_empty() {
         return Ok(());
     }
-    left_armed_here(python)?;
-    session::stop(
+    let taken_off = left_armed_here(python)?;
+    session::stop_taking_off(
         python,
+        taken_off,
         thread,
         StopReason::Breakpoint {
             breakpoints: stopping,
@@ -977,6 +1006,14 @@ fn on_py_return<'py>(
     let _ours = catches::ours();
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Returned)?;
+    }
+    // a frame a retry let an exception go from returned instead of being left
+    // by it, so something caught it on the way and there is nothing to retry
+    if restarts::armed_here()
+        && let Some(reason) = restarts::returned(python)?
+    {
+        let _held = held::unmovable(bpd_core::HeldIn::Return);
+        session::stop(python, events::thread_ident(python)?, reason)?;
     }
 
     // a task made while a condition of ours is running was made by bpd rather
@@ -1066,14 +1103,17 @@ fn on_py_unwind<'py>(
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
     }
+    let _held = held::in_flight(bpd_core::HeldIn::Unwind, exception);
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Unwound)?;
     }
     // a restart whose caller is being left by an exception can never complete,
     // and the frame it forced out has already gone. the thread is held here
-    // saying so rather than carrying on as though nothing had been asked
+    // saying so rather than carrying on as though nothing had been asked. a
+    // retry reads this event too: it is how the exception it let go is seen
+    // leaving the frame it retries
     if restarts::armed_here()
-        && let Some(reason) = restarts::left_frame(python)?
+        && let Some(reason) = restarts::left_frame(python, exception)?
     {
         session::stop(python, events::thread_ident(python)?, reason)?;
     }
@@ -1104,9 +1144,10 @@ fn on_py_unwind<'py>(
             && (caller.is_none() || frames::is_entry(&caller)?)
             && exceptions::decide(exception, true)? != exceptions::Decision::Pass
         {
-            left_armed_here(python)?;
-            session::stop(
+            let taken_off = left_armed_here(python)?;
+            session::stop_taking_off(
                 python,
+                taken_off,
                 events::thread_ident(python)?,
                 uncaught(python, code, &frame, exception)?,
             )?;
@@ -1147,6 +1188,7 @@ fn on_raise<'py>(
     if conditions::evaluating() || !exceptions::raised_armed() || frames::is_launchers(code) {
         return Ok(python.None().into_bound(python));
     }
+    let _held = held::in_flight(bpd_core::HeldIn::Raise, exception);
     let exceptions::Decision::Stop { libraries } = exceptions::decide(exception, false)? else {
         return Ok(python.None().into_bound(python));
     };
@@ -1159,9 +1201,10 @@ fn on_raise<'py>(
 
     let frame = events::current_frame(python)?;
     let at = at_of(code, &frame)?;
-    left_armed_here(python)?;
-    session::stop(
+    let taken_off = left_armed_here(python)?;
+    session::stop_taking_off(
         python,
+        taken_off,
         events::thread_ident(python)?,
         StopReason::Raised {
             error: conditions::capture(python, &PyErr::from_value(exception.clone())),

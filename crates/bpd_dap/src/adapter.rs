@@ -4215,6 +4215,13 @@ impl Adapter {
                     stop.stop
                 ))?;
             }
+            // before the `stopped` event, so a client that reacts to it by
+            // reading the stack has already been told the restart it was
+            // promised is not coming. DAP has no field on `stopped` for this,
+            // and the console is where the restart itself was narrated
+            if let Some(taken_off) = &stop.taken_off {
+                self.say(&format!("stop {}: {taken_off}\n", stop.stop))?;
+            }
 
             let (reason, description, breakpoints) = stopped_for(&stop.reason);
             let thread = self.threads.of(stop.thread);
@@ -4665,6 +4672,7 @@ fn restarting_notes(restarted: &bpd_core::Restarted) -> Vec<String> {
     match restarted {
         bpd_core::Restarted::Arranged(restarting) => restarting.told(),
         bpd_core::Restarted::Unwinding(unwinding) => unwinding.told(),
+        bpd_core::Restarted::Retrying(retrying) => retrying.told(),
         bpd_core::Restarted::Reset(reset) => {
             let mut said = reset.told();
             // DAP's own half. the `stopped` event behind this is the stop

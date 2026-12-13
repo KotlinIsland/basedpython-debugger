@@ -329,8 +329,10 @@ fn decide(
             line: at.line,
         }
     };
-    crate::left_armed_here(python)?;
-    held_as_a_callback_would_be(|| session::stop(python, thread, reason))
+    // a catch is a hold like any other, and one made in a `finally` a retry's
+    // exception runs on its way out takes that retry off and says so
+    let taken_off = crate::left_armed_here(python)?;
+    held_as_a_callback_would_be(|| session::stop_taking_off(python, taken_off, thread, reason))
 }
 
 /// the innermost python frame of this thread, or `None` when it has none

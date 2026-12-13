@@ -1738,6 +1738,7 @@ mod tests {
             thread: 7,
             reason: StopReason::Entry,
             holding: Vec::new(),
+            taken_off: None,
         }
         .in_session(session)
     }

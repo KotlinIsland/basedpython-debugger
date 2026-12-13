@@ -298,8 +298,14 @@ fn hold_where_it_forked(python: Python<'_>) -> PyResult<()> {
 
     let frame = events::current_frame(python)?;
     let (file, line) = frames::file_and_line(&frame)?;
-    session::stop(
+    // a fork copies the forking thread's thread locals, so a restart that
+    // thread was carrying out — an `os.fork()` in a `finally` a retry's
+    // exception runs — is armed in the child too, and this is a hold like any
+    // other
+    let taken_off = crate::left_armed_here(python)?;
+    session::stop_taking_off(
         python,
+        taken_off,
         events::thread_ident(python)?,
         StopReason::Forked {
             parent: parent_process(),

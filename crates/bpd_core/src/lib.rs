@@ -59,9 +59,9 @@ pub use frame::{
     Scope, TASK_NOT_SEEN, Trail, Visited, place,
 };
 pub use jump::{
-    Access, Address, Again, Blocked, Discarded, Jump, Jumped, Reset, Restarted, Restarting,
-    Suspendable, Through, Unresettable, Unrestartable, Unwinding, WHAT_READING_THE_BYTECODE_COSTS,
-    Whose,
+    Access, Address, Again, Blocked, Discarded, HeldIn, Jump, Jumped, Reset, Restarted, Restarting,
+    Retrying, Suspendable, Through, Unresettable, Unrestartable, Unwinding,
+    WHAT_READING_THE_BYTECODE_COSTS, Whose,
 };
 pub use parity::{Carried, Facet, Naming, Reach, Told, ran, ran_as, say, surface};
 pub use peer::peer_is_gone;
@@ -90,7 +90,9 @@ pub use session::{
 };
 pub use source_map::{Located, MapError, MappedFile, Mapping, Run, SourceMap, Unmapped};
 pub use spawn::{Blindspot, Spawn, Verdict};
-pub use stop::{Abandoned, Holding, Mode, Part, Reported, StepKind, Stop, StopReason};
+pub use stop::{
+    Abandoned, Holding, Midway, Mode, Part, Reported, StepKind, Stop, StopReason, TakenOff,
+};
 pub use thread::{Progress, ThreadState, Where, Which};
 pub use value::{Content, Detail, Entry, Evaluated, Omitted, Pair, Repr, Selection, Value};
 

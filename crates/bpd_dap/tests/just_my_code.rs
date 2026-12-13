@@ -106,6 +106,7 @@ impl Launcher for Fake {
                     thread: THREAD,
                     reason: StopReason::Entry,
                     holding: Vec::new(),
+                    taken_off: None,
                 }
                 .in_session(SessionId::new(
                     std::num::NonZeroU64::new(7).expect("7 is not zero"),

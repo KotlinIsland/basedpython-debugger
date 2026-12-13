@@ -137,7 +137,7 @@ because of it. reset the frame instead and the caller stays suspended in its
 | ----------------------------- | ------------------------------------- | ------------------------------- |
 | `x = f(f2())`                 | refused — `f2` would run twice        | restarted, `f2` runs once       |
 | `x = f(obj.attr)`             | refused — a property would run twice  | restarted, the getter runs once |
-| `sorted(items, key=f)`        | refused — no line event in a C caller | restarted                       |
+| `sorted(items, key=f)`        | refused — `sorted` called it          | restarted                       |
 | `x = f(a)` inside a `finally` | refused — bpd cannot say which copy   | restarted                       |
 | `f()` as the last statement   | refused — nothing runs after the call | restarted                       |
 
@@ -505,17 +505,16 @@ off the bytecode **before the frame is touched**. `bpd` either refused, or it ha
 read the instructions and knows what running them again does — there is no case
 where it finds out halfway
 
-| the caller's line      | what is on it | why it is refused                                                                           |
-| ---------------------- | ------------- | ------------------------------------------------------------------------------------------- |
-| `x = f(obj.attr)`      | `LOAD_ATTR`   | a property is code of the program                                                           |
-| `x = f(d[k])`          | `BINARY_OP`   | so is `__getitem__`                                                                         |
-| `x = f(k + 1)`         | `BINARY_OP`   | so is `__add__`                                                                             |
-| `if f(k):`             | `TO_BOOL`     | so is `__bool__`                                                                            |
-| `obj.slot = f(k)`      | `STORE_ATTR`  | a setter, handed the forced return's value                                                  |
-| `[f(), f()]`           | two `CALL`s   | the completed sibling call re-runs                                                          |
-| `[f(n) for n in ns]`   | two `CALL`s   | PEP 709 inlines a comprehension into the caller's own frame, so the whole construct re-runs |
-| `sorted(items, key=f)` | two `CALL`s   | the sort re-runs its key for every element it had already compared                          |
-| `x = f(k)`             | nothing else  | **permitted**                                                                               |
+| the caller's line    | what is on it | why it is refused                                                                           |
+| -------------------- | ------------- | ------------------------------------------------------------------------------------------- |
+| `x = f(obj.attr)`    | `LOAD_ATTR`   | a property is code of the program                                                           |
+| `x = f(d[k])`        | `BINARY_OP`   | so is `__getitem__`                                                                         |
+| `x = f(k + 1)`       | `BINARY_OP`   | so is `__add__`                                                                             |
+| `if f(k):`           | `TO_BOOL`     | so is `__bool__`                                                                            |
+| `obj.slot = f(k)`    | `STORE_ATTR`  | a setter, handed the forced return's value                                                  |
+| `[f(), f()]`         | two `CALL`s   | the completed sibling call re-runs                                                          |
+| `[f(n) for n in ns]` | two `CALL`s   | PEP 709 inlines a comprehension into the caller's own frame, so the whole construct re-runs |
+| `x = f(k)`           | nothing else  | **permitted**                                                                               |
 
 **the unit is a span, not a range and not a line.** `co_lines` yields a range per
 contiguous run of instructions, and neither one range nor all of them is what
@@ -699,9 +698,9 @@ doctoring **cannot** manufacture one: `initialize_lines` runs once per code
 object and every caller `bpd` could restart in is already instrumented. tried and
 measured — the table is in place, `set_events` is cycled, `restart_events()` is
 called, and no event fires. so
-[nothing runs after the call](#the-other-three-refusals) stands.
+[nothing runs after the call](#the-other-four-refusals) stands.
 
-## the other three refusals
+## the other four refusals
 
 **no clean exit.** a frame is forced out by moving it to the point where a
 return's value is loaded, so that the loads and the return are all that runs.
@@ -739,10 +738,24 @@ def c(): f(); print(...)       a line event follows
 def c(): r = f(); return r     a line event follows
 ```
 
-that restriction also makes the dangerous case **unreachable** rather than
-merely unlikely. with `sorted(items, key=f)` the caller is suspended in a C call
-and no line event fires in it while `sorted` runs, so a rewind cannot happen in
-the middle of one. it is the case that restricts JVMTI's `PopFrame` too
+**not called directly.** this was written down as unreachable, on the grounds
+that a caller suspended in a C call gets no line event while it runs. it was
+reachable, and it is the case that restricts JVMTI's `PopFrame` too. `f_back`
+steps over native code, so a frame `sorted` called as its `key` has the frame
+that called `sorted` as its `f_back`, and the rewind was arranged against it.
+the forced return went into `sorted` rather than into that line — with `None`,
+the local cpython binds — `sorted` raised `TypeError` comparing it, the restart
+was abandoned as `caller_left`, and the program died of an exception bpd had
+caused. measured on 3.14, and
+`a_frame_called_through_native_code_is_refused_a_rewind_rather_than_returning_into_it`
+failed on it before the check
+
+it is refused now, `NotCalledDirectly`, read off the interpreter's own
+`previous` link — see [retry](restarts.md#what-is-decided-before-anything-is-let-go),
+which asks the same question for a different reason. it is asked **after** the
+caller's line is read, which names a frame no `CALL` entered — a property
+getter — more exactly. the reset still takes up a frame `sorted` called: it moves
+only the frame, and `sorted` is suspended in its call and never re-entered
 
 **no caller.** the outermost frame of the program has nothing above it but bpd's
 own bootstrap, and a restart is the caller making the call again
@@ -829,26 +842,79 @@ an exception leaving the caller before it reaches a line, and a third is the
 rewind landing somewhere other than the line it asked for — `Abandoned` is
 `non_exhaustive`, and this is not a closed set
 
-## and the gap that is known rather than closed
+no ordinary shape reaches a refusal there. every block shape was measured on
+3.13, 3.14 and 3.14t — a call in a `for` body, a `while` body, a `try`, a
+`try/finally`, a `with`, an `if`, a nested `for`, and each of those as the
+**last** statement of its block — and cpython accepted the rewind in all of
+them, including from a loop header back into its body
 
-**a restart cancelled by something else is not announced.** the client was told
-the restart was arranged; if a breakpoint, an exception, a pause or a stopped
-world holds the thread before the fresh frame is entered, the restart is taken
-off — it has to be, because an operation left armed keeps the interpreter from
-forgetting a single location for the rest of the run — and the client learns only
-about the stop it got
+## a restart something else holds the thread during
 
-saying so needs a report the debugger makes without being asked, which is a
-`Told` in `crates/bpd_core/src/parity.rs` and a `carriage_of` arm in both front
-ends. it is written down here rather than left for somebody to find
+the client was told the restart was arranged. if a breakpoint, an exception, a
+pause or a fork holds the thread before the restart is done, it is taken off
+there — the client may step, jump or ask for another restart at that stop, and
+an operation left armed under any of them would be carried out against a
+program it no longer describes. **the stop that took it off says so**:
+`taken_off` on `bpd_core::Stop`, naming the stop that arranged it, the frame,
+and what the program does instead, which is not the same at every point:
 
-no ordinary shape reaches either. every block shape was measured on 3.13, 3.14
-and 3.14t — a call in a `for` body, a `while` body, a `try`, a `try/finally`, a
-`with`, an `if`, a nested `for`, and each of those as the **last** statement of
-its block — and cpython accepted the rewind in all of them, including from a loop
-header back into its body. what the report exists for is that half a restart is a
-frame that returned and never came back, and a silence there would be
-indistinguishable from a restart that worked
+| how far it had got                         | `midway`        | what the program does instead                                                                |
+| ------------------------------------------ | --------------- | -------------------------------------------------------------------------------------------- |
+| a retry's exception had not been discarded | `propagating`   | the exception goes on, and the caller's handler runs as written                              |
+| the frame had been made to return          | `returned`      | the caller goes on from the call with the value the forced return loaded, and is not rewound |
+| the caller had been moved back to the call | `calling_again` | the call is made again, and runs on without the stop at its first line                       |
+| an unwind's frames above had not all left  | `unwinding`     | the frames already forced out returned what they loaded, the rest go on, nothing is reset    |
+
+DAP carries it as a console line sent **before** the `stopped` event, because
+`stopped` has no field for it and a client reading the stack on that event has to
+have been told already. MCP carries it on the stop as `taken_off`, with the
+sentence as its `note`. it is a field on the stop rather than a `Told` of its
+own, because it is a fact about why that stop's thread is not doing what it was
+told it would — and a report sent beside the stop is one a client can read in
+the wrong order
+
+what reaches the first two is ordinary. a forced return frees the frame's
+locals, so a `__del__` with a breakpoint in it holds the thread while the frame
+has returned and its caller is not yet rewound —
+`a_rewind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so`.
+for an unwind it is a `__del__` the target's own tail runs storing what the frame
+above returned —
+`an_unwind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so`
+— and not one of the forced-out frame's locals, because the unwind holds the
+frames above the target and a frame it holds keeps its locals until it is let
+go. a retry's is any `finally` — see
+[restarts at an exception stop](restarts.md#something-else-holding-the-thread-on-the-way).
+all three failed before the field existed: the stop carried nothing, and the
+client was left waiting for a `restarted` stop that was never coming
+
+`calling_again` has no test that reaches it. between the rewind and the fresh
+frame's first line the caller runs the prefix of its line, which was checked to
+be loads, and the frame runs its `RESUME` — so the only program code that can
+run there is what the interpreter's eval breaker runs at that `RESUME`: a signal
+handler, or a finaliser the garbage collector reaches. both are real and neither
+is something a test can place on one instruction
+
+a **stopped world** does not take it off. parking is not a stop of the parked
+thread's: nothing is asked of a parked thread, and it goes on from the same line
+when the world is let go, so what it was carrying out is still true of it
+
+## the caller's move, and its unbound locals
+
+the rewind moves the caller back to the call, and that move is an assignment to
+`f_lineno` like any other: cpython binds every unbound local of the caller to
+`None` and warns about it into the program's stderr. it used to be left that
+way, so a caller's local assigned after the call read `None` rather than raising
+`UnboundLocalError` when the line ran again, and the program's own
+`warnings.showwarning` was handed `assigning None to 1 unbound local` about a
+move it never made — measured, and
+`a_rewind_leaves_the_callers_unbound_locals_unbound` failed on both. the line runs
+again from its start and was checked against those names as the program left
+them, so they are bound first, which keeps cpython quiet, and emptied again
+after the move through the calibrated layout — the same move a
+[retry](restarts.md#the-two-things-the-move-does-besides-moving-put-back) makes.
+`bound_to_none` in the answer is about the **restarted** frame's own move to its
+exit, which is reported rather than undone: that frame is about to return, and
+the names are gone with it
 
 ## stepping and breakpoints across a jump
 
@@ -882,10 +948,13 @@ being rewritten into something vaguer or caught into a `false`:
 | from an exception stop         | `can only jump from a 'line' trace event`               |
 
 the last two are worth stating, because they are stops `bpd` produces routinely:
-the entry stop is reported from `PY_START` and a raised or uncaught exception
-from `RAISE` or `PY_UNWIND`, and cpython permits a move from none of them. the
-frame does not move, and the position in the answer is read off the frame the
-same way a successful move's is
+the entry stop is reported from `PY_START`, a step out lands in an
+`INSTRUCTION`, and a raised or uncaught exception is reported from `RAISE` or
+`PY_UNWIND`, and cpython permits a move from none of them. it asks about the
+**thread**, so no frame of such a stop moves, and a restart asked there is
+refused by `bpd` before anything is tried, naming the event and cpython's
+sentence. at an exception stop a frame can instead be **retried** through its
+caller — see [restarts at an exception stop](restarts.md)
 
 ## reaching it
 
@@ -944,7 +1013,10 @@ be restarted, and intellij greys its reset frame action out only on an explicit
 offer up on a frame bpd was never going to restart was a refusal. a template
 frame is always `false`
 
-it is decided by `decide` in `crates/bpd_agent/src/frames.rs`, which is the
+which rule decides it is the stop's: at a stop held in an event cpython moves
+nothing from, every frame is `false`, and at an exception stop a frame is
+offered exactly when it can be [retried](restarts.md#retry). at a line it is
+decided by `decide` in `crates/bpd_agent/src/frames.rs`, which is the
 function restart frame itself decides with, asked as `again: either` would ask
 it — so the two cannot drift. `false` is said only where the restart would
 certainly refuse. what nothing can decide in advance is whether cpython accepts

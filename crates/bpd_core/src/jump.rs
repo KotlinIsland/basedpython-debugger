@@ -248,6 +248,121 @@ fn named(names: &[String]) -> String {
         .join(", ")
 }
 
+/// what retrying a frame from an exception stop arranged
+///
+/// **nothing was moved, and nothing could be.** cpython moves no frame while
+/// the thread is in a `RAISE` or a `PY_UNWIND` — see [`Blocked::NotAtALine`].
+/// what it does deliver is a line event in the first frame on the way down that
+/// has a `try` or a `with` around where it is, and the caller was checked to be
+/// one. so the exception is let go and propagates as the program's own
+/// unwinding, and at that line event, before the handler has run anything of
+/// the program, the caller is rewound to the call — which discards the
+/// exception — and makes the call again
+///
+/// what that buys over a restart from a line is the cleanup. the frames the
+/// exception leaves on its way run their own `finally` blocks and `__exit__`
+/// methods, **once**, exactly as they would have without a debugger: measured
+/// on 3.13, 3.14, 3.14t and 3.15, against a callee with a `with` and a
+/// `try/finally` of its own, both ran for the call that raised and then again
+/// for the retried call, and the caller's own `with` stayed open across the
+/// retry and was exited once at the end. nothing is forced to return, so no
+/// value the program never computed is written anywhere
+///
+/// the unit is still the caller's **line**: it runs again from its start. only
+/// what ran before the call is asked about, because the rest of the line never
+/// ran — the call raised
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Retrying {
+    /// the frame being retried, where it was when the exception was in flight
+    pub frame: Where,
+
+    /// the exception that will be discarded when the caller is rewound
+    pub discarding: PythonError,
+
+    /// the frames the exception will leave on its way, innermost first
+    ///
+    /// the frame being retried is the last of them. each runs its own cleanup
+    /// as it goes — that is the program unwinding, not bpd — and each is gone
+    /// afterwards, as it would have been
+    pub unwound: Vec<Where>,
+
+    /// the caller, at the line it is going to run again
+    pub caller: Where,
+
+    /// the line of the caller's handler where the rewind is made
+    ///
+    /// the `finally`, the `except` or the `with` line around the call, which is
+    /// where cpython delivers the line event. the rewind happens before that
+    /// line runs anything, so an `except` there never matches and a `with`'s
+    /// `__exit__` is not called — the block stays open around the retried call
+    pub handler_line: u32,
+
+    /// breakpoints on the call line that will not fire for the pass the rewind
+    /// lands in
+    ///
+    /// no `LINE` event is delivered for the line a jump moves to. they are still
+    /// set and fire the next time the line runs
+    pub unannounced: Vec<u32>,
+
+    /// how the program was moving while this was arranged
+    pub mode: Mode,
+}
+
+impl Retrying {
+    /// what a retry does that neither protocol has a field for
+    ///
+    /// here for the reason [`Restarting::told`] is: both front ends render it,
+    /// and a claim about the program worded twice is trusted twice
+    #[must_use]
+    pub fn told(&self) -> Vec<String> {
+        let mut told = vec![format!(
+            "the thread has been let go with `{}` still in flight. it propagates \
+             as the program's own unwinding, leaving {} — each runs its own \
+             `finally` blocks and `__exit__` methods, once, as it would have \
+             without a debugger. when it reaches `{}` at line {}, before \
+             anything there runs, `{}` is rewound to line {} and runs the \
+             **whole** line again, discarding the exception",
+            self.discarding,
+            named(
+                &self
+                    .unwound
+                    .iter()
+                    .map(|frame| frame.function.clone())
+                    .collect::<Vec<_>>()
+            ),
+            self.caller.function,
+            self.handler_line,
+            self.caller.function,
+            self.caller.line,
+        )];
+        told.push(format!(
+            "if something on the way catches it, or raises another exception, \
+             the program goes on as it would have and the retry is abandoned \
+             where control leaves `{}` — the stop that says so names which",
+            self.frame.function,
+        ));
+        told.push(
+            "nothing the call that raised did is undone: a global it wrote, an \
+             argument it mutated, a file it opened stay as they are, and the \
+             retried call runs against them"
+                .to_string(),
+        );
+        if !self.unannounced.is_empty() {
+            told.push(format!(
+                "breakpoint(s) {} are on line {}, which the rewind moves to, and \
+                 will not fire for the pass it lands in. they are still set",
+                self.unannounced
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.caller.line,
+            ));
+        }
+        told
+    }
+}
+
 /// what became of a restart
 ///
 /// deliberately not a `bool` and deliberately not [`Jumped`]: the two outcomes
@@ -266,12 +381,11 @@ pub enum Restarted {
     /// which of [`crate::Abandoned`]'s reasons it was, a list that is
     /// `non_exhaustive` and is not enumerated here for that reason
     ///
-    /// **those two are not exhaustive, and that is a known gap.** anything else
-    /// that holds this thread first — a breakpoint, an exception, a pause, a
-    /// stopped world — takes the restart off, and then neither arrives. closing
-    /// it needs a report the debugger makes without being asked, which is a
-    /// [`crate::Told`] and a `carriage_of` arm in both front ends; until then
-    /// the sentence says so rather than reading as a disjunction it is not
+    /// or a third: anything else that holds this thread first — a breakpoint,
+    /// an exception, a pause — takes the restart off, and the stop it makes
+    /// says so in [`crate::Stop::taken_off`]. a stopped world does not take it
+    /// off: a parked thread is asked nothing, and carries on with it when the
+    /// world goes
     Arranged(Restarting),
 
     /// the frame was run again where it stood, and the thread is still in it
@@ -289,6 +403,18 @@ pub enum Restarted {
     /// have returned — or as [`crate::StopReason::RestartAbandoned`] if the
     /// frame left before the unwinding reached it
     Unwinding(Unwinding),
+
+    /// at an exception stop: the exception is let go, and the frame's caller
+    /// will be rewound to the call when the exception reaches it
+    ///
+    /// **the thread has been let go**, as for [`Restarted::Arranged`], and the
+    /// same two stops can follow: [`crate::StopReason::Restarted`] at the first
+    /// line of the fresh frame, or [`crate::StopReason::RestartAbandoned`]
+    /// saying why the retry was not made — or a stop of something else that
+    /// held the thread first, a breakpoint in a `finally` on the way being the
+    /// ordinary one, which took the retry off and says so in
+    /// [`crate::Stop::taken_off`]. see [`Retrying`]
+    Retrying(Retrying),
 
     /// cpython refused to move the frame to an exit on any of its lines
     ///
@@ -515,11 +641,10 @@ pub enum Unrestartable {
 
     /// the caller's line makes more than one call, and all of them would re-run
     ///
-    /// `[f(), f()]`, `sorted(items, key=f)`, a conditional expression with a
-    /// call in each branch. the unit of a rewind is the line, so a line with two
-    /// calls on it re-runs a call that had **already completed** — measured: the
-    /// caller's own list gains an entry, and a sort re-runs its key function for
-    /// every element it had already compared
+    /// `[f(), f()]`, a conditional expression with a call in each branch. the
+    /// unit of a rewind is the line, so a line with two calls on it re-runs a
+    /// call that had **already completed** — measured: the caller's own list
+    /// gains an entry
     ///
     /// counted over **every** range the line has rather than the one the caller
     /// is stopped in. `co_lines` yields a range per contiguous run, and a
@@ -549,11 +674,6 @@ pub enum Unrestartable {
     /// copy boundary, which is [`Unrestartable::CopiedLine`] and a different
     /// fact — reporting that as this one told a caller that already binds its
     /// result to a name to bind its result to a name
-    ///
-    /// the same restriction is what makes the dangerous case unreachable rather
-    /// than merely unlikely: with the caller suspended in a C call — the
-    /// `sorted(items, key=f)` shape — no line event fires in it either, so a
-    /// rewind cannot happen in the middle of one
     NothingRunsAfterTheCall {
         /// the caller's line the call is on
         line: u32,
@@ -761,6 +881,86 @@ pub enum Unrestartable {
         /// the caller's line the call is on
         line: u32,
     },
+
+    /// at an exception stop: nothing in the caller catches or cleans up around
+    /// the call, so the exception passes through it without a line event
+    ///
+    /// a frame moves only from a line event, and while an exception is in
+    /// flight cpython delivers one in a frame it passes through **exactly when
+    /// that frame has a handler covering where it is** — a `try` or a `with`.
+    /// measured on 3.13, 3.14, 3.14t and 3.15: a frame without one gets a
+    /// `RAISE` and a `PY_UNWIND` and nothing else, and `frame_lineno_set_impl`
+    /// answers `can only jump from a 'line' trace event` to both. so the caller
+    /// is never somewhere it can be rewound from
+    ///
+    /// decided off the caller's exception table, which is what cpython itself
+    /// looks a handler up in
+    NoHandlerAroundTheCall {
+        /// the caller's line the call is on
+        line: u32,
+    },
+
+    /// at an exception stop: the handler around the call executes something
+    /// before cpython delivers a line event in it
+    ///
+    /// the handler is entered and runs straight through until its first
+    /// instruction on a line other than the call's — that is where the line
+    /// event is, measured against the interpreter in 16 shapes on 3.13, 3.14,
+    /// 3.14t and 3.15 with no disagreement. what may come before it is an allow
+    /// list, `PUSH_EXC_INFO` and loads. anything else has run, and may have
+    /// changed what the exception is or whether it is handled, before there is
+    /// a moment to rewind from. the common shape is a call inside an `except`
+    /// body: the handler around it is the cleanup that ends the `except`, and
+    /// it runs `POP_EXCEPT` on no line at all and re-raises — measured on all
+    /// four builds
+    HandlerRunsBeforeItsLine {
+        /// the caller's line the call is on
+        line: u32,
+        /// the first instruction of the handler not on the allow list
+        opcode: String,
+    },
+
+    /// at an exception stop: the caller's line made calls that finished before
+    /// the one that raised, and a retry runs the line from its start
+    ///
+    /// only the calls **before** it count. the rest of the line never ran — the
+    /// call raised — so the retried call runs them once, as the program would
+    /// have
+    FinishedCallsBeforeIt {
+        /// the caller's line the call is on
+        line: u32,
+        /// how many calls on it finished before the one that raised
+        finished: u32,
+    },
+
+    /// the frame was not called by its caller's line directly
+    ///
+    /// something native stands between them: `sorted`'s `key`, a class whose
+    /// `__init__` the type's call runs, a C function calling back into python.
+    /// `f_back` skips native code, so the caller looks like the frame that made
+    /// the call — but the call its line makes is to the native code, and
+    /// running the line again runs **that** again from the start. the first
+    /// fresh frame of this function it made would be a different call: the key
+    /// of the first element rather than of the one that raised
+    ///
+    /// read off the interpreter's own link from the frame to the one below it,
+    /// which on a direct call is the caller's frame and on any other is a frame
+    /// the interpreter pushed for the native call
+    ///
+    /// asked of the rewind as well as the retry. the rewind's forced return
+    /// goes to the native code, and before this was asked a key function's
+    /// went into `sorted` — with `None`, the local cpython binds — which raised
+    /// `TypeError` comparing it, and the program died of an exception bpd had
+    /// caused
+    NotCalledDirectly {
+        /// the caller's line the call is on
+        line: u32,
+    },
+
+    /// bpd could not establish how this interpreter links a frame to the one
+    /// below it, so it cannot tell a direct call from one made through native
+    /// code
+    LinkUnknown,
 }
 
 /// which of the two ways to run a frame again
@@ -835,6 +1035,86 @@ pub enum Blocked {
         /// what stopped the caller being rewound to the call
         through_the_caller: Unrestartable,
     },
+
+    /// the thread is held in an event cpython moves no frame from
+    ///
+    /// **the question is about the thread, not the frame.**
+    /// `frame_lineno_set_impl` switches on `tstate->what_event` and permits a
+    /// move only from `PY_RESUME`, `JUMP`, `BRANCH`, `LINE` and `PY_YIELD` —
+    /// measured on 3.13, 3.14, 3.14t and 3.15, a suspended ancestor of the
+    /// raising frame is refused at a `RAISE` exactly as the raising frame is.
+    /// so at such a stop every frame of the stack is refused for the same
+    /// reason, and neither mechanism is worth asking about
+    ///
+    /// an exception stop reaches this only when running the frame again where
+    /// it stands was asked for: through the caller, it is retried instead — see
+    /// [`Retrying`]
+    NotAtALine {
+        /// the event the thread is held in
+        held_in: HeldIn,
+    },
+}
+
+/// the event a held thread is inside, when it is not a line
+///
+/// what restart frame can do is decided by this, because it is what cpython
+/// decides a move by. a thread held at a line can be moved; one held anywhere
+/// else cannot, and one held with an exception in flight can have a frame
+/// retried once the exception reaches its caller
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldIn {
+    /// a frame's `PY_START` — the entry stop, and a template breakpoint
+    Start,
+    /// an `INSTRUCTION` event — where a step out of a frame lands
+    Instruction,
+    /// a frame's `PY_RETURN` — where a retry finds the exception was caught
+    Return,
+    /// a `RAISE`, with the exception in flight
+    Raise,
+    /// a `PY_UNWIND`, with the exception in flight
+    Unwind,
+    /// no monitoring event at all — a stop made from a hook the interpreter
+    /// calls outside `sys.monitoring`, such as one run after a fork
+    NoEvent,
+}
+
+impl HeldIn {
+    /// what cpython answers a move made from here, word for word
+    ///
+    /// `frame_lineno_set_impl` in cpython's `Objects/frameobject.c`, and
+    /// measured: a `PY_START` callback gets the first, every other event
+    /// outside the permitted ones the second, and code running outside any
+    /// callback the third
+    #[must_use]
+    pub const fn cpython_says(self) -> &'static str {
+        match self {
+            Self::Start => "can't jump from the 'call' trace event of a new frame",
+            Self::Instruction | Self::Return | Self::Raise | Self::Unwind => {
+                "can only jump from a 'line' trace event"
+            }
+            Self::NoEvent => "f_lineno can only be set in a trace function",
+        }
+    }
+
+    /// whether an exception is in flight, which is what a retry needs
+    #[must_use]
+    pub const fn in_flight(self) -> bool {
+        matches!(self, Self::Raise | Self::Unwind)
+    }
+}
+
+impl std::fmt::Display for HeldIn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Start => "the `PY_START` event of a frame that has not run yet",
+            Self::Instruction => "an `INSTRUCTION` event, part way through a line",
+            Self::Return => "the `PY_RETURN` event of a frame that is returning",
+            Self::Raise => "a `RAISE` event, with the exception in flight",
+            Self::Unwind => "a `PY_UNWIND` event, with the exception in flight",
+            Self::NoEvent => "no monitoring event at all",
+        })
+    }
 }
 
 impl std::fmt::Display for Blocked {
@@ -860,6 +1140,27 @@ impl std::fmt::Display for Blocked {
                  suspended in the call, and {in_place}. rewinding its caller to \
                  the call instead builds a frame that has never run, and \
                  {through_the_caller}"
+            ),
+            Self::NotAtALine { held_in } if held_in.in_flight() => write!(
+                formatter,
+                "the thread is held in {held_in}, and cpython moves no frame from \
+                 there — `{}` — about the thread rather than the frame. running a \
+                 frame again where it stands is a move made while the thread is \
+                 held, so it cannot be done at this stop. retrying the frame \
+                 through its caller is a different operation, made after the \
+                 exception has propagated to the caller: ask for `either` or \
+                 `through_the_caller`, and it is done or refused with its own \
+                 reason",
+                held_in.cpython_says()
+            ),
+            Self::NotAtALine { held_in } => write!(
+                formatter,
+                "the thread is held in {held_in}, and cpython moves a frame only \
+                 from a line, a jump, a branch, a resume or a yield — to anything \
+                 else it answers `{}`, and it asks that about the thread rather \
+                 than the frame, so no frame of this stack can be moved from \
+                 here. step to a line and restart from there",
+                held_in.cpython_says()
             ),
         }
     }
@@ -1641,6 +1942,59 @@ impl std::fmt::Display for Unrestartable {
                  bpd rather than something to change about the program — please \
                  report the line, and set the next statement by hand meanwhile"
             ),
+            Self::NoHandlerAroundTheCall { line } => write!(
+                formatter,
+                "the exception is still in flight, and cpython moves no frame \
+                 until it delivers a line event — which, while an exception \
+                 passes through a frame, it does only in a frame with a `try` or \
+                 a `with` around where it is. the caller's call on line {line} \
+                 has neither, so the exception leaves the caller with only a \
+                 `RAISE` and a `PY_UNWIND`, and cpython answers `can only jump \
+                 from a 'line' trace event` to both. there is never a moment to \
+                 rewind it from. a frame further down whose caller catches or \
+                 cleans up around its call can be retried; so can this one, from \
+                 a breakpoint before the raise"
+            ),
+            Self::HandlerRunsBeforeItsLine { line, opcode } => write!(
+                formatter,
+                "the exception is still in flight and the caller's call on line \
+                 {line} is inside a handler, but the handler executes \
+                 `{opcode}` before cpython delivers a line event in it — so it \
+                 would have run, and could have changed what the exception is or \
+                 whether it is handled, before there was a moment to rewind the \
+                 caller. a call inside an `except` body meets this: the handler \
+                 around it is the cleanup that ends the `except`, which runs \
+                 `POP_EXCEPT` on no line at all and re-raises"
+            ),
+            Self::FinishedCallsBeforeIt { line, finished } => write!(
+                formatter,
+                "the caller's line {line} made {finished} call{} that finished \
+                 before the one that raised, and a retry runs the whole line \
+                 again from its start — so {} would run a second time. what \
+                 comes after the call that raised never ran, and is not counted. \
+                 put the call on a line of its own and it can be retried",
+                if *finished == 1 { "" } else { "s" },
+                if *finished == 1 { "it" } else { "they" },
+            ),
+            Self::NotCalledDirectly { line } => write!(
+                formatter,
+                "the frame was not called by the caller's line {line} directly: \
+                 native code stands between them — `sorted`'s `key`, a class's \
+                 `__init__` run by calling the class, a C function calling back. \
+                 a value this frame was made to return would go to that native \
+                 code rather than to the line, and running the line again would \
+                 run the native call again from its start, whose first fresh \
+                 frame of this function would be a different call from this one. \
+                 bpd read this off the interpreter's own link from the frame to \
+                 the one below it"
+            ),
+            Self::LinkUnknown => write!(
+                formatter,
+                "bpd could not establish how this interpreter links a frame to \
+                 the one below it, so it cannot tell a direct call from one made \
+                 through native code — and running the caller's line again is \
+                 only the same call when it is direct"
+            ),
             Self::NamespaceIsNotADict {
                 whose: Whose::TheCaller,
                 access: Access::Writes,
@@ -1786,7 +2140,7 @@ mod tests {
         // discriminant combination that arises
         assert_eq!(
             every_refusal().len(),
-            24,
+            29,
             "a row was added or removed; check it is one that arises and say so \
              in the note above"
         );
@@ -2001,6 +2355,44 @@ mod tests {
                 vec![],
             ),
             (
+                Unrestartable::NoHandlerAroundTheCall { line: 14 },
+                vec![
+                    "line 14",
+                    "`try` or a `with`",
+                    "can only jump from a 'line' trace event",
+                ],
+                // a caller with no handler is not one the user is told to
+                // change: the frame below can be retried, or this one from a
+                // breakpoint, and both are said
+                vec!["put the call"],
+            ),
+            (
+                Unrestartable::HandlerRunsBeforeItsLine {
+                    line: 15,
+                    opcode: "POP_EXCEPT".to_string(),
+                },
+                vec!["line 15", "`POP_EXCEPT`", "`except` body"],
+                vec![],
+            ),
+            (
+                Unrestartable::FinishedCallsBeforeIt {
+                    line: 16,
+                    finished: 1,
+                },
+                vec!["line 16", "1 call that finished", "never ran"],
+                vec!["1 calls"],
+            ),
+            (
+                Unrestartable::NotCalledDirectly { line: 17 },
+                vec!["line 17", "native code", "`sorted`", "a different call"],
+                vec![],
+            ),
+            (
+                Unrestartable::LinkUnknown,
+                vec!["links a frame", "direct call"],
+                vec![],
+            ),
+            (
                 // the frame's own exit, blocked by a **read** through the
                 // globals pair. it is one of possibly several blocked lines, not
                 // the only way out — the agent records the first it meets
@@ -2166,6 +2558,64 @@ mod tests {
         // an object, never a string, for the reason a refused jump's is
         assert!(json["error"].is_object(), "was {}", json["error"]);
         assert_eq!(json["error"]["kind"], "ValueError");
+    }
+
+    #[test]
+    fn a_stop_nothing_moves_from_is_refused_with_cpythons_own_sentence() {
+        // the sentence is cpython's, and the advice differs by whether an
+        // exception is in flight: only then is there another way to ask
+        for held_in in [
+            HeldIn::Start,
+            HeldIn::Instruction,
+            HeldIn::Return,
+            HeldIn::Raise,
+            HeldIn::Unwind,
+            HeldIn::NoEvent,
+        ] {
+            let said = Blocked::NotAtALine { held_in }.to_string();
+            assert!(said.contains(held_in.cpython_says()), "{said}");
+            assert!(said.contains("rather than the frame"), "{said}");
+            assert_eq!(
+                said.contains("through_the_caller"),
+                held_in.in_flight(),
+                "only a stop with an exception in flight can retry: {said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_says_which_frames_the_exception_leaves_and_that_the_line_runs_again() {
+        let at = |line, function: &str| Where {
+            file: "/tmp/p/app.py".to_string(),
+            line,
+            function: function.to_string(),
+        };
+        let retrying = Retrying {
+            frame: at(30, "flaky"),
+            discarding: bpd_core_error(),
+            unwound: vec![at(30, "flaky"), at(40, "deeper")],
+            caller: at(50, "main"),
+            handler_line: 52,
+            unannounced: vec![50],
+            mode: Mode::NonStop,
+        };
+        let told = retrying.told().join(" ");
+        for wanted in [
+            "`flaky`, `deeper`",
+            "once",
+            "line 52",
+            "line 50",
+            "**whole** line",
+            "abandoned",
+            "breakpoint(s) 50",
+        ] {
+            assert!(told.contains(wanted), "{wanted:?} missing from: {told}");
+        }
+        let json =
+            serde_json::to_value(Restarted::Retrying(retrying)).expect("Restarted serialises");
+        assert_eq!(json["restarted"], "retrying");
+        assert_eq!(json["handler_line"], 52);
+        assert!(json["discarding"].is_object(), "was {}", json["discarding"]);
     }
 
     #[test]

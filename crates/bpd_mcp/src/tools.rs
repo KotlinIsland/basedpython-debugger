@@ -1156,9 +1156,10 @@ pub fn tools() -> Vec<Tool> {
                 fresh frame, or `restart_abandoned` when it could not be finished \
                 — the frame gone and the call not made again, with that stop \
                 carrying which of several reasons it was. a **third** thing can \
-                happen and is a known gap: another stop (a breakpoint, an \
-                exception, a pause, a stopped world) reaching this thread first \
-                takes the restart off, and neither of those two arrives.\n\n\
+                happen: another stop (a breakpoint, an exception, a pause) \
+                reaching this thread first takes the restart off, and that stop \
+                carries `taken_off` saying so and what the program does \
+                instead.\n\n\
                 **it runs no block cleanup.** forcing the frame out is an \
                 `f_lineno` jump, so a `with` the frame was inside gets no \
                 `__exit__` and a `try` gets no `finally` — measured with a plain \

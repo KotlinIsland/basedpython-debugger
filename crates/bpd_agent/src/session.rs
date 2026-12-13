@@ -355,7 +355,7 @@ fn restarting(
             // armed before the answer goes out, for the reason a rewind is: a
             // client which reads it and asks something of this session must not
             // find a thread that is neither held nor watched for
-            unwinds::arm(python, thread, &target, &above, function)?;
+            unwinds::arm(python, thread, ticket.stop, &target, &above, function)?;
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {
                 restarted: bpd_core::Restarted::Unwinding(unwinding),
@@ -373,10 +373,48 @@ fn restarting(
             // armed before the answer goes out, so that a client which reads it
             // and asks something of this session cannot find a thread that is
             // neither held nor watched for
-            restarts::arm(python, thread, &caller, call_line, from, function, &code)?;
+            restarts::arm(
+                python,
+                thread,
+                ticket.stop,
+                &caller,
+                call_line,
+                from,
+                function,
+                &code,
+            )?;
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {
                 restarted: bpd_core::Restarted::Arranged(restarting),
+            });
+            Ok(Answered::Restarting)
+        }
+        frames::Restart::Retrying {
+            retrying,
+            frame,
+            caller,
+            exception,
+            line,
+            function,
+            code,
+            leaving_now,
+        } => {
+            // armed before the answer goes out, for the reason a rewind is
+            restarts::arm_retry(
+                python,
+                thread,
+                ticket.stop,
+                &frame,
+                &caller,
+                &exception,
+                &line,
+                function,
+                &code,
+                leaving_now,
+            )?;
+            stops::leave(ticket.stop);
+            attach::send(&FromAgent::Restarting {
+                restarted: bpd_core::Restarted::Retrying(retrying),
             });
             Ok(Answered::Restarting)
         }
@@ -388,6 +426,20 @@ fn restarting(
 /// on return, the interpreter's instrumentation matches whatever breakpoint set
 /// the engine left behind
 pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyResult<()> {
+    stop_taking_off(python, None, thread, reason)
+}
+
+/// [`stop`], for a hold that took off a restart an earlier stop arranged
+///
+/// the stop carries it, because the client was told that restart was arranged
+/// and this is the only place it can learn it will not happen — see
+/// [`bpd_core::TakenOff`]
+pub(crate) fn stop_taking_off(
+    python: Python<'_>,
+    taken_off: Option<bpd_core::TakenOff>,
+    thread: u64,
+    reason: StopReason,
+) -> PyResult<()> {
     // a session being given back holds nothing: the thread that was on its way
     // here when the detach began goes on as though nothing had stopped it
     #[cfg(unix)]
@@ -402,7 +454,7 @@ pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyRes
     // so the rest of the program runs meanwhile. this thread is about to wait
     // for the engine either way
     python.detach(crate::stream::flush);
-    let ticket = stops::enter(thread, reason, frames::holding(python)?);
+    let ticket = stops::enter(thread, reason, frames::holding(python)?, taken_off);
     let mut stopped = frames::begin(python, ticket.stop);
     let mut stepping = None;
     let mut restarting = false;

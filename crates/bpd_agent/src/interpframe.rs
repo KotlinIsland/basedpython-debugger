@@ -316,6 +316,117 @@ fn calibrate(python: Python<'_>) -> PyResult<Option<Layout>> {
     })
 }
 
+/// whether `frame` was called by `caller` directly, with nothing native between
+///
+/// `f_back` cannot say: it is `_PyFrame_GetFirstComplete` of the interpreter's
+/// own `previous` link, which steps over the frames cpython pushes for a call
+/// out to native code and back — the entry frame of `sorted` calling its key,
+/// the shim of a class call running `__init__`. so a frame called through one
+/// has the same `f_back` as a frame called directly. `previous` itself is the
+/// caller's own data on a direct call and one of those frames on any other,
+/// and that is what is compared
+///
+/// read only, and only of two frames the thread is executing — the frame and
+/// every frame below it are live while a stop holds the thread
+pub(crate) fn called_directly(
+    frame: &Bound<'_, PyAny>,
+    caller: &Bound<'_, PyAny>,
+) -> PyResult<Result<bool, Unreachable>> {
+    let python = frame.py();
+    let Some(layout) = layout(python)? else {
+        return Ok(Err(Unreachable::Uncalibrated));
+    };
+    let Some(previous) = previous(python, layout)? else {
+        return Ok(Err(Unreachable::Uncalibrated));
+    };
+    let (Some(data), Some(below)) = (
+        data_of(&layout, frame, &frame.getattr("f_code")?)?,
+        data_of(&layout, caller, &caller.getattr("f_code")?)?,
+    ) else {
+        return Ok(Err(Unreachable::NotItsOwnCode));
+    };
+    // SAFETY: `data` was checked to hold this frame's own code object, so it is
+    // this frame's data, and `previous` is a header word before `localsplus`
+    // that every frame has. a read
+    let linked = unsafe { data.add(previous).read() };
+    Ok(Ok(linked == below as usize))
+}
+
+/// the word of `_PyInterpreterFrame` holding `previous`, calibrated once
+///
+/// `None` when the probe did not find exactly one word holding its caller
+fn previous(python: Python<'_>, layout: Layout) -> PyResult<Option<usize>> {
+    static PREVIOUS: OnceLock<Option<usize>> = OnceLock::new();
+    if let Some(found) = PREVIOUS.get() {
+        return Ok(*found);
+    }
+    let calibrated = calibrate_previous(python, layout)?;
+    Ok(*PREVIOUS.get_or_init(|| calibrated))
+}
+
+/// the probe the link is matched against: one python function calling another
+///
+/// `inner` hands its own frame and its caller's to the scan while both are
+/// executing, so both frames' data is on the thread's data stack and live for
+/// the whole of it. a plain function called by `CALL` is pushed by the
+/// interpreter inline, so `inner`'s `previous` is `outer`'s data — unless a PEP
+/// 523 frame evaluator is installed, which makes every call native, and then
+/// nothing matches and the link is reported unknown rather than guessed
+const LINK_PROBE: &str = "import sys
+
+
+def outer(scan):
+    return inner(scan)
+
+
+def inner(scan):
+    return scan(sys._getframe(0), sys._getframe(1))
+";
+
+/// find the word holding `previous` by matching it against a known caller
+///
+/// the scan is of the header words only — before `localsplus` — of a frame
+/// whose data was checked to hold its own code object, and **one match or
+/// none**, for the reason [`calibrate`] gives
+fn calibrate_previous(python: Python<'_>, layout: Layout) -> PyResult<Option<usize>> {
+    let builtins = python.import("builtins")?;
+    let namespace = PyDict::new(python);
+    let compiled =
+        builtins.call_method1("compile", (LINK_PROBE, "<bpd frame link probe>", "exec"))?;
+    builtins.call_method1("exec", (compiled, &namespace))?;
+    let Some(outer) = namespace.get_item("outer")? else {
+        unreachable!("the probe source defines `outer`, and `exec` has just run it")
+    };
+    let scan = pyo3::types::PyCFunction::new_closure(
+        python,
+        Some(c"scan"),
+        None,
+        move |arguments: &Bound<'_, pyo3::types::PyTuple>,
+              _: Option<&Bound<'_, PyDict>>|
+              -> PyResult<Vec<usize>> {
+            let inner = arguments.get_item(0)?;
+            let outer = arguments.get_item(1)?;
+            let (Some(data), Some(below)) = (
+                data_of(&layout, &inner, &inner.getattr("f_code")?)?,
+                data_of(&layout, &outer, &outer.getattr("f_code")?)?,
+            ) else {
+                return Ok(Vec::new());
+            };
+            Ok((0..layout.localsplus)
+                .filter(|word| *word != layout.executable)
+                // SAFETY: a header word of a frame that is executing, whose data
+                // was checked to hold its own code object. a read
+                .filter(|word| unsafe { data.add(*word).read() } == below as usize)
+                .collect())
+        },
+    )?;
+    let found: Vec<usize> = outer.call1((scan,))?.extract()?;
+    Ok(match found.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    })
+}
+
 /// whether this frame's data can be reached at all, before anything is written
 ///
 /// the calibration and the code-object check, made **before** the jump that a

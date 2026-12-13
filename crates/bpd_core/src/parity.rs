@@ -758,6 +758,7 @@ pub fn ran() -> Vec<Running> {
                 thread: mark::RUNNING,
                 reason: StopReason::Entry,
                 holding: Vec::new(),
+                taken_off: None,
             }
             .in_session(SessionId::new(
                 NonZeroU64::new(1).expect("the first session is not zero"),
