@@ -45,6 +45,7 @@ pub mod spawn;
 pub mod stop;
 pub mod thread;
 pub mod value;
+pub mod watch;
 
 pub use breakpoint::{
     Binding, Evaluation, HitCondition, LogRecord, NoArming, Resolved, Site, SourceBreakpoint,
@@ -95,6 +96,9 @@ pub use stop::{
 };
 pub use thread::{Progress, ThreadState, Where, Which};
 pub use value::{Content, Detail, Entry, Evaluated, Omitted, Pair, Repr, Selection, Value};
+pub use watch::{
+    Change, DataBreakpoint, Held, Holder, Hop, Target, Unwatchable, WatchAccess, Watchable, Write,
+};
 
 /// the environment variable `bpd dap --connect` reads the token it presents
 /// to its client from

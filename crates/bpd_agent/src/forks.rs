@@ -256,6 +256,9 @@ fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
     if !attach::detach() {
         return Ok(());
     }
+    // the parent's places are named by the parent's session. the child's, if
+    // it gets one, was given none — see `crate::watches::abandon`
+    crate::watches::abandon();
     if !debugging_children() {
         return events::disarm(python);
     }

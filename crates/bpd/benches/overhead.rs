@@ -21,7 +21,7 @@
 //! the comparison includes each one's own front end rather than only its event
 //! path. that is what a user pays either way
 //!
-//! there are three groups, and they answer three different questions:
+//! there are four groups, and they answer four different questions:
 //!
 //! - **`session`** — wall clock for the whole thing. what somebody waits for
 //! - **`run`** — the program's own clock over its own work, so the fixed cost of
@@ -29,6 +29,11 @@
 //!   *line* is a claim about, and the one that can contradict it
 //! - **`attach`** — where `bpd`'s fixed cost goes, which turns out to be mostly
 //!   one thing
+//! - **`watch`** — what a data breakpoint costs, on the program's own clock: the
+//!   `writes` workload bare, under `bpd` held once and released, and held once
+//!   to watch each of three keys — one written fifty times, one of the dict the
+//!   loop writes on every iteration that is never written itself, and one of a
+//!   dict the loop never touches
 //!
 //! nothing here takes a debugger's word for the run having happened. every
 //! workload's exit code is the answer it computed, and it is asserted to be
@@ -140,6 +145,47 @@ const HELD_LINES: &[(&str, &str, u32)] = &[
     ("one breakpoint, never hit", "# breakpoint reached never", 0),
 ];
 
+/// the workload the `watch` rows are measured on
+///
+/// a dict written a million times. a dict watcher is told of every mutation of
+/// a dict it watches, whichever key it is of, so a watch on one key of a dict
+/// the hot loop writes is the dearest a data breakpoint can be
+const WRITES: &str = include_str!("workloads/writes.py");
+
+/// the line a session is held on to set the data breakpoint, before the
+/// program's clock starts
+const WATCH_FROM: &str = "# held here to set the data breakpoint";
+
+/// what the data breakpoint rows watch, and how many times each is written
+///
+/// the counts are **asserted**, for the reason the breakpoint rows' are: a watch
+/// that was never told of a write posts the fastest row in the table. `None` is
+/// the control — held and released at the same line, with nothing watched — so
+/// what the other three add is the watch and nothing else
+///
+/// the second and third are what separate the two halves of the cost. `quiet`
+/// is a key of the dict the loop writes on every iteration and is never written
+/// itself, so every write is a callback and none is a stop. `untouched` is a
+/// dict the loop never writes, so a watch on it should cost the loop nothing
+const WATCHES: &[(&str, Option<&str>, u32)] = &[
+    ("bpd, held and released", None, 0),
+    (
+        "bpd, a data breakpoint written fifty times",
+        Some("state['watched']"),
+        50,
+    ),
+    (
+        "bpd, a data breakpoint on a key of the written dict",
+        Some("state['quiet']"),
+        0,
+    ),
+    (
+        "bpd, a data breakpoint on a dict never written",
+        Some("untouched['key']"),
+        0,
+    ),
+];
+
 /// names an interpreter that has debugpy installed
 ///
 /// the default is the interpreter under test itself. this exists so a machine's
@@ -163,39 +209,12 @@ struct Session {
 impl Session {
     /// find everything the rows need, or fail naming what is missing
     fn discover() -> Self {
-        // `cargo bench` builds in the release profile and the agent is a cdylib
-        // nothing links, so this invocation did not build it. an artifact left
-        // by an earlier `cargo build` (no `--release`) is in a different
-        // directory and is not found — which is the honest outcome, since a
-        // debug agent's numbers would not be the shipped agent's numbers
-        //
-        // the interpreter comes first because an agent is resolved **for** one:
-        // a `bpd` carries one per interpreter tag. `matching_interpreter` fails
-        // with what every candidate said, which is the same missing release
-        // build seen from the other end
-        let interpreter = bpd_test::agent::matching_interpreter();
-        if let Err(error) = bpd_engine::agent::stage_for(interpreter) {
-            panic!(
-                "{error}\n\nthis is a benchmark, so it runs against the release \
-                 agent. build one:\n    cargo build --release -p bpd_agent"
-            );
-        }
-
+        let interpreter = under_test();
         let (debugpy, debugpy_version) = debugpy_interpreter(interpreter);
 
         Self {
             interpreter: interpreter.executable.clone(),
-            describes_itself: format!(
-                "{} {} ({}{})",
-                interpreter.executable.display(),
-                interpreter.version,
-                interpreter.implementation,
-                if interpreter.free_threaded {
-                    ", free-threaded"
-                } else {
-                    ""
-                }
-            ),
+            describes_itself: describe(interpreter),
             debugpy,
             debugpy_version,
         }
@@ -207,6 +226,43 @@ impl Session {
         command.args(["-m", "debugpy.adapter"]);
         command
     }
+}
+
+/// how an interpreter describes itself in the report
+fn describe(interpreter: &Capabilities) -> String {
+    format!(
+        "{} {} ({}{})",
+        interpreter.executable.display(),
+        interpreter.version,
+        interpreter.implementation,
+        if interpreter.free_threaded {
+            ", free-threaded"
+        } else {
+            ""
+        }
+    )
+}
+
+/// the interpreter every row debugs, with the release agent staged for it
+fn under_test() -> &'static Capabilities {
+    // `cargo bench` builds in the release profile and the agent is a cdylib
+    // nothing links, so this invocation did not build it. an artifact left by
+    // an earlier `cargo build` (no `--release`) is in a different directory and
+    // is not found — which is the honest outcome, since a debug agent's numbers
+    // would not be the shipped agent's numbers
+    //
+    // the interpreter comes first because an agent is resolved **for** one: a
+    // `bpd` carries one per interpreter tag. `matching_interpreter` fails with
+    // what every candidate said, which is the same missing release build seen
+    // from the other end
+    let interpreter = bpd_test::agent::matching_interpreter();
+    if let Err(error) = bpd_engine::agent::stage_for(interpreter) {
+        panic!(
+            "{error}\n\nthis is a benchmark, so it runs against the release \
+             agent. build one:\n    cargo build --release -p bpd_agent"
+        );
+    }
+    interpreter
 }
 
 /// `bpd dap`, ready to be spawned
@@ -441,6 +497,119 @@ fn under(
         reported: reported(script, &said),
         hits,
         answered,
+    }
+}
+
+/// run a program under `bpd dap`, held once to set a data breakpoint
+///
+/// the program is held at [`WATCH_FROM`] by a breakpoint that is then cleared,
+/// the data breakpoint is asked about and set from the frame held there, and
+/// every stop after that is asserted to be the data breakpoint's. `watching` is
+/// the expression naming what to watch, or `None` to hold and release only
+fn watched(script: &Path, interpreter: &Path, source: &str, watching: Option<&str>) -> Ran {
+    let mut client = Client::start(bpd_adapter());
+    client.request(
+        "initialize",
+        &serde_json::json!({
+            "adapterID": "bpd-bench",
+            "pathFormat": "path",
+            "linesStartAt1": true,
+            "columnsStartAt1": true,
+        }),
+    );
+    client.send(
+        "launch",
+        &serde_json::json!({ "program": script, "python": interpreter }),
+    );
+    client.event("initialized");
+
+    let line = line_of(source, WATCH_FROM);
+    let set = client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": script },
+            "breakpoints": [ { "line": line } ],
+        }),
+    );
+    assert_eq!(
+        set["body"]["breakpoints"][0]["verified"], true,
+        "the program has to be held to set a data breakpoint from it: {set}"
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let held = client.event("stopped");
+    let thread = held["body"]["threadId"].clone();
+    if let Some(expression) = watching {
+        let stack = client.request(
+            "stackTrace",
+            &serde_json::json!({ "threadId": thread, "levels": 1 }),
+        );
+        let frame = stack["body"]["stackFrames"][0]["id"].clone();
+        let info = client.request(
+            "dataBreakpointInfo",
+            &serde_json::json!({ "name": expression, "frameId": frame }),
+        );
+        let data = info["body"]["dataId"].clone();
+        assert!(
+            data.is_string(),
+            "`{expression}` has to be watchable, or this row watches nothing: {info}"
+        );
+        let set = client.request(
+            "setDataBreakpoints",
+            &serde_json::json!({ "breakpoints": [ { "dataId": data, "accessType": "write" } ] }),
+        );
+        assert_eq!(
+            set["body"]["breakpoints"][0]["verified"], true,
+            "the data breakpoint did not take, so this row is a debugger with \
+             nothing watched in it: {set}"
+        );
+    }
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({ "source": { "path": script }, "breakpoints": [] }),
+    );
+    client.send("continue", &serde_json::json!({ "threadId": thread }));
+
+    let mut hits = 0;
+    let mut exit = None;
+    let mut said = String::new();
+    loop {
+        let event = client.next_event();
+        match event["event"].as_str() {
+            Some("stopped") => {
+                assert_eq!(
+                    event["body"]["reason"], "data breakpoint",
+                    "the only breakpoint left is the data breakpoint: {event}"
+                );
+                hits += 1;
+                client.send(
+                    "continue",
+                    &serde_json::json!({ "threadId": event["body"]["threadId"] }),
+                );
+            }
+            Some("output") => {
+                if let Some(text) = event["body"]["output"].as_str() {
+                    said.push_str(text);
+                }
+            }
+            Some("exited") => exit = event["body"]["exitCode"].as_i64(),
+            Some("terminated") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        exit,
+        Some(0),
+        "`{}` exited with {exit:?}, so its own answer was wrong and this run \
+         measured something other than the workload",
+        script.display()
+    );
+
+    client.finish();
+    Ran {
+        reported: reported(script, &said),
+        hits,
+        answered: 0,
     }
 }
 
@@ -890,6 +1059,55 @@ fn attaching(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// what a data breakpoint costs the program it watches
+///
+/// the program's own clock, as in `run`, over a million writes to a dict, bare
+/// and under `bpd` with each of [`WATCHES`]. there is no debugpy row: debugpy
+/// has no data breakpoints for python, so there is nothing of its to compare,
+/// and this group does not ask for one. it is the first group run, so a machine
+/// without debugpy still gets these figures before the groups that need it
+/// refuse
+fn watching(criterion: &mut Criterion) {
+    let interpreter = under_test();
+    eprintln!(
+        "bpd bench: {RUNS} runs per figure\n    interpreter: {}\n",
+        describe(interpreter)
+    );
+    let fixture = Fixture::new("writes", WRITES);
+    let script = fixture.path();
+    let mut group = criterion.benchmark_group("watch");
+    one_process_per_sample(&mut group);
+
+    group.bench_function("bare", |bencher| {
+        bencher.iter_custom(|iterations| {
+            (0..iterations)
+                .map(|_| bare(&interpreter.executable, &script).reported)
+                .sum::<Duration>()
+        });
+    });
+    for &(what, watching, hits) in WATCHES {
+        group.bench_function(what, |bencher| {
+            bencher.iter_custom(|iterations| {
+                (0..iterations)
+                    .map(|_| {
+                        let ran = watched(&script, &interpreter.executable, WRITES, watching);
+                        assert_eq!(
+                            ran.hits, hits,
+                            "`{watching:?}` stopped the program {} times and the \
+                             program writes it {hits}, so this row is not the \
+                             measurement it claims",
+                            ran.hits
+                        );
+                        ran.reported
+                    })
+                    .sum::<Duration>()
+            });
+        });
+    }
+
+    group.finish();
+}
+
 /// run one snippet in one interpreter, with the agent importable or not
 fn snippet(interpreter: &Path, code: &str, agent: Option<&Path>) {
     let mut command = Command::new(interpreter);
@@ -927,5 +1145,5 @@ fn announce(session: &Session) {
     );
 }
 
-criterion_group!(benches, whole_session, run_cost, attaching);
+criterion_group!(benches, watching, whole_session, run_cost, attaching);
 criterion_main!(benches);

@@ -29,10 +29,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bpd_core::watch::{DataBreakpoint, Hop, Target, WatchAccess, Watchable};
 use bpd_core::{
-    Addressed, Detail, Exit, Forwarded, HitCondition, LogRecord, Reporting, Request, Response,
-    Running, Scope, SessionId, SourceBreakpoint, StepKind, Stop, Threads, Which, exit_code,
-    only_stop,
+    Addressed, Detail, Exit, Forwarded, HitCondition, LogRecord, Reporting, Request, Resolved,
+    Response, Running, Scope, SessionId, SourceBreakpoint, StepKind, Stop, Threads, Which,
+    exit_code, only_stop,
 };
 
 use crate::prompts::prompts;
@@ -191,6 +192,8 @@ struct Server<'a> {
     /// kept for what a catch stop holds, which is the catchpoint's own policy
     /// and is not on the stop
     catching: Vec<bpd_core::Catchpoint>,
+    /// the data breakpoints last asked for, for the same reason
+    requested_data: Vec<DataBreakpoint>,
 }
 
 impl<'a> Server<'a> {
@@ -202,6 +205,7 @@ impl<'a> Server<'a> {
             said: Said::default(),
             requested: Vec::new(),
             catching: Vec::new(),
+            requested_data: Vec::new(),
         }
     }
 
@@ -318,6 +322,43 @@ impl<'a> Server<'a> {
             "set_breakpoints" => {
                 let args: SetBreakpoints = parse(name, arguments)?;
                 self.set_breakpoints(args)
+            }
+            "data_breakpoint_info" => {
+                let args: DataBreakpointInfoArgs = parse(name, arguments)?;
+                let target = args.target()?;
+                let frame = self.frame_of(
+                    args.stop,
+                    args.session,
+                    args.frame,
+                    "what a data breakpoint could watch",
+                )?;
+                match self.ask_in(args.session, Request::DataBreakpointInfo { frame, target })? {
+                    Response::DataBreakpointInfo(Watchable::Place { place }) => {
+                        Ok(serde_json::json!({
+                            "watchable": true,
+                            "place": place,
+                            "says": format!(
+                                "a write to {place} can be watched. set a data \
+                                 breakpoint on `{}`",
+                                place.id
+                            ),
+                        }))
+                    }
+                    Response::DataBreakpointInfo(Watchable::Refused { reason }) => {
+                        Ok(serde_json::json!({
+                            "watchable": false,
+                            "refused": reason,
+                            "says": reason.to_string(),
+                        }))
+                    }
+                    other => {
+                        unreachable!("a data breakpoint question was answered with {other:?}")
+                    }
+                }
+            }
+            "set_data_breakpoints" => {
+                let args: SetDataBreakpoints = parse(name, arguments)?;
+                self.set_data_breakpoints(args)
             }
             "set_exception_breakpoints" => {
                 let args: ExceptionArgs = parse(name, arguments)?;
@@ -962,6 +1003,38 @@ impl<'a> Server<'a> {
         }
     }
 
+    fn set_data_breakpoints(&mut self, args: SetDataBreakpoints) -> Answered {
+        // numbered by position, as the source breakpoints are and for the same
+        // reason. the two sets are apart, so the ids are too: a report names a
+        // data breakpoint under `data_breakpoints` and never under
+        // `breakpoints`
+        let breakpoints: Vec<DataBreakpoint> = args
+            .breakpoints
+            .into_iter()
+            .enumerate()
+            .map(|(index, wanted)| DataBreakpoint {
+                id: u32::try_from(index + 1)
+                    .expect("a set of more than four billion breakpoints cannot be sent"),
+                place: wanted.place,
+                access: wanted.access,
+                condition: wanted.condition,
+                hits: wanted.hits,
+            })
+            .collect();
+        self.requested_data.clone_from(&breakpoints);
+        match self.ask_in(
+            args.session,
+            Request::SetDataBreakpoints {
+                breakpoints: breakpoints.clone(),
+            },
+        )? {
+            Response::DataBreakpointsResolved { resolved } => Ok(serde_json::json!({
+                "data_breakpoints": render::data_breakpoints(&resolved, &breakpoints),
+            })),
+            other => unreachable!("a data breakpoint set was answered with {other:?}"),
+        }
+    }
+
     fn step(&mut self, name: &str, arguments: &serde_json::Value, kind: StepKind) -> Answered {
         // `target` is `step_in`'s alone, and the other two refuse it as an
         // argument they do not take
@@ -1095,11 +1168,22 @@ impl<'a> Server<'a> {
             }),
         };
 
+        // the two sets are numbered apart, so which one an id is of is the
+        // binding's to say rather than the id's
+        let (watches, rebound): (Vec<Resolved>, Vec<Resolved>) =
+            rebound.into_iter().partition(Resolved::is_of_a_watch);
         if !rebound.is_empty() {
             // loading a file changes what a breakpoint resolves to, and it
             // happened while the program was running. a client never told would
             // go on believing a breakpoint is unbound
             answer["rebound"] = serde_json::json!(render::breakpoints(&rebound, &self.requested));
+        }
+        if !watches.is_empty() {
+            // a watched dict was freed while the program ran, and nothing will
+            // write it again. said now, because the breakpoint's set was
+            // answered long ago as watching
+            answer["rebound_data_breakpoints"] =
+                serde_json::json!(render::data_breakpoints(&watches, &self.requested_data));
         }
         Ok(answer)
     }
@@ -1848,6 +1932,69 @@ struct SetBreakpoints {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DataBreakpointInfoArgs {
+    #[serde(default)]
+    session: Option<u64>,
+    #[serde(default)]
+    stop: Option<u64>,
+    #[serde(default)]
+    frame: u32,
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default)]
+    scope: Option<Scope>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<Vec<Hop>>,
+}
+
+impl DataBreakpointInfoArgs {
+    /// the one target the arguments name
+    ///
+    /// an expression, or a scope and a name with the steps beneath it — and
+    /// never both, because the two could name different places and an answer
+    /// about one would be read as an answer about the other
+    fn target(&self) -> Result<Target, String> {
+        match (&self.expression, &self.scope, &self.name) {
+            (Some(expression), None, None) if self.path.is_none() => Ok(Target::Expression {
+                expression: expression.clone(),
+            }),
+            (None, Some(scope), Some(name)) => Ok(Target::Variable {
+                scope: *scope,
+                name: name.clone(),
+                path: self.path.clone().unwrap_or_default(),
+            }),
+            _ => Err("`data_breakpoint_info` names what to watch either by \
+                      `expression`, or by `scope` and `name` with an optional \
+                      `path` — exactly one of the two"
+                .to_string()),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetDataBreakpoints {
+    #[serde(default)]
+    session: Option<u64>,
+    breakpoints: Vec<WantedWatch>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WantedWatch {
+    place: String,
+    #[serde(default)]
+    access: WatchAccess,
+    #[serde(default)]
+    condition: Option<String>,
+    #[serde(default)]
+    hits: Option<HitCondition>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Wanted {
     file: PathBuf,
     line: u32,
@@ -2551,6 +2698,8 @@ mod tests {
         "attach" => AttachArgs,
         "detach" => SessionOnly,
         "set_breakpoints" => SetBreakpoints,
+        "data_breakpoint_info" => DataBreakpointInfoArgs,
+        "set_data_breakpoints" => SetDataBreakpoints,
         "set_exception_breakpoints" => ExceptionArgs,
         "set_catchpoints" => CatchpointArgs,
         "debug_children" => DebugChildrenArgs,

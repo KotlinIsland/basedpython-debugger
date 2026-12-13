@@ -38,7 +38,7 @@ use pyo3::prelude::*;
 
 use crate::{
     armed, attach, breakpoints, conditions, events, exceptions, frames, pause, replace, restarts,
-    sources, steps, stops, templates, threads, unwinds, world,
+    sources, steps, stops, templates, threads, unwinds, watches, world,
 };
 
 /// tell the engine what a logpoint had to say, and carry straight on
@@ -83,7 +83,7 @@ pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
         events::Global {
             py_start: true,
             line: world::parking() || pause::pausing() || crate::trail::recording(),
-            py_unwind: following || exceptions::uncaught_armed(),
+            py_unwind: following || exceptions::uncaught_armed() || watches::wants_unwinds(),
             py_throw: entering,
             py_resume: entering,
             raised: exceptions::raised_armed(),
@@ -106,7 +106,8 @@ pub(crate) fn refresh_code(python: Python<'_>, code: &Bound<'_, PyAny>) -> PyRes
         breakpoints::local(address)
             | armed::local(address)
             | templates::local(address)
-            | crate::tasks::local(address),
+            | crate::tasks::local(address)
+            | watches::local(address),
     )
 }
 
@@ -179,6 +180,10 @@ fn answer(
         }
         FromEngine::StepInTargets { frame } => {
             let answer = stopped.step_in_targets(frame)?;
+            attach::send(&answer);
+        }
+        FromEngine::DataBreakpointInfo { frame, target } => {
+            let answer = stopped.data_breakpoint_info(frame, target)?;
             attach::send(&answer);
         }
         FromEngine::StopTheWorld { settle_ms, .. } => {
@@ -300,6 +305,10 @@ pub(crate) fn about_the_process(python: Python<'_>, request: FromEngine) -> PyRe
         FromEngine::Threads { settle_ms } => {
             let answer = threads::census(python, Duration::from_millis(settle_ms.into()))?;
             attach::send(&answer);
+        }
+        FromEngine::SetDataBreakpoints { breakpoints } => {
+            let resolved = watches::apply(python, breakpoints)?;
+            attach::send(&FromAgent::DataBreakpointsResolved { resolved });
         }
         // the caller asked [`FromEngine::about_the_process`] first, and that is
         // the list this match is the other half of
@@ -454,6 +463,10 @@ pub(crate) fn stop_taking_off(
     // so the rest of the program runs meanwhile. this thread is about to wait
     // for the engine either way
     python.detach(crate::stream::flush);
+    // everything this thread runs until it is let go is bpd answering
+    // requests — an evaluation, a `setVariable` — and what that writes is not
+    // the program writing
+    let _bpds = watches::bpds_own();
     let ticket = stops::enter(thread, reason, frames::holding(python)?, taken_off);
     let mut stopped = frames::begin(python, ticket.stop);
     let mut stepping = None;

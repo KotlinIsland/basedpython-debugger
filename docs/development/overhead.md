@@ -10,7 +10,7 @@ not all of it agreed with the pages it was written to check
 
 ## what is measured
 
-five programs, chosen to be the **worst** cases for this design rather than the
+six programs, chosen to be the **worst** cases for this design rather than the
 best. they live in `crates/bpd/benches/workloads/`:
 
 | workload  | what it is for                                                                                      |
@@ -20,8 +20,9 @@ best. they live in `crates/bpd/benches/workloads/`:
 | `calls`   | ten million python calls across three functions — the worst case for the global `PY_START`          |
 | `imports` | fifty-odd stdlib packages — thousands of code objects, each seen once                               |
 | `mixed`   | a log parsed with a regex, grouped, summarised, hashed — ordinary python, most of its time inside C |
+| `writes`  | a dict written a million times — the worst case for a dict watcher, and the `watch` group's alone   |
 
-each is run three ways — bare, under `bpd`, and under debugpy — and `lines` is
+the first five are each run three ways — bare, under `bpd`, and under debugpy — and `lines` is
 run twice more under each debugger, once with a breakpoint that is hit fifty
 times and once with a breakpoint on a line the program never reaches. both
 debuggers are driven through **DAP**, by the same client, so what is compared
@@ -182,6 +183,32 @@ cache named after the sha-256 of its bytes, so every launch after the first
 imports a file the system has already seen. `staged fresh` is the control — a
 copy into a directory of its own, which is what every launch used to get
 
+## a data breakpoint, in milliseconds
+
+the `watch` group, on the program's own clock: `writes`, a loop that writes one
+key of a dict and one key of another a million times, bare and under `bpd` held
+once at a module line. the control is held and released with nothing watched;
+the other three are held to watch one key — of a dict the loop never writes, of
+the dict it writes that is never written itself, and one it writes fifty times.
+there is no debugpy row, because debugpy has no data breakpoints for python, so
+this group asks for no debugpy and runs first
+
+it was measured on the busy machine, at a load average near 35, and as
+criterion's mean with its 95% interval rather than a median and a range:
+
+| row                                            | ms                  |
+| ---------------------------------------------- | ------------------- |
+| bare                                           | 62.8 (55.5–71.3)    |
+| `bpd`, held and released                       | 66.7 (56.5–83.9)    |
+| a data breakpoint on a dict never written      | 59.2 (57.4–61.1)    |
+| a data breakpoint on a key of the written dict | 91.6 (83.5–102.4)   |
+| a data breakpoint written fifty times          | 155.0 (135.7–175.5) |
+
+a watch on a dict nobody writes is inside the control's interval; a mutation of
+a watched dict is about 25 ns; a write of the watched key, stop and resume over
+DAP included, is about 1.8 ms. what each of those is made of is
+[data breakpoints](data-breakpoints.md#what-it-costs)
+
 ## what the numbers say
 
 ### the claim holds for the event path, and the never-hit row is the proof
@@ -333,6 +360,9 @@ rather than leaving a number that quietly means something else
     and the registry behind one is native, so a free-threaded build has a
     different profile and no figure here
 - **more than one thread.** every workload is single threaded
+- **a data breakpoint on a free-threaded build**, where arming a landing stops
+    the world. it was measured once, by hand, at 1.4–1.8 ms with three threads
+    busy, and has no row here
 - **more than one breakpoint**, breakpoints spread across code objects,
     conditions, hit counts, and logpoints. what a condition costs depends on
     what the expression is, and the fast path for a comparison against a local

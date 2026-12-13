@@ -1107,6 +1107,143 @@ fn a_sigterm_to_bpd_mcp_is_passed_on_to_its_program() {
     client.finish();
 }
 
+/// a global written by a function, and an object freed while it is watched
+const WATCHED: &str = r"import gc
+
+counter = 0
+
+
+class Holder:
+    pass
+
+
+def make():
+    holder = Holder()
+    holder.value = 1
+    return holder
+
+
+def bump():
+    global counter
+    counter = counter + 1  # writes counter
+
+
+holder = make()
+start = 1  # held here
+bump()
+del holder
+gc.collect()
+end = 2  # after the death
+";
+
+#[test]
+fn a_data_breakpoint_stop_is_the_answer_and_a_freed_place_rides_the_next_one() {
+    let fixture = Fixture::new("watched", WATCHED);
+    let mut client = Client::start();
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.call(
+        "set_breakpoints",
+        &serde_json::json!({
+            "breakpoints": [ { "file": fixture.path(), "line": line_of(WATCHED, "# held here") } ],
+        }),
+    );
+    let held = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(held["outcome"], "stopped", "{held}");
+
+    // both ways the tool names what to watch
+    let global = client.call(
+        "data_breakpoint_info",
+        &serde_json::json!({ "scope": "global", "name": "counter" }),
+    );
+    assert_eq!(global["watchable"], true, "{global}");
+    assert_eq!(global["place"]["key"], "counter", "{global}");
+    let attribute = client.call(
+        "data_breakpoint_info",
+        &serde_json::json!({ "expression": "holder.value" }),
+    );
+    assert_eq!(attribute["watchable"], true, "{attribute}");
+    assert_eq!(
+        attribute["place"]["holder"]["holder"], "instance",
+        "{attribute}"
+    );
+
+    // and a refusal is an answer, with the reason in the core's words
+    let refused = client.call(
+        "data_breakpoint_info",
+        &serde_json::json!({ "expression": "len(vars(holder))" }),
+    );
+    assert_eq!(refused["watchable"], false, "{refused}");
+    assert_eq!(
+        refused["refused"]["unwatchable"], "not_a_place",
+        "{refused}"
+    );
+
+    client.call(
+        "set_breakpoints",
+        &serde_json::json!({
+            "breakpoints": [ { "file": fixture.path(), "line": line_of(WATCHED, "# after the death") } ],
+        }),
+    );
+    let set = client.call(
+        "set_data_breakpoints",
+        &serde_json::json!({ "breakpoints": [
+            { "place": global["place"]["id"] },
+            { "place": attribute["place"]["id"] },
+        ] }),
+    );
+    for (index, answered) in set["data_breakpoints"]
+        .as_array()
+        .expect("a set answers every breakpoint")
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(answered["id"], index + 1, "{set}");
+        assert_eq!(answered["watching"], true, "{set}");
+    }
+
+    // the stop **is** the answer, with what the write did in it
+    let written = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(written["outcome"], "stopped", "{written}");
+    let reason = &written["reason"]["data_breakpoint"];
+    assert_eq!(reason["breakpoints"], serde_json::json!([1]), "{written}");
+    let write = &reason["writes"][0];
+    assert_eq!(write["change"], "modified", "{written}");
+    assert_eq!(
+        write["before"]["value"]["content"]["text"], "0",
+        "{written}"
+    );
+    assert_eq!(write["after"]["value"]["content"]["text"], "1", "{written}");
+    assert_eq!(
+        write["line"],
+        line_of(WATCHED, "# writes counter"),
+        "{written}"
+    );
+    assert_eq!(
+        written["frames"][0]["function"], "bump",
+        "held in the frame that wrote: {written}"
+    );
+
+    // the object is freed on the way to the next stop, and the answer says so
+    // without being asked
+    let after = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(after["outcome"], "stopped", "{after}");
+    let freed = &after["rebound_data_breakpoints"][0];
+    assert_eq!(freed["id"], 2, "{after}");
+    assert_eq!(freed["watching"], false, "{after}");
+    assert_eq!(freed["unbound"]["unbound"], "place_freed", "{after}");
+
+    let finished = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(finished["outcome"], "exited", "{finished}");
+    client.finish();
+}
+
 /// the interpreter the built agent matches
 fn interpreter() -> String {
     bpd_test::agent::matching_interpreter()

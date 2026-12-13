@@ -480,6 +480,28 @@ impl<'py> Stopped<'py> {
         })
     }
 
+    /// whether a variable or an expression of a frame names a place a write
+    /// can be watched at — see [`crate::places`]
+    ///
+    /// a template frame is refused for the reason an evaluation in one is
+    /// answered by django: what its names mean is the template's resolution,
+    /// which builds values rather than naming where they are stored
+    pub(crate) fn data_breakpoint_info(
+        &mut self,
+        id: FrameId,
+        target: bpd_core::Target,
+    ) -> PyResult<FromAgent> {
+        let frame = match self.frame(id, "what a data breakpoint could watch")? {
+            Ok(frame) => frame,
+            Err(reason) => return Ok(FromAgent::Refused { reason }),
+        };
+        Ok(FromAgent::DataBreakpointInfo(crate::places::place_of(
+            self.python,
+            &frame,
+            target,
+        )?))
+    }
+
     /// what one scope of one frame holds
     ///
     /// read at the deepest whole level the byte budget allows, rather than at

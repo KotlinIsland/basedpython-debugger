@@ -82,6 +82,11 @@ pub const fn reach_of(request: &Request) -> Reach {
         Request::Resume { .. } => Reach::Direct("continue"),
         Request::Step { .. } => Reach::Direct("next, stepIn and stepOut"),
         Request::StepInTargets { .. } => Reach::Direct("stepInTargets"),
+        // DAP's own pair, and its own shape: a `dataId` minted by the first and
+        // carried by the second. a refusal is a `dataId` of null with the
+        // reason as the `description`, which is what the spec has for it
+        Request::DataBreakpointInfo { .. } => Reach::Direct("dataBreakpointInfo"),
+        Request::SetDataBreakpoints { .. } => Reach::Direct("setDataBreakpoints"),
         Request::Pause => Reach::Direct("pause"),
         // DAP ends a session with `disconnect`, and for a program bpd attached
         // to that is what giving it back is: the spec's default for an
@@ -252,6 +257,13 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         Facet::Statements => Reach::Direct("`evaluate` with `context: repl`"),
 
         Facet::StepTarget => Reach::Direct("`targetId` on `stepIn`, minted by `stepInTargets`"),
+
+        // the spec's own reading of a `dataBreakpointInfo` with no container:
+        // `name` is then an expression, evaluated in the frame `frameId` names
+        Facet::WatchExpression => Reach::Direct(
+            "`name` on a `dataBreakpointInfo` with no `variablesReference`, \
+             resolved in the frame `frameId` names",
+        ),
 
         // DAP's `SourceBreakpoint` has no field for it, so it is said beside the
         // breakpoints, by the location a client sets one at

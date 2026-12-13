@@ -630,6 +630,12 @@ impl Debuggee {
             Request::StepInTargets { frame } => Ok(Response::StepInTargets(
                 self.attached[at].step_in_targets(frame, reporting)?,
             )),
+            Request::DataBreakpointInfo { frame, target } => Ok(Response::DataBreakpointInfo(
+                self.attached[at].place_of(frame, target, reporting)?,
+            )),
+            Request::SetDataBreakpoints { breakpoints } => Ok(Response::DataBreakpointsResolved {
+                resolved: self.attached[at].watch(breakpoints, reporting)?,
+            }),
             Request::Pause => Ok(Response::Pausing {
                 running: self.attached[at].arm_pause(reporting)?,
             }),
@@ -926,6 +932,38 @@ impl Debuggee {
         })? {
             Response::Resumed { threads } => Ok(threads),
             other => unreachable!("a step was answered with {other:?}"),
+        }
+    }
+
+    /// whether a target named from a held frame is a place a write can be
+    /// watched at — [`Request::DataBreakpointInfo`]
+    ///
+    /// # errors
+    ///
+    /// when the session cannot be reached, or the frame is not held
+    pub fn data_breakpoint_info(
+        &mut self,
+        frame: FrameId,
+        target: bpd_core::Target,
+    ) -> Result<bpd_core::Watchable> {
+        match self.ask_for(Request::DataBreakpointInfo { frame, target })? {
+            Response::DataBreakpointInfo(watchable) => Ok(watchable),
+            other => unreachable!("a data breakpoint's target was answered with {other:?}"),
+        }
+    }
+
+    /// replace the data breakpoint set — [`Request::SetDataBreakpoints`]
+    ///
+    /// # errors
+    ///
+    /// when the session cannot be reached, or two breakpoints share an id
+    pub fn set_data_breakpoints(
+        &mut self,
+        breakpoints: Vec<bpd_core::DataBreakpoint>,
+    ) -> Result<Vec<Resolved>> {
+        match self.ask_for(Request::SetDataBreakpoints { breakpoints })? {
+            Response::DataBreakpointsResolved { resolved } => Ok(resolved),
+            other => unreachable!("a data breakpoint set was answered with {other:?}"),
         }
     }
 
@@ -1799,6 +1837,57 @@ impl Attached {
             Ok(())
         } else {
             Err(bpd_core::Error::NoSuchStepTarget { target, offered }.into())
+        }
+    }
+
+    /// whether a target named from a held frame is a place a write can be
+    /// watched at
+    fn place_of(
+        &mut self,
+        frame: FrameId,
+        target: bpd_core::Target,
+        reporting: &mut dyn Reporting,
+    ) -> Result<bpd_core::Watchable> {
+        const EXPECTED: &str = "what a data breakpoint could watch";
+
+        match self.ask(
+            &FromEngine::DataBreakpointInfo { frame, target },
+            EXPECTED,
+            reporting,
+        )? {
+            FromAgent::DataBreakpointInfo(watchable) => Ok(watchable),
+            other => Err(unexpected(&other, EXPECTED)),
+        }
+    }
+
+    /// replace the data breakpoint set
+    ///
+    /// not kept to be sent again, the way `armed` is: a place is named by the
+    /// process that minted it, and no other process — a forked child, the next
+    /// run — has a place by that name
+    fn watch(
+        &mut self,
+        breakpoints: Vec<bpd_core::DataBreakpoint>,
+        reporting: &mut dyn Reporting,
+    ) -> Result<Vec<Resolved>> {
+        const EXPECTED: &str = "the data breakpoints to set";
+
+        // the same refusal as the source set's, for the same reason: a stop
+        // names the breakpoints that made it by id
+        let mut seen = std::collections::BTreeSet::new();
+        for breakpoint in &breakpoints {
+            if !seen.insert(breakpoint.id) {
+                return Err(bpd_core::Error::DuplicateBreakpointId { id: breakpoint.id }.into());
+            }
+        }
+
+        match self.ask(
+            &FromEngine::SetDataBreakpoints { breakpoints },
+            EXPECTED,
+            reporting,
+        )? {
+            FromAgent::DataBreakpointsResolved { resolved } => Ok(resolved),
+            other => Err(unexpected(&other, EXPECTED)),
         }
     }
 

@@ -87,6 +87,10 @@ struct Recorder {
     asked_to_end: bool,
     /// the exception rules the last `set_exception_breakpoints` carried
     classes: Vec<bpd_core::ExceptionClass>,
+    /// what each data breakpoint question asked about
+    watched: Vec<bpd_core::watch::Target>,
+    /// the data breakpoint set as it really arrived
+    data: Vec<bpd_core::watch::DataBreakpoint>,
     /// what every request was addressed to, beside what it asked for
     ///
     /// naming the session is a capability like any other, and one the server
@@ -170,6 +174,32 @@ fn the_launcher_and_statements_reach_the_session_as_they_were_asked() {
         "`{}` never reached the session: {:?}",
         Facet::StepTarget.name(),
         recorded.targets
+    );
+
+    // what to watch, both ways the tool names it, and the set as it was asked
+    assert_eq!(
+        recorded.watched,
+        [
+            bpd_core::watch::Target::Expression {
+                expression: "config.timeout".to_string(),
+            },
+            bpd_core::watch::Target::Variable {
+                scope: bpd_core::Scope::Global,
+                name: "config".to_string(),
+                path: vec![bpd_core::watch::Hop::Attribute("timeout".to_string())],
+            },
+        ],
+        "`{}` did not reach the session as it was asked",
+        Facet::WatchExpression.name()
+    );
+    assert_eq!(
+        recorded.data,
+        [bpd_core::watch::DataBreakpoint::on(1, "place-1")
+            .when("total > 1")
+            .hitting(HitCondition::Every {
+                count: std::num::NonZeroU32::new(2).expect("not zero"),
+            })],
+        "the data breakpoint set did not reach the session as it was asked"
     );
 
     // the names and the levels of a scope read, read off what really arrived
@@ -650,6 +680,27 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
         }),
     );
 
+    // a data breakpoint, named both ways the tool takes: an expression, and a
+    // scope and a name with the steps beneath it
+    client.call(
+        "data_breakpoint_info",
+        &serde_json::json!({ "expression": "config.timeout" }),
+    );
+    client.call(
+        "data_breakpoint_info",
+        &serde_json::json!({
+            "scope": "global", "name": "config",
+            "path": [ { "hop": "attribute", "at": "timeout" } ],
+        }),
+    );
+    client.call(
+        "set_data_breakpoints",
+        &serde_json::json!({ "breakpoints": [
+            { "place": "place-1", "condition": "total > 1",
+              "hits": { "hits": "every", "count": 2 } },
+        ] }),
+    );
+
     // moving where the program will carry on from. it resumes nothing: the
     // thread is still held after it, which is why the conversation goes on
     // asking about the same stop
@@ -920,6 +971,17 @@ impl Transcript {
     }
 }
 
+/// the one place this fake can watch
+fn watched_place() -> bpd_core::watch::Place {
+    bpd_core::watch::Place {
+        id: "place-1".to_string(),
+        key: "total".to_string(),
+        holder: bpd_core::watch::Holder::Module {
+            name: "fake".to_string(),
+        },
+    }
+}
+
 /// the tools the conversation calls, in order
 fn tool_order() -> Vec<&'static str> {
     vec![
@@ -943,6 +1005,9 @@ fn tool_order() -> Vec<&'static str> {
         "template_context",
         "evaluate",
         "set_variable",
+        "data_breakpoint_info",
+        "data_breakpoint_info",
+        "set_data_breakpoints",
         "set_next_statement",
         "restart_frame",
         "replace_code",
@@ -1771,6 +1836,24 @@ impl Session for FakeSession {
                 mode: Mode::NonStop,
             }),
             Request::WatchRecompositions { on } => Response::WatchingRecompositions { on },
+            Request::DataBreakpointInfo { .. } => {
+                Response::DataBreakpointInfo(bpd_core::watch::Watchable::Place {
+                    place: watched_place(),
+                })
+            }
+            Request::SetDataBreakpoints { breakpoints } => Response::DataBreakpointsResolved {
+                resolved: breakpoints
+                    .iter()
+                    .map(|breakpoint| Resolved {
+                        id: breakpoint.id,
+                        binding: Binding::Watching {
+                            place: watched_place(),
+                            evaluation: Evaluation::Expression,
+                        },
+                        waiting_for: None,
+                    })
+                    .collect(),
+            },
             Request::StepInTargets { .. } => {
                 Response::StepInTargets(vec![bpd_core::StepInTarget {
                     offset: 42,
@@ -1994,6 +2077,8 @@ impl FakeSession {
                 recorder.breakpoints.extend(breakpoints.iter().cloned());
             }
             Request::Step { target, .. } => recorder.targets.push(*target),
+            Request::DataBreakpointInfo { target, .. } => recorder.watched.push(target.clone()),
+            Request::SetDataBreakpoints { breakpoints } => recorder.data.clone_from(breakpoints),
             Request::Evaluate {
                 detail, statements, ..
             } => {

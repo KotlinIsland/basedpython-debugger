@@ -286,6 +286,45 @@ impl Plan {
         })
     }
 
+    /// the same for a data breakpoint, which has a condition and a hit count
+    /// and nothing else: no log message, and no suspend policy — every hit
+    /// that qualifies holds the thread that wrote
+    pub(crate) fn watching(
+        python: Python<'_>,
+        request: &bpd_core::DataBreakpoint,
+    ) -> Result<Self, Unbound> {
+        let condition = request
+            .condition
+            .as_deref()
+            .map(|source| {
+                Condition::compile(python, &format!("data breakpoint {}", request.id), source)
+            })
+            .transpose()
+            .map_err(Invalid::unbound)?;
+        Ok(Self {
+            id: request.id,
+            condition,
+            hits: request.hits,
+            log: None,
+            holds: AtomicBool::new(true),
+            count: AtomicU64::new(0),
+        })
+    }
+
+    /// whether this was compiled from the same condition and hit count
+    ///
+    /// what lets a data breakpoint sent again unchanged — DAP sends the whole
+    /// set whenever one is added — keep the hits it has counted
+    pub(crate) fn same_as(&self, request: &bpd_core::DataBreakpoint) -> bool {
+        self.id == request.id
+            && self.hits == request.hits
+            && self
+                .condition
+                .as_ref()
+                .map(|condition| condition.source.as_str())
+                == request.condition.as_deref()
+    }
+
     /// hold what `suspend` says from the next hit on
     pub(crate) fn suspend(&self, suspend: Suspend) {
         self.holds

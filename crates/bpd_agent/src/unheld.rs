@@ -211,6 +211,8 @@ fn answer_one(request: FromEngine) {
         .to_string();
 
     let attached = Python::try_attach(|python| {
+        // a thread of the agent's own, so what it writes answering is bpd's
+        let _bpds = crate::watches::bpds_own();
         if let Err(error) = crate::session::about_the_process(python, request) {
             attach::send(&FromAgent::Refused {
                 reason: Refusal::CouldNotAnswer {

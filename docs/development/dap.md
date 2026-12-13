@@ -962,8 +962,19 @@ and the user gets an error at the moment they need it
 advertised: `supportsConfigurationDoneRequest`,
 `supportsConditionalBreakpoints`, `supportsLogPoints`, `supportsSetVariable`,
 `supportsSingleThreadExecutionRequests`, `supportsExceptionInfoRequest`,
-`supportsGotoTargetsRequest`, `supportsRestartFrame`, and the
-`raised` / `uncaught` exception filters
+`supportsGotoTargetsRequest`, `supportsRestartFrame`,
+`supportsDataBreakpoints`, and the `raised` / `uncaught` exception filters
+
+`dataBreakpointInfo` and `setDataBreakpoints` are
+[data breakpoints](data-breakpoints.md). a `dataId` is a place — one `str` key
+of one dict, fixed when it is asked about — and is answered from a
+`variablesReference` and a `name`, or from a `name` that is an expression and a
+`frameId`. only `write` is offered, because a dict watcher is never told of a
+read, and `canPersist` is `false`, because a place is an object of one process.
+what cannot be watched is answered with a null `dataId` and the reason in
+`description`. the stop is reason `data breakpoint`, made after the write in the
+frame that made it, and its `description` says what each write changed. a place
+whose dict is freed is a `breakpoint` event, `changed`, the moment it happens
 
 `gotoTargets` and `goto` are [set next statement](jumps.md), and `restartFrame`
 is restart frame. a target is minted only for a location in the file a held
@@ -996,13 +1007,14 @@ frame from either
 
 not advertised, and why:
 
-| capability                                                                                                                      | why not                                                                                                                                                                  |
-| ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `supportsHitConditionalBreakpoints`                                                                                             | the string has no agreed meaning — above                                                                                                                                 |
-| `supportsEvaluateForHovers`                                                                                                     | an evaluation runs the program's own code, and running it because a mouse passed over an identifier is the debugger changing the program by accident                     |
-| `supportsDelayedStackTraceLoading`                                                                                              | `Request::Stack` bounds a walk from the top and cannot start part way down. a client paging from the middle would be answered from a walk that started at the top anyway |
-| `supportsTerminateRequest`                                                                                                      | there is no *graceful* end. `disconnect` ends the debuggee, and a second request that did the same thing under a name promising more would be a promise nothing keeps    |
-| `supportsSetExpression`, `supportsFunctionBreakpoints`, `supportsDataBreakpoints`, `supportsStepBack`, `supportsRestartRequest` | no capability behind them exists                                                                                                                                         |
+| capability                                                                                           | why not                                                                                                                                                                         |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supportsHitConditionalBreakpoints`                                                                  | the string has no agreed meaning — above                                                                                                                                        |
+| `supportsEvaluateForHovers`                                                                          | an evaluation runs the program's own code, and running it because a mouse passed over an identifier is the debugger changing the program by accident                            |
+| `supportsDelayedStackTraceLoading`                                                                   | `Request::Stack` bounds a walk from the top and cannot start part way down. a client paging from the middle would be answered from a walk that started at the top anyway        |
+| `supportsTerminateRequest`                                                                           | there is no *graceful* end. `disconnect` ends the debuggee, and a second request that did the same thing under a name promising more would be a promise nothing keeps           |
+| `supportsSetExpression`, `supportsFunctionBreakpoints`, `supportsStepBack`, `supportsRestartRequest` | no capability behind them exists                                                                                                                                                |
+| `supportsDataBreakpointBytes`, `breakpointModes`                                                     | a data breakpoint watches a key of a dict, never an address or a range of bytes, and a write is the only access it can see. `asAddress`, `bytes` and `mode` are refused by name |
 
 `attach` naming `processId` attaches to a python program that is already
 running, through PEP 768 — [attaching to a running program](attach.md). the
@@ -1491,7 +1503,7 @@ session — a connection with something to say is answered the moment it says it
 - **variable paging**. `start`, `count` and `filter` are refused rather than
     ignored: a value is read with a stated bound on how many children come back,
     and the answer says when the bound bit
-- **`restart`**, **function breakpoints**, **data breakpoints**, **goto**,
+- **`restart`**, **function breakpoints**, **goto**,
     **step back**, and **`setExpression`**
 
 the vs code extension is **driven in the editor it is for**. its schema is

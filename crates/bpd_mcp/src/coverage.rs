@@ -47,6 +47,8 @@ pub const fn reach_of(request: &Request) -> Reach {
         Request::Resume { .. } => Reach::Direct("resume"),
         Request::Step { .. } => Reach::Direct("step_over, step_in and step_out"),
         Request::StepInTargets { .. } => Reach::Direct("step_in_targets"),
+        Request::DataBreakpointInfo { .. } => Reach::Direct("data_breakpoint_info"),
+        Request::SetDataBreakpoints { .. } => Reach::Direct("set_data_breakpoints"),
         Request::Pause => Reach::Direct("pause"),
         Request::Detach => Reach::Direct("detach"),
         Request::Threads { .. } => Reach::Direct("threads"),
@@ -167,6 +169,10 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         Facet::Statements => Reach::Direct("`statements` on the `evaluate` tool"),
         Facet::ExceptionClasses => Reach::Direct("`classes` on `set_exception_breakpoints`"),
         Facet::StepTarget => Reach::Direct("`target` on `step_in`, from `step_in_targets`"),
+
+        // one of the two ways the tool names what to watch, the other being a
+        // scope, a name and the steps a variables answer was opened down
+        Facet::WatchExpression => Reach::Direct("`expression` on `data_breakpoint_info`"),
         Facet::Suspend => Reach::Direct("`suspend` on each breakpoint of `set_breakpoints`"),
         Facet::ExceptionClassLibraries => {
             Reach::Direct("`libraries` on each of `set_exception_breakpoints`'s `classes`")

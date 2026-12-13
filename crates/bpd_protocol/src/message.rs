@@ -401,6 +401,20 @@ pub enum FromAgent {
         targets: Vec<bpd_core::StepInTarget>,
     },
 
+    /// whether a target names a place a write can be watched at
+    DataBreakpointInfo(bpd_core::Watchable),
+
+    /// how the data breakpoint set resolves
+    ///
+    /// the answer to [`FromEngine::SetDataBreakpoints`]. a watched dict being
+    /// freed is told unprompted as [`FromAgent::BreakpointsResolved`], for the
+    /// reason any other change of binding is: it is the one channel the engine
+    /// already carries to a front end while the program runs
+    DataBreakpointsResolved {
+        /// one entry per data breakpoint of the set, in its order
+        resolved: Vec<Resolved>,
+    },
+
     /// the ui runtime wrote a trace record, and a client is watching
     ///
     /// sent while the program runs and never waited on, for the reason
@@ -517,6 +531,21 @@ pub enum FromEngine {
     StepInTargets {
         /// the frame
         frame: FrameId,
+    },
+
+    /// resolve a target named from a frame into a place a write can be
+    /// watched at — `bpd_core::Request::DataBreakpointInfo`
+    DataBreakpointInfo {
+        /// the frame the target is named from
+        frame: FrameId,
+        /// the variable or the expression
+        target: bpd_core::Target,
+    },
+
+    /// replace the data breakpoint set — `bpd_core::Request::SetDataBreakpoints`
+    SetDataBreakpoints {
+        /// the whole set
+        breakpoints: Vec<bpd_core::DataBreakpoint>,
     },
 
     /// hold the next thread of the debuggee that reaches a line
@@ -912,6 +941,9 @@ impl FromEngine {
             Self::WatchRecompositions { .. } => Some("whether to watch the ui recompose"),
             // a flag every thread reads at its own events
             Self::JustMyCode { .. } => Some("whether only the program's code is stopped in"),
+            // the places it names are dicts any thread can write, and the table
+            // the agent's callback reads is the process's
+            Self::SetDataBreakpoints { .. } => Some("the data breakpoints to set"),
             // a resume, a step and a pause are about which threads run, and the
             // agent's own reader is what answers all three. everything else
             // names a stop or a frame, and that names a thread
@@ -929,6 +961,7 @@ impl FromEngine {
             | Self::SetNextStatement { .. }
             | Self::RestartFrame { .. }
             | Self::StepInTargets { .. }
+            | Self::DataBreakpointInfo { .. }
             | Self::Retainers { .. }
             | Self::SetVariable { .. } => None,
         }
@@ -972,6 +1005,8 @@ impl FromEngine {
             Self::WatchRecompositions { .. } => "the recomposition watch",
             Self::JustMyCode { .. } => "the just-my-code setting",
             Self::StepInTargets { .. } => "the calls a step in can choose between",
+            Self::DataBreakpointInfo { .. } => "what a data breakpoint could watch",
+            Self::SetDataBreakpoints { .. } => "the data breakpoints to set",
         }
     }
 }
@@ -1775,6 +1810,66 @@ mod tests {
             let mut wire = Vec::new();
             write(&mut wire, &sent).expect("writing to a vec cannot fail");
             let received: Option<FromEngine> =
+                read(&mut wire.as_slice(), &mut Vec::new()).expect("the frame is whole");
+            assert_eq!(received, Some(sent));
+        }
+    }
+
+    #[test]
+    fn a_data_breakpoints_question_and_its_set_round_trip_with_what_they_carry() {
+        for sent in [
+            FromEngine::DataBreakpointInfo {
+                frame: FrameId { stop: 1, depth: 0 },
+                target: bpd_core::Target::Variable {
+                    scope: Scope::Global,
+                    name: "config".to_string(),
+                    path: vec![bpd_core::Hop::Value(2)],
+                },
+            },
+            FromEngine::DataBreakpointInfo {
+                frame: FrameId { stop: 1, depth: 2 },
+                target: bpd_core::Target::Expression {
+                    expression: "config['timeout']".to_string(),
+                },
+            },
+            FromEngine::SetDataBreakpoints {
+                breakpoints: vec![
+                    bpd_core::DataBreakpoint::on(1, "place-1")
+                        .accessing(bpd_core::WatchAccess::ReadWrite)
+                        .when("value > 3"),
+                ],
+            },
+        ] {
+            let mut wire = Vec::new();
+            write(&mut wire, &sent).expect("writing to a vec cannot fail");
+            let received: Option<FromEngine> =
+                read(&mut wire.as_slice(), &mut Vec::new()).expect("the frame is whole");
+            assert_eq!(received, Some(sent));
+        }
+
+        for sent in [
+            FromAgent::DataBreakpointInfo(bpd_core::Watchable::Refused {
+                reason: bpd_core::Unwatchable::KeyNotStr {
+                    kind: "int".to_string(),
+                },
+            }),
+            FromAgent::DataBreakpointInfo(bpd_core::Watchable::Place {
+                place: bpd_core::watch::Place {
+                    id: "place-4".to_string(),
+                    key: "timeout".to_string(),
+                    holder: bpd_core::Holder::Instance {
+                        class: "Config".to_string(),
+                        address: 0x7f00_1234,
+                    },
+                },
+            }),
+            FromAgent::DataBreakpointsResolved {
+                resolved: vec![bpd_core::DataBreakpoint::on(3, "place-2").without_a_program()],
+            },
+        ] {
+            let mut wire = Vec::new();
+            write(&mut wire, &sent).expect("writing to a vec cannot fail");
+            let received: Option<FromAgent> =
                 read(&mut wire.as_slice(), &mut Vec::new()).expect("the frame is whole");
             assert_eq!(received, Some(sent));
         }
