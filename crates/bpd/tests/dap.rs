@@ -113,6 +113,7 @@ over_each_transport!(
     a_comment_indented_under_a_def_is_refused_rather_than_moved_out_of_it,
     an_object_read_with_its_repr_still_opens_onto_its_attributes,
     a_module_namespace_spends_nothing_on_what_was_not_opened,
+    a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote,
 );
 
 /// the scenarios about a signal: a `SIGTERM` is a unix thing, and so is the
@@ -3186,6 +3187,163 @@ fn a_frames_names_are_one_list_and_an_object_shows_what_its_class_gives_it(trans
     client.request("continue", &serde_json::json!({ "threadId": thread }));
     client.event("exited");
     client.event("terminated");
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+/// a global written in a function, and a name the client cannot watch
+const WATCHED: &str = r#"counter = 0
+names = ["a", "b"]
+
+
+def bump():
+    global counter
+    counter = counter + 1  # writes counter
+    return counter
+
+
+start = 1  # held here
+bump()
+print("counter", counter, flush=True)
+"#;
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "it is one session end to end, and that is the acceptance. \
+              splitting it into helpers hides the order the messages go in"
+)]
+fn a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote(transport: Transport) {
+    let fixture = Fixture::new("watched", WATCHED);
+    let mut client = Client::start(transport);
+
+    let initialized = client.request("initialize", &serde_json::json!({}));
+    assert_eq!(
+        initialized["body"]["supportsDataBreakpoints"], true,
+        "{initialized}"
+    );
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": fixture.path() },
+            "breakpoints": [ { "line": line_of(WATCHED, "# held here") } ],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    let thread = stopped["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    let frame = stack["body"]["stackFrames"][0]["id"].clone();
+    let scopes = client.request("scopes", &serde_json::json!({ "frameId": frame }));
+    let names: Vec<&str> = scopes["body"]["scopes"]
+        .as_array()
+        .expect("scopes are a list")
+        .iter()
+        .filter_map(|scope| scope["name"].as_str())
+        .collect();
+    let global = scopes["body"]["scopes"][names
+        .iter()
+        .position(|name| *name == "global")
+        .unwrap_or_else(|| panic!("a module frame has its globals: {scopes}"))]
+    ["variablesReference"]
+        .clone();
+
+    // a child of the global scope the client was handed, the way an editor's
+    // variables view offers "break on value change"
+    let info = client.request(
+        "dataBreakpointInfo",
+        &serde_json::json!({ "variablesReference": global, "name": "counter" }),
+    );
+    assert_eq!(info["success"], true, "{info}");
+    assert_eq!(info["body"]["accessTypes"], serde_json::json!(["write"]));
+    assert_eq!(info["body"]["canPersist"], false);
+    let data_id = info["body"]["dataId"].clone();
+    assert!(data_id.is_string(), "{info}");
+    assert_eq!(
+        info["body"]["description"], "`counter` in the globals of module `__main__`",
+        "{info}"
+    );
+
+    // and what cannot be watched is a `dataId` of null with the reason, the
+    // spec's own shape for it
+    let refused = client.request(
+        "dataBreakpointInfo",
+        &serde_json::json!({ "name": "names[0]", "frameId": frame }),
+    );
+    assert_eq!(refused["success"], true, "{refused}");
+    assert!(refused["body"]["dataId"].is_null(), "{refused}");
+    assert!(
+        refused["body"]["description"]
+            .as_str()
+            .is_some_and(|said| said.contains("`list`")),
+        "{refused}"
+    );
+
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({ "source": { "path": fixture.path() }, "breakpoints": [] }),
+    );
+    let set = client.request(
+        "setDataBreakpoints",
+        &serde_json::json!({ "breakpoints": [ { "dataId": data_id } ] }),
+    );
+    let watching = &set["body"]["breakpoints"][0];
+    assert_eq!(watching["verified"], true, "{set}");
+    let read = client.request(
+        "setDataBreakpoints",
+        &serde_json::json!({ "breakpoints": [
+            { "dataId": data_id },
+            { "dataId": data_id, "accessType": "read" },
+        ] }),
+    );
+    assert_eq!(
+        read["body"]["breakpoints"][0]["id"], watching["id"],
+        "the breakpoint sent again unchanged is the same breakpoint: {read}"
+    );
+    assert_eq!(read["body"]["breakpoints"][1]["verified"], false, "{read}");
+    assert!(
+        read["body"]["breakpoints"][1]["message"]
+            .as_str()
+            .is_some_and(|said| said.contains("only a write can be watched")),
+        "{read}"
+    );
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    let written = client.event("stopped");
+    assert_eq!(written["body"]["reason"], "data breakpoint", "{written}");
+    assert_eq!(
+        written["body"]["hitBreakpointIds"],
+        serde_json::json!([watching["id"]]),
+        "{written}"
+    );
+    let said = written["body"]["description"]
+        .as_str()
+        .expect("a stop is described");
+    assert!(
+        said.contains("`counter` in the globals of module `__main__` changed by `bump`")
+            && said.contains("0 before, 1 after"),
+        "{said}"
+    );
+    let thread = written["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    assert_eq!(
+        stack["body"]["stackFrames"][0]["name"], "bump",
+        "held in the frame that wrote: {stack}"
+    );
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
+    assert!(
+        client.output().contains("counter 1"),
+        "the program read what it wrote: {}",
+        client.output()
+    );
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
 }
