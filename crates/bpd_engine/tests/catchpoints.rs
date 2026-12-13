@@ -559,6 +559,10 @@ subprocess.run([sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"], ch
 
     finishes(&mut debuggee, &mut children);
     assert!(marker.exists(), "the child never ran");
+    // a child is reported by the agent's `children`, which is built on unix only:
+    // windows has no `fork` and the `exec` half was never built there, so a
+    // child is not reported at all and only that it ran is asserted
+    #[cfg(unix)]
     assert_eq!(
         children.started.len(),
         1,
@@ -880,7 +884,7 @@ fn a_file_name_utf8_cannot_hold_is_written_as_cpython_writes_it_and_never_fails_
     let mut debuggee = launch(&fixture);
     armed(
         &mut debuggee,
-        vec![Catchpoint::on(1, "open").when("'null' in str(args[0])")],
+        vec![Catchpoint::on(1, "open").when("args[0] == __import__('os').devnull")],
     );
     let stop = stops(&mut debuggee, &mut Unreported);
     let (_, event, _, file, line) = caught(&stop);

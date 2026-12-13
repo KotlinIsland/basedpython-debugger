@@ -181,6 +181,18 @@ pub(crate) fn entitled() -> bool {
 }
 
 impl Handle {
+    /// the first read of the target's memory. holding the task port is
+    /// macos's whole access check, so a failure here is a failed read rather
+    /// than a refusal, and is said as one — never as an image that holds no
+    /// debug offsets
+    pub(crate) fn first_read(&self, address: u64, into: &mut [u8]) -> Result<(), Refused> {
+        self.read(address, into).map_err(|error| Refused::Read {
+            pid: self.pid.unsigned_abs(),
+            what: "debug offsets",
+            error,
+        })
+    }
+
     /// read `into.len()` bytes at `address`
     pub(crate) fn read(&self, address: u64, into: &mut [u8]) -> Result<(), String> {
         let mut out: u64 = 0;

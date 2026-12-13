@@ -936,15 +936,26 @@ struct Target {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Target {
-    fn read(pid: u32, handle: &Handle) -> Result<Self, Refused> {
+    /// where `_PyRuntime` is in the target, the first image whose section
+    /// begins with the debug offsets' cookie. a read the kernel refused is said
+    /// as that refusal, since an image that could not be read was not seen to
+    /// hold nothing
+    fn runtime(pid: u32, handle: &Handle) -> Result<u64, Refused> {
         let without_offsets = RefCell::new(Vec::new());
+        let unread = RefCell::new(None);
         let located = handle.runtime(|address, image: &str| {
             let mut cookie = [0_u8; 8];
-            let holds = handle.read(address, &mut cookie).is_ok() && &cookie == offsets::COOKIE;
-            if !holds {
-                without_offsets.borrow_mut().push(image.to_owned());
+            match handle.first_read(address, &mut cookie) {
+                Ok(()) if &cookie == offsets::COOKIE => true,
+                Ok(()) => {
+                    without_offsets.borrow_mut().push(image.to_owned());
+                    false
+                }
+                Err(refused) => {
+                    unread.borrow_mut().get_or_insert(refused);
+                    false
+                }
             }
-            holds
         });
         #[cfg(target_os = "macos")]
         let located = located.map_err(|error| Refused::Read {
@@ -955,16 +966,17 @@ impl Target {
         #[cfg(target_os = "linux")]
         let located = located?;
 
-        let runtime = match located {
-            Ok(runtime) => runtime,
-            Err(looked) => {
-                return Err(Refused::NotPython {
-                    pid,
-                    looked,
-                    without_offsets: without_offsets.into_inner(),
-                });
-            }
-        };
+        located.map_err(|looked| {
+            unread.into_inner().unwrap_or_else(|| Refused::NotPython {
+                pid,
+                looked,
+                without_offsets: without_offsets.into_inner(),
+            })
+        })
+    }
+
+    fn read(pid: u32, handle: &Handle) -> Result<Self, Refused> {
+        let runtime = Self::runtime(pid, handle)?;
 
         let read = |address: u64, into: &mut [u8], what: &'static str| {
             handle

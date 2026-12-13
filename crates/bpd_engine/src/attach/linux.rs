@@ -7,7 +7,11 @@
 //! no capability, a different user or a target that made itself non-dumpable
 //! needs `CAP_SYS_PTRACE`, and the first thing to fail is opening the target's
 //! `/proc/<pid>/maps`, with `EACCES`. yama, where the kernel has it, narrows
-//! that further by `ptrace_scope`, which is why the refusal reads it
+//! that further by `ptrace_scope`, which is why the refusal reads it — and it
+//! narrows only the attach mode, so under yama the maps open and the first
+//! thing to fail is the first read of memory, with `EPERM`. measured on
+//! github's ubuntu runners, scope 1: the refusal was said as a `libpython`
+//! holding no debug offsets until [`Handle::first_read`] said it as one
 //!
 //! cpython falls back to writing `/proc/<pid>/mem` when `process_vm_writev` is
 //! missing (`ENOSYS`). this does not: a kernel without the call is older than
@@ -62,6 +66,32 @@ pub(crate) fn not_permitted(pid: u32, what: &str, error: &io::Error) -> Refused 
 impl Handle {
     /// read `into.len()` bytes at `address`
     pub(crate) fn read(&self, address: u64, into: &mut [u8]) -> Result<(), String> {
+        self.read_as_the_kernel_answers(address, into)
+            .map_err(|error| format!("`process_vm_readv` failed with {error}"))
+    }
+
+    /// the first read of the target's memory, which is where yama's scope is
+    /// decided: it does not guard `/proc/<pid>/maps`, which only needs the
+    /// read mode of the ptrace check, so a target yama keeps bpd out of opens
+    /// and is refused here. a refusal is said as one, never as an image that
+    /// holds no debug offsets
+    pub(crate) fn first_read(&self, address: u64, into: &mut [u8]) -> Result<(), Refused> {
+        let pid = self.pid.unsigned_abs();
+        self.read_as_the_kernel_answers(address, into)
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::EPERM | libc::EACCES) => {
+                    not_permitted(pid, "reading its memory with `process_vm_readv`", &error)
+                }
+                Some(libc::ESRCH) => Refused::Exited { pid },
+                _ => Refused::Read {
+                    pid,
+                    what: "debug offsets",
+                    error: format!("`process_vm_readv` failed with {error}"),
+                },
+            })
+    }
+
+    fn read_as_the_kernel_answers(&self, address: u64, into: &mut [u8]) -> io::Result<()> {
         let local = libc::iovec {
             iov_base: into.as_mut_ptr().cast(),
             iov_len: into.len(),
@@ -77,7 +107,7 @@ impl Handle {
         let read = unsafe {
             libc::process_vm_readv(self.pid, &raw const local, 1, &raw const remote, 1, 0)
         };
-        whole(read, into.len()).map_err(|error| format!("`process_vm_readv` failed with {error}"))
+        whole(read, into.len())
     }
 
     /// write `from` at `address`

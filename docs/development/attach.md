@@ -411,8 +411,13 @@ ancestor of a program it attaches to, so on such a machine a program meant to
 be attached to opts in, or bpd runs with the capability. the refusal names the
 scope, both remedies and the capability; scope 2 needs the capability, and
 scope 3 allows nobody until a reboot, which `bpd doctor` says before any
-process is named. the tests opt their targets in, and one does not, so the
-refusal is what CI exercises. bpd's own linux half has run in CI and not on
+process is named. yama narrows only ptrace's attach mode, and reading
+`/proc/<pid>/maps` needs only the read mode, so a program yama keeps bpd out of
+opens and is refused at the first read of its memory, with `EPERM`. that read
+is said as the refusal: until it was, a refused read was taken for an image
+whose `PyRuntime` section held no debug offsets, and CI's first run of the
+test below said "not a python process" of a 3.14 program. the tests opt their
+targets in, and one does not, so the refusal is what CI exercises. bpd's own linux half has run in CI and not on
 the machine it was written on, which had no linux toolchain
 
 an image is read from its file, through `/proc/<pid>/root` so that it is the

@@ -49,14 +49,6 @@ jobs:
     # takes every result after it down as well: the failures that mattered were
     # never printed, because cargo reports them when the run ends
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}
-    env:
-      # pyo3 watches this, and nothing else here can stand in for it:
-      # `PYO3_PYTHON` is the string `python` in every entry of this matrix, so a
-      # build script that watches the variable cannot tell 3.13 from 3.15 and
-      # cargo keeps whichever agent the target directory already held. this
-      # changes with the interpreter, which is what the agent is compiled
-      # against
-      PYO3_ENVIRONMENT_SIGNATURE: ${{ matrix.python }}
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +92,7 @@ jobs:
         with:
           key: ${{ matrix.python }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: python
         with:
           python-version: ${{ matrix.python }}
           # for the 3.15 entries, which are a release candidate. it widens
@@ -108,6 +101,19 @@ jobs:
           # 3.15 ships rather than being left as a standing licence to test
           # against whatever is newest
           allow-prereleases: true
+      # pyo3 watches this, and nothing else here can stand in for it:
+      # `PYO3_PYTHON` is the string `python` in every entry of this matrix, so a
+      # build script that watches the variable cannot tell 3.13 from 3.15 and
+      # cargo keeps whichever agent the target directory already held
+      #
+      # it is the interpreter's **path**, not the matrix's tag, because the tag
+      # does not change when setup-python moves to a new patch release. 3.14t
+      # went from 3.14.10 to 3.14.11 between two runs, the restored cache's
+      # pyo3 configuration still named 3.14.10's `bin/python`, which was no
+      # longer on the runner, and the agent's build could not run it
+      - name: pin pyo3's configuration to this interpreter
+        shell: bash
+        run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
       # `bpd_test::django` installs django 6.1 with `uv pip install` — the
       # django tests refuse to run rather than skip when it is missing, which
       # is how six of them failed here on the first push. it is not in the
