@@ -21,10 +21,8 @@
 
 use std::io;
 
-use super::Refused;
-
-/// the ELF section cpython puts `_PyRuntime` in
-const SECTION: &str = ".PyRuntime";
+use super::elf::section_of;
+use super::{Looked, Refused};
 
 /// a process whose memory this one may read and write
 #[derive(Debug)]
@@ -104,20 +102,31 @@ impl Handle {
     }
 
     /// the address of `_PyRuntime` in the target, found the way cpython's own
-    /// `sys.remote_exec` finds it
+    /// `sys.remote_exec` finds it, in every image rather than in the ones
+    /// named like python
     ///
-    /// every file mapped at offset 0 whose name contains `python`, the ELF
-    /// section `.PyRuntime` in it, at `start + sh_addr - load`, where `load` is
-    /// the first `PT_LOAD`'s address rounded down to its alignment. the file is
-    /// read through `/proc/<pid>/root`, so it is the target's file even when it
-    /// sees a different filesystem than bpd does. the first match is often the
-    /// executable with no such section, and the interpreter's `libpython` is
-    /// further down — measured on the `python:3.14` image — so the scan goes on
-    /// past a file that does not hold it
+    /// every file mapped at offset 0, the ELF section `.PyRuntime` in it, at
+    /// `start + sh_addr - load`, where `load` is the first `PT_LOAD`'s address
+    /// rounded down to its alignment. only the headers are read, so a program
+    /// mapping a gigabyte of libraries costs a few kilobytes of each. the file
+    /// is read through `/proc/<pid>/root`, so it is the target's file even
+    /// when it sees a different filesystem than bpd does, and it is checked to
+    /// be the inode that is mapped. the first match is often the executable
+    /// with no such section, and the interpreter's `libpython` is further down
+    /// — measured on the `python:3.14` image — so the scan goes on past a file
+    /// that does not hold it
+    ///
+    /// a file deleted since it was mapped is named with ` (deleted)` after its
+    /// path, and what is at the path now is not what is mapped. the executable
+    /// opens through `/proc/<pid>/exe` whatever became of its path; any other
+    /// opens only through `/proc/<pid>/map_files`, which linux allows with
+    /// `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE` and nothing less — measured,
+    /// `EPERM` for the same user with no capability, so that one is named as
+    /// unreadable rather than looked past
     pub(crate) fn runtime(
         &self,
         holds_cookie: impl Fn(u64, &str) -> bool,
-    ) -> Result<Result<u64, Vec<String>>, Refused> {
+    ) -> Result<Result<u64, Looked>, Refused> {
         let pid_number = self.pid.unsigned_abs();
         let maps =
             std::fs::read_to_string(format!("/proc/{}/maps", self.pid)).map_err(|error| {
@@ -127,10 +136,11 @@ impl Handle {
                     &error,
                 )
             })?;
-        let mut looked = Vec::new();
+        let executable = std::fs::read_link(format!("/proc/{}/exe", self.pid)).ok();
+        let mut looked = Looked::default();
         for line in maps.lines() {
             let mut fields = line.split_ascii_whitespace();
-            let (Some(range), Some(_perms), Some(offset), Some(_device), Some(_inode)) = (
+            let (Some(range), Some(_perms), Some(offset), Some(_device), Some(inode)) = (
                 fields.next(),
                 fields.next(),
                 fields.next(),
@@ -140,28 +150,36 @@ impl Handle {
                 continue;
             };
             let path = fields.collect::<Vec<_>>().join(" ");
-            if !path.starts_with('/') || path.ends_with(" (deleted)") {
+            if !path.starts_with('/') || u64::from_str_radix(offset, 16).ok() != Some(0) {
                 continue;
             }
-            if u64::from_str_radix(offset, 16).ok() != Some(0) {
-                continue;
-            }
-            let file = path.rsplit('/').next().unwrap_or(&path);
-            if !file.contains("python") {
-                continue;
-            }
-            let Some(start) = range
-                .split_once('-')
-                .and_then(|(start, _)| u64::from_str_radix(start, 16).ok())
-            else {
+            let (Some(start), Ok(inode)) = (
+                range
+                    .split_once('-')
+                    .and_then(|(start, _)| u64::from_str_radix(start, 16).ok()),
+                inode.parse::<u64>(),
+            ) else {
                 continue;
             };
-            looked.push(path.clone());
-            let through_root = format!("/proc/{}/root{path}", self.pid);
-            let Ok(image) = std::fs::read(&through_root) else {
-                continue;
+            looked.images += 1;
+            let through = if !path.ends_with(" (deleted)") {
+                format!("/proc/{}/root{path}", self.pid)
+            } else if executable
+                .as_deref()
+                .is_some_and(|executable| executable.as_os_str() == path.as_str())
+            {
+                format!("/proc/{}/exe", self.pid)
+            } else {
+                format!("/proc/{}/map_files/{range}", self.pid)
             };
-            if let Some((address, load)) = section_of(&image)
+            let section = match image_section(&through, inode) {
+                Ok(section) => section,
+                Err(why) => {
+                    looked.unreadable.push((path, why));
+                    continue;
+                }
+            };
+            if let Some((address, load)) = section
                 && let Some(runtime) = (start + address).checked_sub(load)
                 && holds_cookie(runtime, &path)
             {
@@ -190,58 +208,28 @@ impl Handle {
     }
 }
 
-/// `.PyRuntime`'s `sh_addr`, and the image's load address, in a 64-bit ELF
-fn section_of(image: &[u8]) -> Option<(u64, u64)> {
-    if image.get(..4)? != b"\x7fELF" || *image.get(4)? != 2 {
-        return None;
+/// `.PyRuntime`'s address and the image's load address, out of the file at
+/// `path`, once it is known to be the inode the target maps
+fn image_section(path: &str, inode: u64) -> Result<Option<(u64, u64)>, String> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("opening it failed with {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("reading its metadata failed with {error}"))?;
+    if metadata.ino() != inode {
+        return Err(format!(
+            "the file at its path is inode {}, not the inode {inode} the program maps: it \
+             was replaced after the program mapped it",
+            metadata.ino()
+        ));
     }
-    let half = |at: usize| -> Option<u64> {
-        Some(u64::from(u16::from_ne_bytes(
-            image.get(at..at + 2)?.try_into().ok()?,
-        )))
-    };
-    let word = |at: usize| -> Option<u64> {
-        Some(u64::from(u32::from_ne_bytes(
-            image.get(at..at + 4)?.try_into().ok()?,
-        )))
-    };
-    let long = |at: usize| -> Option<u64> {
-        Some(u64::from_ne_bytes(image.get(at..at + 8)?.try_into().ok()?))
-    };
-    let index = |value: u64| usize::try_from(value).ok();
-
-    let program_headers = index(long(0x20)?)?;
-    let section_headers = index(long(0x28)?)?;
-    let program_size = index(half(0x36)?)?;
-    let program_count = index(half(0x38)?)?;
-    let section_size = index(half(0x3a)?)?;
-    let section_count = index(half(0x3c)?)?;
-    let names_index = index(half(0x3e)?)?;
-
-    let header = |at: usize| section_headers + at * section_size;
-    let names = index(long(header(names_index) + 24)?)?;
-
-    let mut address = None;
-    for at in 0..section_count {
-        let name = names + index(word(header(at))?)?;
-        let end = image.get(name..)?.iter().position(|byte| *byte == 0)?;
-        if &image[name..name + end] == SECTION.as_bytes() {
-            address = Some(long(header(at) + 16)?);
-            break;
-        }
-    }
-    let address = address?;
-
-    for at in 0..program_count {
-        let start = program_headers + at * program_size;
-        // `PT_LOAD`
-        if word(start)? == 1 {
-            let vaddr = long(start + 16)?;
-            let align = long(start + 48)?.max(1);
-            return Some((address, vaddr - vaddr % align));
-        }
-    }
-    None
+    Ok(section_of(|offset, length| {
+        let mut bytes = vec![0_u8; length];
+        file.read_exact_at(&mut bytes, offset).ok()?;
+        Some(bytes)
+    }))
 }
 
 /// a whole transfer, or the error that stopped it

@@ -246,7 +246,7 @@ fn a_process_that_is_not_python_is_refused_naming_what_was_looked_in() {
     drop(waiting.wait());
     assert!(
         stderr.contains(&format!("pid {} is not a python process", waiting.id()))
-            && stderr.contains("named like a python interpreter or `libpython`"),
+            && stderr.contains("and none holds a `PyRuntime` section"),
         "{stderr}"
     );
 }
@@ -871,5 +871,72 @@ fn a_second_attach_while_a_request_waits_is_refused_and_the_first_attaches() {
     );
     go(directory.path());
     target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interpreter_under_a_name_that_is_not_pythons_is_attached_to() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    // what an embedding or a renamed static build looks like from outside: a
+    // build whose runtime is in a `libpython` passes through the old filter
+    // as well, and one whose runtime is in the executable did not
+    let renamed = directory.path().join("myserver");
+    std::fs::copy(&interpreter.executable, &renamed).expect("the interpreter can be copied");
+    let prefix = bpd_test::eval(interpreter, "import sys; print(sys.prefix)");
+    let mut target = Target::start(&renamed, directory.path(), LOOPING, &[], |command| {
+        // the copy is not where its standard library is
+        command.env("PYTHONHOME", &prefix);
+    });
+    let output = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+    let (stdout, stderr) = said(&output);
+    assert!(
+        output.status.success() && stdout.contains("detached, and pid"),
+        "an interpreter is found by what it holds, not by what it is called: \
+         {stdout}{stderr}"
+    );
+    go(directory.path());
+    assert!(target.ended().success());
+}
+
+/// an interpreter whose executable was deleted once it started, which is what
+/// an upgrade in place does to a program left running: linux names the
+/// mapping with ` (deleted)`, and the file at the path is gone
+///
+/// the copy sits in a `bin` beside a `lib` that is the interpreter's own, so
+/// a build that finds its `libpython` through `$ORIGIN/../lib` still finds it
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_an_interpreter_whose_executable_was_deleted_is_attached_to() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let prefix = bpd_test::eval(interpreter, "import sys; print(sys.prefix)");
+    let bin = directory.path().join("bin");
+    std::fs::create_dir(&bin).expect("a directory can be made");
+    std::os::unix::fs::symlink(
+        Path::new(prefix.trim()).join("lib"),
+        directory.path().join("lib"),
+    )
+    .expect("the interpreter's lib can be linked to");
+    let copy = bin.join("python-upgraded-away");
+    std::fs::copy(&interpreter.executable, &copy).expect("the interpreter can be copied");
+    let mut target = Target::start(&copy, directory.path(), LOOPING, &[], |command| {
+        command.env("PYTHONHOME", prefix.trim());
+    });
+    std::fs::remove_file(&copy).expect("the copy can be deleted");
+    let output = attach_within(&bpd, target.pid(), Duration::from_mins(1));
+    let (stdout, stderr) = said(&output);
+    assert!(
+        output.status.success() && stdout.contains("detached, and pid"),
+        "a deleted executable is read through `/proc/<pid>/exe`: {stdout}{stderr}"
+    );
+    go(directory.path());
     assert!(target.ended().success());
 }

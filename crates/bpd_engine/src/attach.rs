@@ -30,6 +30,8 @@
 //! behind a sleep of that length, 0.14 s for a busy loop. bpd waits
 //! [`REACHED_WITHIN`] for it, then takes the request back and says so
 
+#[cfg(any(target_os = "linux", test))]
+mod elf;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -223,8 +225,8 @@ pub enum Refused {
     NotPython {
         /// the target
         pid: u32,
-        /// the images whose name looked like python's
-        looked: Vec<String>,
+        /// what was looked through
+        looked: Looked,
         /// the ones of those with a `PyRuntime` section that does not start
         /// with the debug offsets
         without_offsets: Vec<String>,
@@ -491,7 +493,21 @@ fn yama_says(yama: Option<u8>) -> String {
     }
 }
 
-fn not_python(looked: &[String], without_offsets: &[String]) -> String {
+/// what a search of a process for a python runtime looked through, when it
+/// found none
+///
+/// every image mapped from a file is looked in, whatever it is called: an
+/// interpreter is named by whoever built or embedded it, and a static build
+/// renamed to `myserver` holds its runtime in the executable
+#[derive(Debug, Default)]
+pub struct Looked {
+    /// how many images were looked in
+    pub images: usize,
+    /// the ones that could not be read, each with why
+    pub unreadable: Vec<(String, String)>,
+}
+
+fn not_python(looked: &Looked, without_offsets: &[String]) -> String {
     if !without_offsets.is_empty() {
         return format!(
             "{} holds a `PyRuntime` section that does not begin with the debug \
@@ -502,16 +518,36 @@ fn not_python(looked: &[String], without_offsets: &[String]) -> String {
             MINIMUM_ATTACH.minor
         );
     }
-    if looked.is_empty() {
-        return "nothing mapped into it is named like a python interpreter or \
-                `libpython`"
-            .to_owned();
+    if !looked.unreadable.is_empty() {
+        let unreadable = looked
+            .unreadable
+            .iter()
+            .map(|(image, why)| format!("`{image}` ({why})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "bpd looked in every image it maps — {} — and none it could read \
+             holds a `PyRuntime` section, but {unreadable} could not be read. \
+             if python is among those, that is why it was not found",
+            images(looked.images)
+        );
+    }
+    if looked.images == 0 {
+        return "nothing is mapped into it from a file".to_owned();
     }
     format!(
-        "none of what it maps that is named like python ({}) holds a \
-         `PyRuntime` section",
-        looked.join(", ")
+        "bpd looked in every image it maps — {} — and none holds a \
+         `PyRuntime` section, which every cpython interpreter has",
+        images(looked.images)
     )
+}
+
+fn images(count: usize) -> String {
+    if count == 1 {
+        "1 image".to_owned()
+    } else {
+        format!("{count} images")
+    }
 }
 
 /// what stands in the way of this bpd attaching to **any** process, before

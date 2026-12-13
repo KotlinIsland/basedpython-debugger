@@ -17,7 +17,7 @@
 
 use std::ffi::c_void;
 
-use super::Refused;
+use super::{Looked, Refused};
 
 type KernReturn = i32;
 type MachPort = u32;
@@ -232,13 +232,17 @@ impl Handle {
     /// may since have been replaced. the section is `__DATA,PyRuntime` — cpython names it `PyRuntime`, at
     /// `base + section.addr - __TEXT.vmaddr`
     ///
-    /// `Ok(None)` when no image holds it — not a python bpd can attach to. the
-    /// names of the images looked at go with it, for the refusal
+    /// every image is looked in, whatever it is called. an image's header and
+    /// load commands are a few kilobytes, read out of memory, so this is cheap
+    /// next to the rest of an attach
+    ///
+    /// `Ok(Err(_))` when no image holds it — not a python bpd can attach to —
+    /// with what was looked through, for the refusal
     pub(crate) fn runtime(
         &self,
         holds_cookie: impl Fn(u64, &str) -> bool,
-    ) -> Result<Result<u64, Vec<String>>, String> {
-        let mut looked = Vec::new();
+    ) -> Result<Result<u64, Looked>, String> {
+        let mut looked = Looked::default();
         let mut address: u64 = 0;
         loop {
             let mut size: u64 = 0;
@@ -271,16 +275,12 @@ impl Handle {
                 && protection & VM_PROT_EXECUTE != 0
                 && let Some(path) = self.region_file(address)
             {
-                let file = path.rsplit('/').next().unwrap_or(&path);
-                if ["libpython", "python", "Python"]
-                    .iter()
-                    .any(|prefix| file.starts_with(prefix))
-                {
-                    looked.push(path.clone());
-                    if let Some(runtime) = self.section_in_image(address)?
-                        && holds_cookie(runtime, &path)
-                    {
-                        return Ok(Ok(runtime));
+                match self.section_in_image(address) {
+                    Ok(Some(runtime)) if holds_cookie(runtime, &path) => return Ok(Ok(runtime)),
+                    Ok(Some(_) | None) => looked.images += 1,
+                    Err(error) => {
+                        looked.images += 1;
+                        looked.unreadable.push((path, error));
                     }
                 }
             }
@@ -299,7 +299,7 @@ impl Handle {
             .ok()
             .filter(|written| *written > 0)?;
         buffer.truncate(written);
-        String::from_utf8(buffer).ok()
+        Some(String::from_utf8_lossy(&buffer).into_owned())
     }
 
     /// `__DATA,PyRuntime` of the image whose header is at `base`, if it has
