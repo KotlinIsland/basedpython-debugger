@@ -24,6 +24,7 @@
 
 pub mod audit;
 pub mod breakpoint;
+pub mod catch;
 pub mod error;
 pub mod exception;
 pub mod fact;
@@ -49,6 +50,7 @@ pub use breakpoint::{
     Binding, Evaluation, HitCondition, LogRecord, NoArming, Resolved, Site, SourceBreakpoint,
     Suspend, Unbound,
 };
+pub use catch::{Arming, CatchResolved, Catchpoint, Uncatchable};
 pub use error::{Error, Result};
 pub use exception::{PythonError, TracebackFrame};
 pub use fact::{Class, Fact, Facts, Limit, Mutation, Observed, Silence, Silent, Stability};
