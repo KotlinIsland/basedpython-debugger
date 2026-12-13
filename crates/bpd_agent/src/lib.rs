@@ -31,6 +31,7 @@ mod files;
 #[cfg(unix)]
 mod forks;
 mod frames;
+mod held;
 mod inplace;
 mod interpframe;
 mod libraries;
@@ -413,6 +414,10 @@ fn on_py_start<'py>(
     code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a stop made here is the entry stop or a template breakpoint, and cpython
+    // moves no frame from a `PY_START` — see `crate::held`
+    let _held = held::unmovable(bpd_core::HeldIn::Start);
+
     // the one code object this event is armed *locally* on, and the one place
     // in the agent where deciding needs the frame — the question is which
     // django node is about to render, and the node is only reachable there.
@@ -498,6 +503,7 @@ fn on_line<'py>(
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
     }
+    let _held = held::enter(held::Inside::Line);
 
     // where the program went, before anything decides whether to stop. it is
     // the one mode that turns off the `DISABLE` this whole design rests on, so
@@ -659,6 +665,7 @@ fn on_instruction<'py>(
     let Some(kind) = steps::reached_instruction(python)? else {
         return Ok(python.None().into_bound(python));
     };
+    let _held = held::unmovable(bpd_core::HeldIn::Instruction);
 
     // the caller is part way through the line the call was written on, which
     // is what `f_lineno` reads off the instruction it is at. reported through
@@ -913,6 +920,14 @@ fn on_py_return<'py>(
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Returned)?;
     }
+    // a frame a retry let an exception go from returned instead of being left
+    // by it, so something caught it on the way and there is nothing to retry
+    if restarts::armed_here()
+        && let Some(reason) = restarts::returned(python)?
+    {
+        let _held = held::unmovable(bpd_core::HeldIn::Return);
+        session::stop(python, events::thread_ident(python)?, reason)?;
+    }
 
     // a task made while a condition of ours is running was made by bpd rather
     // than by the program, and recording it would file a stack of ours under it
@@ -983,14 +998,17 @@ fn on_py_unwind<'py>(
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
     }
+    let _held = held::in_flight(bpd_core::HeldIn::Unwind, exception);
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Unwound)?;
     }
     // a restart whose caller is being left by an exception can never complete,
     // and the frame it forced out has already gone. the thread is held here
-    // saying so rather than carrying on as though nothing had been asked
+    // saying so rather than carrying on as though nothing had been asked. a
+    // retry reads this event too: it is how the exception it let go is seen
+    // leaving the frame it retries
     if restarts::armed_here()
-        && let Some(reason) = restarts::left_frame(python)?
+        && let Some(reason) = restarts::left_frame(python, exception)?
     {
         session::stop(python, events::thread_ident(python)?, reason)?;
     }
@@ -1058,6 +1076,7 @@ fn on_raise<'py>(
     if conditions::evaluating() || !exceptions::raised_armed() || frames::is_launchers(code) {
         return Ok(python.None().into_bound(python));
     }
+    let _held = held::in_flight(bpd_core::HeldIn::Raise, exception);
     let exceptions::Decision::Stop { libraries } = exceptions::decide(exception, false)? else {
         return Ok(python.None().into_bound(python));
     };

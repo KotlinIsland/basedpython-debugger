@@ -376,6 +376,34 @@ fn restarting(
             });
             Ok(Answered::Restarting)
         }
+        frames::Restart::Retrying {
+            retrying,
+            frame,
+            caller,
+            exception,
+            line,
+            function,
+            code,
+            leaving_now,
+        } => {
+            // armed before the answer goes out, for the reason a rewind is
+            restarts::arm_retry(
+                python,
+                thread,
+                &frame,
+                &caller,
+                &exception,
+                &line,
+                function,
+                &code,
+                leaving_now,
+            )?;
+            stops::leave(ticket.stop);
+            attach::send(&FromAgent::Restarting {
+                restarted: bpd_core::Restarted::Retrying(retrying),
+            });
+            Ok(Answered::Restarting)
+        }
     }
 }
 

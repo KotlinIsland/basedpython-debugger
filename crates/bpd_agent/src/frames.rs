@@ -42,7 +42,7 @@ use std::sync::OnceLock;
 
 use bpd_core::{
     Again, Blocked, ContextLayer, Detail, Entry, Evaluated, Frame, FrameId, FrameKind, Holding,
-    Jump, Jumped, Omitted, Refusal, Restarted, Restarting, Scope, Selection, Suspendable,
+    Jump, Jumped, Omitted, Refusal, Restarted, Restarting, Retrying, Scope, Selection, Suspendable,
     Unrestartable, Where,
 };
 use bpd_protocol::message::FromAgent;
@@ -53,7 +53,10 @@ use pyo3::types::{PyDict, PyList, PyString};
 use crate::conditions::{self, capture};
 use crate::facts::Prover;
 use crate::values::Reader;
-use crate::{bytecode, events, inplace, linetable, sources, storage, templates, unwinds, world};
+use crate::{
+    bytecode, events, held, inplace, interpframe, linetable, sources, storage, templates, unwinds,
+    world,
+};
 
 /// `CO_OPTIMIZED` — the frame keeps its locals in slots the compiler assigned
 ///
@@ -147,14 +150,20 @@ pub(crate) struct Stopped<'py> {
     python: Python<'py>,
     stop: u64,
     walked: Option<Vec<Slot<'py>>>,
+    /// the event the thread is held in, which is what cpython decides a move by
+    held: held::Inside,
 }
 
 /// begin a stop against the number it was registered under
-pub(crate) const fn begin(python: Python<'_>, stop: u64) -> Stopped<'_> {
+///
+/// read from inside the callback that is holding the thread, so it is the
+/// event this stop is in rather than one a later stop will be
+pub(crate) fn begin(python: Python<'_>, stop: u64) -> Stopped<'_> {
     Stopped {
         python,
         stop,
         walked: None,
+        held: held::now(python),
     }
 }
 
@@ -345,11 +354,11 @@ impl<'py> Stopped<'py> {
     /// the stack, or as much of it as was asked for
     pub(crate) fn stack(&mut self, top: Option<u32>) -> PyResult<FromAgent> {
         let stop = self.stop;
+        let mut restartable = Restartable::new(Stand::of(&self.held));
         let frames = self.frames()?;
         let depth = frames.len();
         let wanted = top.map_or(depth, |top| depth.min(top as usize));
 
-        let mut restartable = Restartable::new();
         let mut described = Vec::with_capacity(wanted);
         {
             // held across the analysis for the reason [`Stopped::restart_frame`]
@@ -905,6 +914,25 @@ impl<'py> Stopped<'py> {
         };
         let code = frame.getattr("f_code")?;
         let function: String = code.getattr("co_qualname")?.extract()?;
+
+        // **the event the thread is held in decides which rule applies.**
+        // `frame_lineno_set_impl` asks what the thread is in before anything
+        // about the frame — see [`crate::held`]. with an exception in flight a
+        // frame can be retried through its caller instead, and anywhere else but
+        // a line nothing moves at all
+        let unmovable = match self.held.clone_ref(self.python) {
+            held::Inside::Line => None,
+            held::Inside::Unmovable(held_in) => Some(held_in),
+            held::Inside::InFlight { held_in, .. } if again == Again::InPlace => Some(held_in),
+            held::Inside::InFlight { held_in, exception } => {
+                // held for the reason it is held below: the analysis imports
+                // `dis`, which runs a module
+                let _suppressed = conditions::suppress();
+                let exception = exception.into_bound(self.python);
+                return self.retry(id, function, &frame, &code, &exception, held_in);
+            }
+        };
+
         let above = self.above(&frame)?;
         if !above.is_empty() && again == Again::ThroughTheCaller {
             // rewinding is a one-frame operation: it forces this frame out and
@@ -948,6 +976,17 @@ impl<'py> Stopped<'py> {
                 }));
             }
         };
+        // **after** the frame's own reasons, for the order every refusal here
+        // keeps: a frame with two is told the one that would still be true if
+        // the other were fixed. stepping to a line fixes this one and not a
+        // module frame's missing caller, so that one is said first
+        if let Some(held_in) = unmovable {
+            return Ok(Restart::Refused(Refusal::NotRestartable {
+                frame: id,
+                function,
+                reason: Blocked::NotAtALine { held_in },
+            }));
+        }
         match decided {
             Decided::Unwind => {
                 let Above::Frames(above) = above else {
@@ -1088,6 +1127,69 @@ impl<'py> Stopped<'py> {
             from: call.from,
             function,
             code: code.clone(),
+        })
+    }
+
+    /// retry a frame from a stop held with an exception in flight
+    ///
+    /// nothing is moved here, because nothing can be — see
+    /// [`bpd_core::Retrying`]. every question is asked off the bytecode of the
+    /// caller and the link between the two frames, and what comes back is the
+    /// arrangement [`crate::restarts`] carries out as the exception propagates
+    fn retry(
+        &mut self,
+        id: FrameId,
+        function: String,
+        frame: &Bound<'py, PyAny>,
+        code: &Bound<'py, PyAny>,
+        exception: &Bound<'py, PyAny>,
+        held_in: bpd_core::HeldIn,
+    ) -> PyResult<Restart<'py>> {
+        let Retry { caller, line } = match retryable(frame, code)? {
+            Ok(retry) => retry,
+            Err(reason) => {
+                return Ok(Restart::Refused(Refusal::NotRestartable {
+                    frame: id,
+                    function,
+                    reason: Blocked::ThroughTheCaller(reason),
+                }));
+            }
+        };
+
+        // every frame the exception will leave, innermost first, and this one
+        // last. the frames above it are left the way the program leaves them
+        let mut unwound = self.above(frame)?;
+        // a stop made in this frame's own `PY_UNWIND` is the exception already
+        // leaving it, and that event will not come round again
+        let leaving_now = held_in == bpd_core::HeldIn::Unwind && unwound.is_empty();
+        unwound.push(frame.clone());
+
+        let caller_code = caller.getattr("f_code")?;
+        let file: String = caller_code.getattr("co_filename")?.extract()?;
+        Ok(Restart::Retrying {
+            retrying: Retrying {
+                frame: describe_where(frame)?,
+                discarding: capture(self.python, &PyErr::from_value(exception.clone())),
+                unwound: unwound
+                    .iter()
+                    .map(describe_where)
+                    .collect::<PyResult<_>>()?,
+                caller: describe_where(&caller)?,
+                handler_line: sources::locate(file, line.handler_line).line,
+                // the rewind's destination is the one line that will not fire
+                // for the pass it lands in. the handler's line does not run at
+                // all, so a breakpoint there is not passed over: the handler
+                // never runs
+                unannounced: crate::breakpoints::bound_at(caller_code.as_ptr() as usize, line.line),
+                mode: world::mode(),
+            },
+            frame: frame.clone(),
+            caller,
+            exception: exception.clone(),
+            line,
+            function,
+            code: code.clone(),
+            leaving_now,
         })
     }
 
@@ -1399,6 +1501,73 @@ pub(crate) enum Restart<'py> {
         /// the code object the fresh frame will run
         code: Bound<'py, PyAny>,
     },
+
+    /// an exception is to be let go, and the frame's caller rewound when it
+    /// arrives there
+    Retrying {
+        /// what to tell the client was arranged
+        retrying: Retrying,
+        /// the frame being retried, whose leaving is the exception's arrival
+        frame: Bound<'py, PyAny>,
+        /// the frame the rewind will be made in
+        caller: Bound<'py, PyAny>,
+        /// the exception being let go
+        exception: Bound<'py, PyAny>,
+        /// what was read of the caller's line and its handler
+        line: bytecode::RetryLine,
+        /// `co_qualname` of what is being retried
+        function: String,
+        /// the code object the fresh frame will run
+        code: Bound<'py, PyAny>,
+        /// whether the exception is leaving the frame at this very stop
+        leaving_now: bool,
+    },
+}
+
+/// what the retry establishes before it lets anything go
+struct Retry<'py> {
+    /// the frame that will make the call again
+    caller: Bound<'py, PyAny>,
+    /// its line, and its handler
+    line: bytecode::RetryLine,
+}
+
+/// every reason a frame cannot be retried from an exception stop, decided
+/// without doing anything
+///
+/// **the one place these questions are asked**, for the reason [`decide`] is
+/// one: the stack's `restartable` at an exception stop is this, and the retry
+/// acts on this
+///
+/// in order of how fundamental each is. a frame called through native code
+/// would re-run the native call whatever the caller's line holds, so that is
+/// asked before the line is read
+fn retryable<'py>(
+    frame: &Bound<'py, PyAny>,
+    code: &Bound<'py, PyAny>,
+) -> PyResult<Result<Retry<'py>, Unrestartable>> {
+    if let Some(kind) = suspendable(code)? {
+        return Ok(Err(Unrestartable::Suspendable { kind }));
+    }
+    let caller = frame.getattr("f_back")?;
+    if caller.is_none() || is_entry(&caller)? {
+        return Ok(Err(Unrestartable::NoCaller));
+    }
+    if let Some(refusal) = not_called_directly(frame, &caller)? {
+        return Ok(Err(refusal));
+    }
+    // `NotYet`, and that is true of when the line runs again rather than only
+    // of now: the rewind binds the caller's unbound locals and puts them back
+    // before the line runs — see [`crate::restarts`]
+    let line = match bytecode::retry_line(
+        &caller.getattr("f_code")?,
+        caller.getattr("f_lasti")?.extract()?,
+        &namespaces_of(&caller, bytecode::Moved::NotYet)?,
+    )? {
+        Ok(line) => line,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    Ok(Ok(Retry { caller, line }))
 }
 
 /// where the frames above one being restarted stand
@@ -1556,12 +1725,39 @@ fn rewindable<'py>(
         Ok(call) => call,
         Err(reason) => return Ok(Err(reason)),
     };
+    // the forced return goes to whoever called the frame, and `f_back` steps
+    // over native code: a key function's forced return goes into `sorted`,
+    // which compares it, rather than into the caller the rewind is made in.
+    // after the caller's line is read, which names a frame no `CALL` entered —
+    // a property getter — more exactly than this would
+    if let Some(refusal) = not_called_directly(frame, &caller)? {
+        return Ok(Err(refusal));
+    }
     Ok(Ok(Rewind {
         caller,
         caller_code,
         exits,
         call,
     }))
+}
+
+/// the refusal for a frame its caller's line did not call directly, if it did
+/// not
+///
+/// asked by both mechanisms that go through the caller. a rewind hands the
+/// frame's forced return to whoever called it, and a retry runs the caller's
+/// line again — and through native code, neither is about the caller's call
+fn not_called_directly(
+    frame: &Bound<'_, PyAny>,
+    caller: &Bound<'_, PyAny>,
+) -> PyResult<Option<Unrestartable>> {
+    Ok(match interpframe::called_directly(frame, caller)? {
+        Ok(true) => None,
+        Ok(false) => Some(Unrestartable::NotCalledDirectly {
+            line: caller.getattr("f_lineno")?.extract()?,
+        }),
+        Err(_) => Some(Unrestartable::LinkUnknown),
+    })
 }
 
 /// a refusal of the rewind, naming the reset as well when it was tried
@@ -1890,13 +2086,40 @@ struct Restartable {
     left: Option<Result<(), bpd_core::Unresettable>>,
     /// whether the next frame is the one the thread is executing
     innermost: bool,
+    /// what the event the thread is held in permits
+    stand: Stand,
+}
+
+/// what the event a thread is held in lets restart frame do, without the detail
+///
+/// the stack asks it of every frame and needs only which of the three rules
+/// applies — see [`Stopped::restart_frame`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stand {
+    /// a line: every mechanism is open
+    Line,
+    /// an exception in flight: a frame can be retried through its caller
+    InFlight,
+    /// anywhere else: nothing moves
+    Nowhere,
+}
+
+impl Stand {
+    const fn of(held: &held::Inside) -> Self {
+        match held {
+            held::Inside::Line => Self::Line,
+            held::Inside::InFlight { .. } => Self::InFlight,
+            held::Inside::Unmovable(_) => Self::Nowhere,
+        }
+    }
 }
 
 impl Restartable {
-    const fn new() -> Self {
+    const fn new(stand: Stand) -> Self {
         Self {
             left: Some(Ok(())),
             innermost: true,
+            stand,
         }
     }
 
@@ -1904,6 +2127,21 @@ impl Restartable {
     ///
     /// the caller holds [`conditions::suppress`] around it
     fn next(&mut self, frame: &Bound<'_, PyAny>) -> bool {
+        match self.stand {
+            Stand::Line => {}
+            // **false, and certainly.** cpython asks the thread's event and not
+            // the frame, so every frame of the stack is refused for the same
+            // reason — and the restart refuses it before reading anything
+            Stand::Nowhere => return false,
+            // the same function the retry asks, and anything that raises is
+            // answered `true` for the reason the note above gives
+            Stand::InFlight => {
+                return frame
+                    .getattr("f_code")
+                    .and_then(|code| retryable(frame, &code))
+                    .map_or(true, |decided| decided.is_ok());
+            }
+        }
         let innermost = std::mem::replace(&mut self.innermost, false);
         let decided = match &self.left {
             None => None,

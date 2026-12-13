@@ -17,8 +17,8 @@ use std::path::Path;
 use bpd_core::Access;
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Abandoned, Again, Binding, Blocked, FrameId, Refusal, Restarted, Restarting, Running,
-    SourceBreakpoint, Stop, StopReason, Unrestartable, Whose,
+    Abandoned, Again, Binding, Blocked, FrameId, FrameKind, Refusal, Restarted, Restarting,
+    Running, SourceBreakpoint, Stop, StopReason, Unrestartable, Whose,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -1390,6 +1390,70 @@ fn every_shape_that_would_re_run_something_on_the_callers_line_is_refused_by_nam
 
         to_exit(&mut debuggee);
     }
+}
+
+/// a frame a native function calls, and nothing else
+///
+/// `grows` writes over its parameter, so a reset refuses it and the rewind is
+/// what is asked about
+const KEYED: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+KEYS = (3, 1, 2)
+
+
+def grows(value):
+    RAN.append(("grows", value))
+    value = value + 100
+    total = value + 1
+    return total
+
+
+def keyed():
+    got = sorted(KEYS, key=grows)
+    RAN.append(("keyed", got))
+
+
+keyed()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_frame_called_through_native_code_is_refused_a_rewind_rather_than_returning_into_it() {
+    // `f_back` of a key function's frame is the frame that called `sorted`, so
+    // this used to be arranged: the forced return went into `sorted` rather
+    // than the caller — with `None`, the local the move bound — and `sorted`
+    // raised `TypeError` comparing it, the restart was abandoned as
+    // `CallerLeft`, and the program died of an exception bpd had caused
+    let fixture = Fixture::new("keyed", KEYED);
+    let mut debuggee = launch(&fixture);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(KEYED, "    total = value + 1"),
+    );
+    let frame = top(&mut debuggee);
+    let (said, reason) = refused(debuggee.restart_frame(frame, Again::ThroughTheCaller));
+    assert_eq!(
+        reason,
+        Unrestartable::NotCalledDirectly {
+            line: line_of(KEYED, "    got = sorted(KEYS, key=grows)"),
+        },
+        "{said}"
+    );
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let FrameKind::Python { restartable, .. } = &stack.frames[0].kind else {
+        panic!("the top frame is `grows`")
+    };
+    assert!(!restartable, "the stack offered the rewind it refuses");
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('grows', 3), ('grows', 1), ('grows', 2), ('keyed', [1, 2, 3])]",
+        "the program ran as though nothing had been asked"
+    );
 }
 
 #[test]
@@ -3467,7 +3531,7 @@ fn an_error_answering_a_request_is_a_refusal_and_never_reaches_the_program() {
     assert!(
         stack.frames.iter().all(|frame| matches!(
             frame.kind,
-            bpd_core::FrameKind::Python {
+            FrameKind::Python {
                 restartable: true,
                 ..
             }

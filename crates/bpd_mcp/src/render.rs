@@ -410,6 +410,22 @@ pub fn restarted(restarted: &Restarted) -> serde_json::Value {
                     .to_string(),
             );
         }
+        Restarted::Retrying(retrying) => {
+            rendered["mode"] = retrying.mode.to_string().into();
+            notes.extend(retrying.told());
+            // the same as a rewind's, for the same reason: the thread is
+            // running, and this stop answers nothing more
+            notes.push(
+                "wait for the next stop rather than asking this one anything \
+                 more: it has ended. the stop that arrives is `restarted` at the \
+                 first line of the fresh frame, or `restart_abandoned` when the \
+                 retry was not made — and that stop carries which of the reasons \
+                 it was, from a list that grows. a breakpoint, an exception \
+                 stop, a pause or a stopped world holding the thread first takes \
+                 the retry off, and then neither arrives"
+                    .to_string(),
+            );
+        }
         Restarted::Reset(reset) => {
             notes.extend(reset.told());
             // and this protocol's half: an agent told "restarted" by the other

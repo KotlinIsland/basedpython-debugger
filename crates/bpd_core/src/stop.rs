@@ -455,6 +455,41 @@ pub enum Abandoned {
         /// the offset cpython chose
         landed: u32,
     },
+
+    /// a retry: control came back to the caller without the exception
+    ///
+    /// something between the raise and the caller caught it — an `except`, an
+    /// `__exit__` that returned true, a `finally` that returned — so the call
+    /// finished the way the program's own code decided, and there is nothing
+    /// left to retry. the program went on exactly as it would have, and the
+    /// thread is held at the first point bpd saw it back in the caller
+    Caught,
+
+    /// a retry: a different exception reached the caller
+    ///
+    /// a `finally` or an `__exit__` on the way raised one of its own. the
+    /// retry was asked for against the exception that was in flight then, and
+    /// discarding one nobody has seen would be deciding about it for them — so
+    /// the thread is held where it arrived, with it in flight
+    AnotherException {
+        /// the exception that arrived instead
+        error: PythonError,
+    },
+
+    /// a retry: the caller's line event was not where its handler was read to
+    /// deliver it
+    ///
+    /// the handler was walked off the bytecode to the instruction cpython
+    /// delivers its first line event at, and that walk has matched the
+    /// interpreter in every shape measured. this is it not matching. the caller
+    /// is not moved from somewhere nobody read, so the thread is held there,
+    /// with the exception still in flight
+    HandlerElsewhere {
+        /// the offset the handler was read to reach its line at
+        expected: u32,
+        /// the offset the line event came at
+        reached: u32,
+    },
 }
 
 impl std::fmt::Display for Abandoned {
@@ -474,6 +509,27 @@ impl std::fmt::Display for Abandoned {
                  what bpd checked. cpython picks the destination of a move by \
                  stack depth rather than by offset order, and a line with more \
                  than one copy of its instructions can land on either"
+            ),
+            Self::Caught => formatter.write_str(
+                "control came back to the caller without the exception — \
+                 something on the way caught it, so the call finished the way \
+                 the program decided and there was nothing left to retry",
+            ),
+            Self::AnotherException { error } => write!(
+                formatter,
+                "a different exception reached the caller — `{error}`, raised by \
+                 cleanup on the way — and the retry was asked for against the one \
+                 that was in flight before it, so it is held here with this one \
+                 in flight instead of discarding it unseen"
+            ),
+            Self::HandlerElsewhere { expected, reached } => write!(
+                formatter,
+                "the caller's handler was read to deliver its line event at \
+                 offset {expected}, and cpython delivered it at {reached}. that \
+                 is bpd's reading of the bytecode being wrong rather than \
+                 anything about the program, so the caller was not moved from a \
+                 place nobody had read — please report the shape. the exception \
+                 is still in flight"
             ),
         }
     }

@@ -720,6 +720,16 @@ fn destination(spans: &[Span], line: u32) -> Option<u32> {
 /// the format is four varints per entry, six bits to a byte, bit 6 continuing
 /// and bit 7 opening an entry, with the offsets in **code units**
 pub(crate) fn inside_a_block(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<bool> {
+    Ok(handler_covering(code, lasti)?.is_some())
+}
+
+/// the offset of the handler the exception table sends `lasti` to, if any
+///
+/// the table is flat — cpython's assembler splits nested blocks into entries
+/// that do not overlap — so the entry covering an offset is the innermost
+/// handler around it and there is at most one. read the way [`inside_a_block`]
+/// describes
+fn handler_covering(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<u32>> {
     let table: Vec<u8> = code.getattr("co_exceptiontable")?.extract()?;
     let mut at = 0;
     while at < table.len() {
@@ -740,13 +750,198 @@ pub(crate) fn inside_a_block(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<bo
         };
         let start = read();
         let length = read();
-        let _target = read();
+        let target = read();
         let _depth = read();
         if lasti >= start * 2 && lasti < (start + length) * 2 {
-            return Ok(true);
+            return Ok(Some(target * 2));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// what an exception handler may run before cpython delivers its line event
+///
+/// the walk [`retry_line`] makes from a handler's first instruction to where
+/// the interpreter delivers a `LINE` in it. every one of these runs nothing of
+/// the program and cannot raise: `PUSH_EXC_INFO` moves the exception into the
+/// handled slot, and the rest are stack shuffles and loads of a local or a
+/// constant. `LOAD_FAST_CHECK` is not here, because it raises on an unbound
+/// local. measured against the line event cpython delivers, in 16 shapes on
+/// 3.13, 3.14, 3.14t and 3.15
+const BEFORE_THE_HANDLER_LINE: &[&str] = &[
+    "PUSH_EXC_INFO",
+    "NOP",
+    "NOT_TAKEN",
+    "COPY",
+    "SWAP",
+    "LOAD_FAST",
+    "LOAD_FAST_BORROW",
+    "LOAD_CONST",
+    "LOAD_SMALL_INT",
+    "CACHE",
+    "EXTENDED_ARG",
+];
+
+/// the caller's line read for a retry, and the handler it is retried from
+pub(crate) struct RetryLine {
+    /// the line, in the interpreter's own numbering
+    pub(crate) line: u32,
+    /// the offset the line's span was read from, which the rewind is checked
+    /// against
+    pub(crate) from: u32,
+    /// the line of the handler where cpython will deliver the line event
+    pub(crate) handler_line: u32,
+    /// the instruction it will be delivered at, which the event is checked
+    /// against
+    pub(crate) handler_offset: u32,
+}
+
+/// read the caller's call for a retry, and say whether re-running it is safe
+///
+/// [`call_line`]'s questions, asked of **what runs again** and nothing else.
+/// the call raised, so the rest of the line — the tail a rewind runs with a
+/// forced return's value — has not run: the retried call runs it once, with
+/// the value the program computes. what runs twice is the span from the start
+/// of the line **up to** the call, so that is what the allow list and the
+/// namespace checks are asked of
+///
+/// then the handler. cpython delivers a line event while an exception passes
+/// through a frame only where the frame has a handler covering where it is, so
+/// the caller has to have one around the call, and the handler has to reach a
+/// line before it runs anything — see [`BEFORE_THE_HANDLER_LINE`]
+pub(crate) fn retry_line(
+    code: &Bound<'_, PyAny>,
+    lasti: u32,
+    namespaces: &Namespaces,
+) -> PyResult<Result<RetryLine, Unrestartable>> {
+    let kept = read(code)?;
+    let read = &kept.instructions;
+    let spans = spans(code)?;
+
+    let Some(holding) = spans
+        .iter()
+        .find(|span| lasti >= span.start && lasti < span.end)
+    else {
+        return Ok(Err(Unrestartable::CallerHasNoLine { lasti }));
+    };
+    let line = holding.line;
+    let Some(from) = destination(&spans, line) else {
+        unreachable!("`lasti` is inside a range of this line, so the line has one")
+    };
+    let span: Vec<&Instruction> = read
+        .iter()
+        .filter(|one| one.offset >= from && one.offset < holding.end)
+        .collect();
+
+    let Some(stopped_in) = span.iter().find(|one| one.offset == lasti) else {
+        unreachable!("the span runs to the end of the range holding `lasti`")
+    };
+    if !CALLING.contains(&stopped_in.opname.as_str()) {
+        return Ok(Err(Unrestartable::NotEnteredByACall {
+            line,
+            opcode: stopped_in.opname.clone(),
+        }));
+    }
+
+    // the copy boundary [`call_line`] draws, for the same reason: a call or a
+    // return before the caller's own position, in a span that starts in another
+    // copy of the line, is one control cannot have come through
+    let copies = spans.iter().filter(|span| span.line == line).count();
+    let crossed = span.iter().any(|one| {
+        one.offset < lasti
+            && (CALLING.contains(&one.opname.as_str()) || RETURNING.contains(&one.opname.as_str()))
+    });
+    if copies > 1 && holding.start != from && crossed {
+        return Ok(Err(Unrestartable::CopiedLine {
+            line,
+            runs: u32::try_from(copies).expect("a line is not four billion runs"),
+        }));
+    }
+
+    let before: Vec<&Instruction> = span
+        .iter()
+        .copied()
+        .filter(|one| one.offset < lasti)
+        .collect();
+    let finished = before
+        .iter()
+        .filter(|one| CALLING.contains(&one.opname.as_str()))
+        .count();
+    if finished != 0 {
+        return Ok(Err(Unrestartable::FinishedCallsBeforeIt {
+            line,
+            finished: u32::try_from(finished).expect("a span is not four billion instructions"),
+        }));
+    }
+    // the unpacking is part of the call instruction, so it runs again with it
+    if stopped_in.opname == UNPACKING {
+        return Ok(Err(Unrestartable::SomethingElseOnTheLine {
+            line,
+            opcode: UNPACKING.to_string(),
+        }));
+    }
+    if let Some(other) = before
+        .iter()
+        .find(|one| !BESIDE_THE_CALL.contains(&one.opname.as_str()))
+    {
+        return Ok(Err(Unrestartable::SomethingElseOnTheLine {
+            line,
+            opcode: other.opname.clone(),
+        }));
+    }
+    if let Some(refusal) = frame_dependent(&before, line, namespaces) {
+        return Ok(Err(refusal));
+    }
+
+    let Some(target) = handler_covering(code, lasti)? else {
+        return Ok(Err(Unrestartable::NoHandlerAroundTheCall { line }));
+    };
+    Ok(
+        handler_line(read, &spans, target, line).map(|(handler_line, handler_offset)| RetryLine {
+            line,
+            from,
+            handler_line,
+            handler_offset,
+        }),
+    )
+}
+
+/// where cpython delivers the first line event of a handler, and its line
+///
+/// from the handler's first instruction in offset order, the first one on a
+/// line other than the call's — the line event of the call's own line has been
+/// and gone, so cpython delivers none for it again. what comes before it has to
+/// be on [`BEFORE_THE_HANDLER_LINE`]
+fn handler_line(
+    read: &[Instruction],
+    spans: &[Span],
+    target: u32,
+    line: u32,
+) -> Result<(u32, u32), Unrestartable> {
+    let line_at = |offset: u32| {
+        spans
+            .iter()
+            .find(|span| offset >= span.start && offset < span.end)
+            .map(|span| span.line)
+    };
+    for one in read.iter().filter(|one| one.offset >= target) {
+        if let Some(reached) = line_at(one.offset)
+            && reached != line
+        {
+            return Ok((reached, one.offset));
+        }
+        if !BEFORE_THE_HANDLER_LINE.contains(&one.opname.as_str()) {
+            return Err(Unrestartable::HandlerRunsBeforeItsLine {
+                line,
+                opcode: one.opname.clone(),
+            });
+        }
+    }
+    unreachable!(
+        "a handler ends in an instruction that leaves it — a jump, a reraise or a \
+         return — and none of those is on the list a handler may run before its \
+         line, so the walk stops before it runs off the code object"
+    )
 }
 
 /// where a frame can be forced out, highest offset first
