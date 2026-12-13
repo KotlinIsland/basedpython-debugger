@@ -983,3 +983,237 @@ fn the_interpreter_clearing_modules_as_it_finalizes_is_not_a_write() {
         .expect("the set was answered");
     exits(&mut debuggee);
 }
+
+/// a watched key written by a forked child and then by its parent
+///
+/// the child writes what it read back to a file, so the test sees that it ran
+/// through its write rather than only that it ended. the alarm is the watchdog
+/// `forks.rs` arms: a child left watching would stop and wait for a resume no
+/// process can send, and this makes that a failure rather than a hang
+#[cfg(unix)]
+const FORKED: &str = r#"import os
+import pathlib
+import signal
+
+HERE = pathlib.Path(__file__).parent
+shared = {"key": 0}
+start = 1  # held here
+pid = os.fork()
+if pid == 0:
+    signal.alarm(120)
+    shared["key"] = 1  # the child writes
+    (HERE / "child").write_text(str(shared["key"]))
+    os._exit(7)
+_, status = os.waitpid(pid, 0)
+assert os.waitstatus_to_exitcode(status) == 7, status
+shared["key"] = 2  # the parent writes
+"#;
+
+#[cfg(unix)]
+mod forks {
+    use std::time::Duration;
+
+    use bpd_core::{Addressed, DataBreakpoint, Request, Response, Running, SessionId, StopReason};
+    use bpd_engine::Debuggee;
+    use bpd_test::debuggee::{Fixture, line_of};
+    use bpd_test::reporting::Children;
+
+    use super::{FORKED, expression, held_at, launch, place, shown, watch};
+
+    const LONG_ENOUGH: Duration = Duration::from_secs(20);
+    const A_MOMENT: Duration = Duration::from_secs(2);
+
+    fn ask(
+        debuggee: &mut Debuggee,
+        at: SessionId,
+        request: Request,
+        seen: &mut Children,
+    ) -> Response {
+        match debuggee.dispatch(Addressed::to(at, request), seen) {
+            Ok(answer) => answer,
+            Err(error) => panic!("{at} was not answered: {error}"),
+        }
+    }
+
+    /// the session a forked child opens, waited for on its parent's
+    fn joined(debuggee: &mut Debuggee, parent: SessionId, seen: &mut Children) -> SessionId {
+        (0..15)
+            .find_map(|_| {
+                if let Some(child) = debuggee.sessions().into_iter().find(|id| *id != parent) {
+                    return Some(child);
+                }
+                match ask(
+                    debuggee,
+                    parent,
+                    Request::Wait {
+                        deadline: Some(A_MOMENT),
+                    },
+                    seen,
+                ) {
+                    Response::Ran(Running::StillRunning { .. }) => None,
+                    other => panic!("the parent waits on its held child: {other:?}"),
+                }
+            })
+            .expect("the forked child joined the debuggee")
+    }
+
+    #[test]
+    fn a_forked_child_runs_through_a_write_its_parent_is_watching() {
+        let fixture = Fixture::new("forked", FORKED);
+        let mut debuggee = launch(&fixture.path());
+        let stop = held_at(&mut debuggee, &fixture, "# held here");
+        let place = place(&mut debuggee, stop, expression("shared['key']"));
+        watch(&mut debuggee, DataBreakpoint::on(1, place.id));
+        let [parent] = debuggee.sessions()[..] else {
+            panic!("one program was launched: {:?}", debuggee.sessions())
+        };
+
+        let mut seen = Children::default();
+        match ask(
+            &mut debuggee,
+            parent,
+            Request::Run {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Stopped { stop, .. }) => {
+                let StopReason::DataBreakpoint { writes, .. } = &stop.reason else {
+                    panic!(
+                        "the program's only stop is the parent's write: {:?}",
+                        stop.reason
+                    )
+                };
+                assert_eq!(
+                    (shown(&writes[0].before), shown(&writes[0].after)),
+                    ("0".to_string(), "2".to_string()),
+                    "the child's write is the child's, and the parent's key \
+                     held 0 until the parent wrote it"
+                );
+                assert_eq!(writes[0].line, line_of(FORKED, "# the parent writes"));
+            }
+            other => panic!("the parent writes the key after its child exits: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(fixture.directory().join("child"))
+                .expect("the child ran through its write"),
+            "1"
+        );
+        assert_eq!(seen.started.len(), 1, "one fork: {:?}", seen.started);
+        match ask(
+            &mut debuggee,
+            parent,
+            Request::Run {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Exited { status, .. }) => assert!(status.success(), "{status}"),
+            other => panic!("the parent runs to its end: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_debugged_forked_child_is_given_none_of_its_parents_data_breakpoints() {
+        let fixture = Fixture::new("forked", FORKED);
+        let mut debuggee = launch(&fixture.path());
+        let stop = held_at(&mut debuggee, &fixture, "# held here");
+        let place = place(&mut debuggee, stop, expression("shared['key']"));
+        watch(&mut debuggee, DataBreakpoint::on(1, place.id));
+        assert!(
+            debuggee
+                .debug_children(true)
+                .expect("the debuggee took the setting"),
+            "the agent has to say the setting took"
+        );
+        let [parent] = debuggee.sessions()[..] else {
+            panic!("one program was launched: {:?}", debuggee.sessions())
+        };
+
+        let mut seen = Children::default();
+        match ask(
+            &mut debuggee,
+            parent,
+            Request::Run {
+                deadline: Some(A_MOMENT),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::StillRunning { .. }) => {}
+            other => panic!("the parent waits on its held child: {other:?}"),
+        }
+        let child = joined(&mut debuggee, parent, &mut seen);
+
+        match ask(
+            &mut debuggee,
+            child,
+            Request::Wait {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Stopped { stop, .. }) => assert!(
+                matches!(stop.reason, StopReason::Forked { .. }),
+                "{:?}",
+                stop.reason
+            ),
+            other => panic!("the child is held where it forked: {other:?}"),
+        }
+        // the child writes the key the parent watches, and is not stopped for
+        // it: the place was named by the parent's session, in the parent
+        match ask(
+            &mut debuggee,
+            child,
+            Request::Run {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Ended { .. } | Running::Exited { .. }) => {}
+            other => panic!(
+                "the child has no data breakpoint of its own and runs to its \
+                 end: {other:?}"
+            ),
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.directory().join("child"))
+                .expect("the child ran through its write"),
+            "1"
+        );
+
+        // and the parent's own write still stops the parent, over the `0` its
+        // copy of the dict held: the child's write is in the child's memory
+        match ask(
+            &mut debuggee,
+            parent,
+            Request::Wait {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Stopped { stop, .. }) => {
+                let StopReason::DataBreakpoint { writes, .. } = &stop.reason else {
+                    panic!("the parent's next stop is its write: {:?}", stop.reason)
+                };
+                assert_eq!(
+                    (shown(&writes[0].before), shown(&writes[0].after)),
+                    ("0".to_string(), "2".to_string())
+                );
+                assert_eq!(writes[0].line, line_of(FORKED, "# the parent writes"));
+            }
+            other => panic!("the parent writes the key after its child exits: {other:?}"),
+        }
+        match ask(
+            &mut debuggee,
+            parent,
+            Request::Run {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Exited { status, .. }) => assert!(status.success(), "{status}"),
+            other => panic!("the parent runs to its end: {other:?}"),
+        }
+    }
+}
