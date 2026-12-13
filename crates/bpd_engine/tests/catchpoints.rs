@@ -1341,3 +1341,90 @@ fn an_event_this_build_was_compiled_without_is_refused_and_one_it_has_is_armed()
     );
     finishes(&mut debuggee, &mut Unreported);
 }
+
+/// a program run by an interpreter whose `sys.base_exec_prefix` names a
+/// directory that is not there, as an interpreter whose base was moved away
+/// after it started has. a `sitecustomize` of the program's, found on the end
+/// of its `PYTHONPATH`, says so before bpd's agent arms
+const MOVED_AWAY: &str = "import sys\nprint(sys.base_exec_prefix)\nreached = True\n";
+
+#[cfg(unix)]
+#[test]
+fn a_prefix_that_cannot_be_resolved_refuses_only_a_catchpoint_that_needs_the_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new("moved_away", MOVED_AWAY);
+    let site = fixture.directory().join("site");
+    std::fs::create_dir(&site).expect("the fixture's directory is writable");
+    let gone = fixture.directory().join("a prefix moved away");
+    std::fs::write(
+        site.join("sitecustomize.py"),
+        format!(
+            "import sys\nsys.base_exec_prefix = {:?}\n",
+            gone.display().to_string()
+        ),
+    )
+    .expect("the `sitecustomize` is written");
+    let wrapper = fixture.directory().join("python");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nPYTHONPATH=\"$PYTHONPATH:{}\" exec {:?} \"$@\"\n",
+            site.display(),
+            interpreter().to_start().display().to_string(),
+        ),
+    )
+    .expect("the wrapper is written");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("the wrapper is made executable");
+    let wrapped = Capabilities::probe(&wrapper).expect("the wrapper is an interpreter");
+
+    // the program is debugged: it launches, stops at the entry, and stops at
+    // a breakpoint
+    let mut debuggee =
+        match bpd_engine::launch(&wrapped, &bpd_engine::Program::Script(fixture.path()), &[]) {
+            Ok(Launched::Stopped(debuggee)) => debuggee,
+            Ok(Launched::ExitedBeforeStopping(status)) => {
+                panic!("the debuggee exited with {status} instead of stopping")
+            }
+            Err(error) => panic!("the debuggee did not launch: {error}"),
+        };
+    debuggee
+        .set_breakpoints(vec![bpd_core::SourceBreakpoint::at(
+            1,
+            fixture.path(),
+            line_of(MOVED_AWAY, "reached = True"),
+        )])
+        .expect("the breakpoint was answered");
+
+    // and a catchpoint on an event only C raises, which needs the build read,
+    // is refused naming what could not be read. one the program raises itself
+    // needs nothing of the build and is armed
+    let resolved = debuggee
+        .set_catchpoints(vec![
+            Catchpoint::on(1, "fcntl.flock"),
+            Catchpoint::on(2, "myapp.loading").custom(),
+        ])
+        .expect("the catchpoints were answered");
+    match &resolved[0].arming {
+        Arming::Refused {
+            reason: Uncatchable::BuildUnread { reason },
+        } => assert!(
+            reason.contains(&gone.display().to_string()) && reason.contains("base_exec_prefix"),
+            "{reason}"
+        ),
+        other => panic!("expected the build check refused with its cause, got {other}"),
+    }
+    assert!(
+        matches!(resolved[1].arming, Arming::Unchecked { .. }),
+        "{}",
+        resolved[1].arming
+    );
+
+    let stop = stops(&mut debuggee, &mut Unreported);
+    assert!(
+        matches!(stop.reason, StopReason::Breakpoint { .. }),
+        "{stop:?}"
+    );
+    finishes(&mut debuggee, &mut Unreported);
+}

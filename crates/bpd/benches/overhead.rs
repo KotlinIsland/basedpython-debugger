@@ -21,7 +21,7 @@
 //! the comparison includes each one's own front end rather than only its event
 //! path. that is what a user pays either way
 //!
-//! there are four groups, and they answer four different questions:
+//! there are five groups, and they answer five different questions:
 //!
 //! - **`session`** — wall clock for the whole thing. what somebody waits for
 //! - **`run`** — the program's own clock over its own work, so the fixed cost of
@@ -34,6 +34,10 @@
 //!   to watch each of three keys — one written fifty times, one of the dict the
 //!   loop writes on every iteration that is never written itself, and one of a
 //!   dict the loop never touches
+//! - **`start`** — wall clock for the `startup` workload, bare and under
+//!   `bpd`: the `session` group's first two rows, kept where debugpy is not
+//!   needed, so that what a change puts on the way to the program's first line
+//!   is measured on any machine rather than said
 //!
 //! nothing here takes a debugger's word for the run having happened. every
 //! workload's exit code is the answer it computed, and it is asserted to be
@@ -1108,6 +1112,41 @@ fn watching(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// what `bpd` costs a program that does nothing, with no debugpy needed
+///
+/// the `session` group's `startup` rows, `bare` and `bpd`, over the same
+/// [`bare`] and [`under`]. that group cannot be run without debugpy, since the
+/// comparison it exists to make would not be made, and what a change adds on
+/// the way to a program's first line has to be measurable without it: that is
+/// the cost a person pays for a debugger they have not used yet
+fn starting(criterion: &mut Criterion) {
+    let interpreter = under_test();
+    let workload = WORKLOADS
+        .iter()
+        .find(|workload| workload.name == FIXED_COST_ONLY)
+        .expect("the workloads include the one that is only the fixed cost");
+    let fixture = Fixture::new(workload.name, workload.source);
+    let script = fixture.path();
+    let mut group = criterion.benchmark_group("start");
+    one_process_per_sample(&mut group);
+
+    group.bench_function(BenchmarkId::new("bare", workload.name), |bencher| {
+        bencher.iter(|| bare(&interpreter.executable, &script));
+    });
+    group.bench_function(BenchmarkId::new("bpd", workload.name), |bencher| {
+        bencher.iter(|| {
+            let ran = under(bpd_adapter(), &script, &interpreter.executable, None, false);
+            assert_eq!(
+                ran.hits, 0,
+                "no breakpoints were set and the program stopped"
+            );
+            ran
+        });
+    });
+
+    group.finish();
+}
+
 /// run one snippet in one interpreter, with the agent importable or not
 fn snippet(interpreter: &Path, code: &str, agent: Option<&Path>) {
     let mut command = Command::new(interpreter);
@@ -1145,5 +1184,12 @@ fn announce(session: &Session) {
     );
 }
 
-criterion_group!(benches, watching, whole_session, run_cost, attaching);
+criterion_group!(
+    benches,
+    watching,
+    starting,
+    whole_session,
+    run_cost,
+    attaching
+);
 criterion_main!(benches);

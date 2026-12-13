@@ -139,11 +139,24 @@ refused as compiled out.
 pins that. a literal is matched with the nul that ends it, because a linker that merges
 strings keeps a literal as the tail of a longer one. a name absent from all of
 them is refused as compiled out of this build; one present is armed, because a
-literal there is a call that may be. the read is made once, the first time a
-catchpoint is set, and a binary it found and could not read refuses every
-catchpoint not `custom` rather than arming one it could not check. windows is
-not read: its build has no configure, and the table's windows half is all bpd
-has there
+literal there is a call that may be. windows is not read: its build has no
+configure, and the table's windows half is all bpd has there
+
+only catchpoints need the build read, so only a catchpoint is refused when it
+cannot be. as the agent arms it takes what the program could change later —
+`sys.path`, `sys.base_exec_prefix` and the extension suffixes, as strings, and
+the image if the dynamic loader names it — and nothing it takes can fail the
+arming. resolving the prefix, listing the directories and reading the
+binaries are done once, the first time a catchpoint is set, and what fails
+there refuses every catchpoint not `custom` with `BuildUnread`, naming what
+could not be read, rather than arming one it could not check. the check was
+first made whole as the agent armed, and an interpreter whose prefix could not
+be resolved — one moved after it started, or a relocated or embedded one — was
+not debugged at all, over a catchpoint nobody had set.
+`a_prefix_that_cannot_be_resolved_refuses_only_a_catchpoint_that_needs_the_build`
+runs a program whose prefix is a directory that is not there: it is debugged
+to a breakpoint, a catchpoint on `fcntl.flock` is refused naming the prefix,
+and a `custom` one is armed
 
 `an_event_this_build_was_compiled_without_is_refused_and_one_it_has_is_armed`
 takes the ground truth from the interpreter itself — whether `os.getxattr`

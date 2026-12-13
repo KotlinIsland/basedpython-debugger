@@ -20,61 +20,125 @@
 //! ends it, because a linker that merges strings keeps one literal as the tail
 //! of a longer one and nothing as the head of one
 //!
+//! only catchpoints need this, so only a catchpoint is refused when it cannot
+//! be read. as the agent arms, [`remember`] takes what has to be taken before
+//! the program can change it — `sys.path`, `sys.base_exec_prefix` and the
+//! extension suffixes as they are, and the image if the loader names it — and
+//! nothing it takes can fail the arming: what could not be taken is kept as
+//! the reason. resolving the prefix, listing the directories and reading the
+//! binaries wait for the first catchpoint, and what fails there is that
+//! catchpoint's `BuildUnread`. a debuggee whose prefix no longer exists is
+//! debugged, and only its catchpoints say why they cannot be checked
+//!
 //! windows is not read: its build has no configure, and the table's windows
 //! half is what bpd has there
 
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+#[cfg(unix)]
 use pyo3::prelude::*;
 #[cfg(unix)]
 use pyo3::types::PyModule;
 
-/// the binaries, read off the interpreter when the agent armed
-static BINARIES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+/// what the interpreter said about where its build is, as the agent armed
+#[cfg(unix)]
+#[derive(Debug)]
+struct Snapshot {
+    /// the file the loader says holds the interpreter's code
+    image: Result<PathBuf, String>,
+    /// `sys.base_exec_prefix`, unresolved
+    prefix: Result<PathBuf, String>,
+    /// the `str` entries of `sys.path`. an entry of another type is skipped,
+    /// as `importlib`'s path finder skips it
+    path: Result<Vec<PathBuf>, String>,
+    /// `_imp.extension_suffixes()`
+    suffixes: Result<Vec<String>, String>,
+}
+
+/// what [`remember`] took
+#[cfg(unix)]
+static SNAPSHOT: OnceLock<Snapshot> = OnceLock::new();
 
 /// the names of each release's events this build was compiled without, worked
 /// out the first time a catchpoint is set
 static WITHOUT: OnceLock<Result<Vec<&'static str>, String>> = OnceLock::new();
 
-/// find the build's binaries, while `sys.path` is still the interpreter's
-pub(crate) fn remember(python: Python<'_>) -> PyResult<()> {
-    if BINARIES.get().is_some() {
-        return Ok(());
+/// take what the build check needs before the program can change it
+///
+/// nothing here fails the arming: a value that could not be taken is kept as
+/// the reason, and given as the catchpoint's when one needs it
+#[cfg(unix)]
+pub(crate) fn remember(python: Python<'_>) {
+    if SNAPSHOT.get().is_some() {
+        return;
     }
-    let binaries = binaries(python)?;
-    if let Err(same) = BINARIES.set(binaries) {
+    let said = |what: &str, error: PyErr| format!("{what} could not be read: {error}");
+    let sys = |name: &str| PyModule::import(python, "sys")?.getattr(name);
+    let prefix = sys("base_exec_prefix")
+        .and_then(|prefix| prefix.extract::<PathBuf>())
+        .map_err(|error| said("`sys.base_exec_prefix`", error));
+    let path = sys("path")
+        .and_then(|path| {
+            let mut entries = Vec::new();
+            for entry in path.try_iter()? {
+                let entry = entry?;
+                if entry.is_instance_of::<pyo3::types::PyString>() {
+                    entries.push(entry.extract::<PathBuf>()?);
+                }
+            }
+            Ok(entries)
+        })
+        .map_err(|error| said("`sys.path`", error));
+    let suffixes = PyModule::import(python, "_imp")
+        .and_then(|imp| imp.call_method0("extension_suffixes")?.extract())
+        .map_err(|error| said("`_imp.extension_suffixes()`", error));
+    let snapshot = Snapshot {
+        image: interpreter_image(),
+        prefix,
+        path,
+        suffixes,
+    };
+    if let Err(same) = SNAPSHOT.set(snapshot) {
         drop(same);
     }
-    Ok(())
 }
 
 /// the events of `minor` this build was compiled without
 ///
 /// # errors
 ///
-/// a binary bpd found and could not read, named, since without it no name
-/// can be said to be absent
+/// what could not be taken or read of the build, named, since without it no
+/// name can be said to be absent
 pub(crate) fn without(minor: u8, platform: &str) -> Result<&'static [&'static str], String> {
     WITHOUT
         .get_or_init(|| {
             let wanted = bpd_core::catch::raised_in_c_only(minor, platform);
-            if cfg!(windows) {
-                return Ok(Vec::new());
-            }
-            absent(
-                BINARIES.get().expect(
-                    "the agent finds the binaries as it arms, and a catchpoint is set on \
+            #[cfg(unix)]
+            {
+                let snapshot = SNAPSHOT.get().expect(
+                    "the agent takes the snapshot as it arms, and a catchpoint is set on \
                      an armed agent",
-                ),
-                wanted,
-            )
+                );
+                absent(&binaries(snapshot)?, wanted)
+            }
+            // see the module documentation: there is no configure to have
+            // answered, and so nothing for the build to have been compiled
+            // without that the table does not already say
+            #[cfg(not(unix))]
+            {
+                drop(wanted);
+                Ok(Vec::new())
+            }
         })
         .as_deref()
         .map_err(Clone::clone)
 }
 
 /// every name of `wanted` whose literal is in none of `binaries`
+#[cfg(unix)]
 fn absent(binaries: &[PathBuf], wanted: Vec<&'static str>) -> Result<Vec<&'static str>, String> {
     let patterns: Vec<Vec<u8>> = wanted
         .iter()
@@ -105,40 +169,36 @@ fn absent(binaries: &[PathBuf], wanted: Vec<&'static str>) -> Result<Vec<&'stati
         .collect())
 }
 
+/// the build's binaries, found from what [`remember`] took
 #[cfg(unix)]
-fn binaries(python: Python<'_>) -> PyResult<Vec<PathBuf>> {
-    let mut binaries = vec![interpreter_image()?];
-    let sys = PyModule::import(python, "sys")?;
-    let prefix: PathBuf = sys.getattr("base_exec_prefix")?.extract()?;
-    let base = std::fs::canonicalize(&prefix).map_err(|error| {
-        pyo3::exceptions::PyOSError::new_err(format!(
+fn binaries(snapshot: &Snapshot) -> Result<Vec<PathBuf>, String> {
+    let mut binaries = vec![snapshot.image.clone()?];
+    let prefix = snapshot.prefix.as_ref().map_err(Clone::clone)?;
+    let base = std::fs::canonicalize(prefix).map_err(|error| {
+        format!(
             "`{}`, the interpreter's `sys.base_exec_prefix`, could not be resolved to \
              find the standard library's extension modules under it: {error}",
             prefix.display()
-        ))
+        )
     })?;
-    let suffixes: Vec<String> = PyModule::import(python, "_imp")?
-        .call_method0("extension_suffixes")?
-        .extract()?;
-    let entries: Vec<String> = sys.getattr("path")?.extract()?;
-    for entry in entries {
-        let directory = PathBuf::from(entry);
+    let suffixes = snapshot.suffixes.as_ref().map_err(Clone::clone)?;
+    for directory in snapshot.path.as_ref().map_err(Clone::clone)? {
         // an entry that names no directory — a zip, or nothing — holds no
         // extension module, which cpython cannot load from either
         if !directory.is_dir() {
             continue;
         }
         let unlisted = |error: std::io::Error| {
-            pyo3::exceptions::PyOSError::new_err(format!(
+            format!(
                 "`{}`, a directory on `sys.path`, could not be read to find the \
                  standard library's extension modules: {error}",
                 directory.display()
-            ))
+            )
         };
-        if !the_standard_librarys(&directory, &base).map_err(unlisted)? {
+        if !in_the_standard_library(directory, &base).map_err(unlisted)? {
             continue;
         }
-        for file in std::fs::read_dir(&directory).map_err(unlisted)? {
+        for file in std::fs::read_dir(directory).map_err(unlisted)? {
             let path = file.map_err(unlisted)?.path();
             let is_extension =
                 path.file_name()
@@ -166,10 +226,7 @@ fn binaries(python: Python<'_>) -> PyResult<Vec<PathBuf>> {
 /// standard library's, and every event its extension modules raise was refused
 /// as one the build was compiled without
 #[cfg(unix)]
-fn the_standard_librarys(
-    directory: &std::path::Path,
-    base: &std::path::Path,
-) -> std::io::Result<bool> {
+fn in_the_standard_library(directory: &Path, base: &Path) -> std::io::Result<bool> {
     let directory = std::fs::canonicalize(directory)?;
     Ok(directory.starts_with(base)
         && !directory.components().any(|part| {
@@ -180,18 +237,13 @@ fn the_standard_librarys(
         }))
 }
 
-#[cfg(not(unix))]
-fn binaries(_python: Python<'_>) -> PyResult<Vec<PathBuf>> {
-    Ok(Vec::new())
-}
-
 /// the file the interpreter's own code was loaded from
 ///
 /// asked of the dynamic loader about a function of the C api, so it is
 /// `libpython` for a shared build and the executable for a static one, with no
 /// guess at which this build is
 #[cfg(unix)]
-fn interpreter_image() -> PyResult<PathBuf> {
+fn interpreter_image() -> Result<PathBuf, String> {
     use std::os::unix::ffi::OsStrExt;
 
     let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
@@ -204,9 +256,9 @@ fn interpreter_image() -> PyResult<PathBuf> {
     #[expect(unsafe_code, reason = "reading what `dladdr` wrote")]
     let info = unsafe { info.assume_init() };
     if named == 0 || info.dli_fname.is_null() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "the dynamic loader did not say which file the interpreter was loaded from",
-        ));
+        return Err(
+            "the dynamic loader did not say which file the interpreter was loaded from".to_string(),
+        );
     }
     // SAFETY: `dli_fname` is a nul terminated path the loader keeps for the
     // life of the image, which is the life of the process
@@ -215,14 +267,43 @@ fn interpreter_image() -> PyResult<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::absent;
+    use std::path::PathBuf;
 
-    #[cfg(unix)]
+    use super::{Snapshot, absent, binaries};
+
+    #[test]
+    fn a_prefix_that_cannot_be_resolved_refuses_only_the_build_check_and_names_itself() {
+        let gone = std::env::temp_dir()
+            .join(format!("bpd_moved_{}", std::process::id()))
+            .join("a prefix moved away");
+        let snapshot = Snapshot {
+            image: Ok(PathBuf::from("/the image is never reached")),
+            prefix: Ok(gone.clone()),
+            path: Ok(vec![gone.join("lib")]),
+            suffixes: Ok(vec![".so".to_string()]),
+        };
+        let reason = binaries(&snapshot).expect_err("the prefix does not exist");
+        assert!(
+            reason.contains(&gone.display().to_string()) && reason.contains("base_exec_prefix"),
+            "{reason}"
+        );
+
+        // and what could not be taken as the agent armed is the reason given
+        let snapshot = Snapshot {
+            image: Err("the dynamic loader did not say".to_string()),
+            ..snapshot
+        };
+        assert_eq!(
+            binaries(&snapshot).expect_err("the image was not named"),
+            "the dynamic loader did not say"
+        );
+    }
+
     #[test]
     fn a_standard_library_reached_through_a_link_to_its_prefix_is_still_its_own() {
-        use super::the_standard_librarys;
+        use super::in_the_standard_library;
 
         let root = std::env::temp_dir().join(format!("bpd_prefix_{}", std::process::id()));
         let real = root.join("Cellar/python/3.13");
@@ -238,10 +319,10 @@ mod tests {
 
         let through_the_link = link.join("lib/python3.13/lib-dynload");
         let answers = [
-            the_standard_librarys(&dynload, &base),
-            the_standard_librarys(&through_the_link, &base),
-            the_standard_librarys(&packages, &base),
-            the_standard_librarys(&root, &base),
+            in_the_standard_library(&dynload, &base),
+            in_the_standard_library(&through_the_link, &base),
+            in_the_standard_library(&packages, &base),
+            in_the_standard_library(&root, &base),
         ]
         .map(|answer| answer.expect("every directory asked about exists"));
         std::fs::remove_dir_all(&root).expect("the temporary directory was made here");

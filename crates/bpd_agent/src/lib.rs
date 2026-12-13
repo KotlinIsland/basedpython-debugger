@@ -419,7 +419,8 @@ fn claim(python: Python<'_>) -> PyResult<()> {
 /// native call per code object, once, and it is the only way to see the ones
 /// `exec` builds while the program runs
 fn arm(python: Python<'_>) -> PyResult<()> {
-    compiled::remember(python)?;
+    #[cfg(unix)]
+    compiled::remember(python);
     let monitoring = monitoring(python)?;
     events::install(
         python,
