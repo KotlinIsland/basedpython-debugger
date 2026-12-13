@@ -103,6 +103,8 @@ shape of what bpd can see from here
 | `launch`                           | start a program and hold it before its first statement               |
 | `set_breakpoints`                  | replace the whole breakpoint set                                     |
 | `set_exception_breakpoints`        | stop where an exception is raised, or leaves the program             |
+| `data_breakpoint_info`             | name the place a write to a variable would be stored                 |
+| `set_data_breakpoints`             | replace the whole data breakpoint set                                |
 | `continue_`                        | let every held thread go, and return the next stop                   |
 | `step_over`, `step_in`, `step_out` | step one thread, and return where it landed                          |
 | `wait`                             | wait without touching the program                                    |
@@ -187,6 +189,19 @@ DAP replaces one *file's* breakpoints at a time, so `bpd_dap` has to keep what
 each file last asked for and send the union — bookkeeping that exists only
 because of DAP's shape. `Request::SetBreakpoints` is already the whole set, so
 nothing here reassembles anything, and there is nothing to move into the core
+
+### a data breakpoint names a place, and its id is its position too
+
+`data_breakpoint_info` answers a **place** — one `str` key of one dict, fixed
+when it is asked — named by `expression`, or by `scope`, `name` and the `path`
+of steps a `variables` answer was opened down. what cpython's dict watchers
+cannot see is answered `watchable: false`, with the reason, rather than watched
+hollowly. `set_data_breakpoints` takes places by their id and replaces the whole
+set, so its ids are positions the way `set_breakpoints`' are, and apart from
+them. the stop is the answer of the call that ran the program, as every stop is,
+and a place whose dict is freed rides the next answer as
+`rebound_data_breakpoints`. what is watchable, what is refused, and why the stop
+is made after the write are [data breakpoints](data-breakpoints.md)
 
 ### a hit condition goes across typed
 

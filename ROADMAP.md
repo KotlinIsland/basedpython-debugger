@@ -1188,6 +1188,46 @@ the trap is the obvious one: a recorder that interpolates state it did not
 capture is a debugger inventing history. it reports what it has and refuses what
 it does not
 
+### data breakpoints · done
+
+stop the thread that **writes** a value, wherever the write is made. "something
+sets `config.timeout` to zero, and nothing in the stack of the request that
+fails says what"
+
+**built**, on cpython's dict watchers, which decide its shape: what is watched is
+one `str` key of one dict — a global, an instance or class attribute, a module
+attribute, a dict entry — and every mutation of that dict reaches one native
+callback, so a dict nothing watches costs nothing. what a dict watcher cannot
+see is refused with the reason rather than watched hollowly: a function's local,
+which since PEP 667 is a slot of its frame, a `__slots__` member or a property, a
+builtin type, a list element, a key that is not a `str`, and a **read**, because a
+watcher is told of mutations and never of reads
+
+what had to be measured first, on 3.13, 3.14, 3.15 and the free-threaded builds:
+
+- the callback runs **before** the mutation, with an index into the dict already
+    computed for the store that follows. a stop there gives the interpreter back
+    while the dict is half written — a watcher that lets the GIL go segfaults
+    3.13 within the first writes of three threads. so the stop is made **after**
+    the write, at the next instruction of the frame that made it, armed from the
+    callback, and the callback runs none of the program's code: what the key
+    held is read by walking the dict, since a lookup calls a colliding key's own
+    `__eq__`
+- cpython reports a store of the object a key already holds on one path and not
+    on another, so the rule is bpd's: a write is a change of which object the key
+    holds
+- past its `atexit` handlers cpython clears and frees every module's dict
+    itself, with the interpreter marked uninitialised, and none of that is a write
+- a watched dict that is freed is said unprompted, and a watch holds no
+    reference to its dict
+- cpython keeps eight watcher ids and reserves two or three of them; bpd takes
+    one, the first time a place is named
+
+reached by `dataBreakpointInfo` and `setDataBreakpoints` in DAP and
+`data_breakpoint_info` and `set_data_breakpoints` in MCP. what it costs is the
+`watch` group of the overhead benchmark. see
+[data breakpoints](docs/development/data-breakpoints.md)
+
 ## not planned
 
 - cpython 3.12 or older

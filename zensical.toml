@@ -63,6 +63,7 @@ development = [
     "development/caches.md",
     "development/async-stacks.md",
     "development/breakpoints.md",
+    "development/data-breakpoints.md",
     "development/state.md",
     "development/stepping.md",
     "development/jumps.md",
