@@ -1624,3 +1624,315 @@ fn a_template_replaced_by_rename_is_bound_against_the_new_file() {
     to_exit(&mut debuggee);
     assert_eq!(marks(&fixture), "after");
 }
+
+/// a program that renders `page.html`, edits it in place, and renders again
+///
+/// an edit written **into** the file, as an editor that does not save by rename
+/// does, so the path names the same file with the same identity before and
+/// after. the debuggee asserts that, so this cannot quietly turn into the
+/// rename case above. the loaders are reset the way `runserver`'s autoreloader
+/// resets them, which lets go of the only parse of the old text
+const EDITED_IN_PLACE: &str = r#"
+
+def between_requests():
+    held = True
+    return held
+
+
+def main():
+    import os
+
+    from django.template import engines
+
+    get_template("page.html").render({"items": ["first"], "banner": "hello"})
+    page = HERE / "templates" / "page.html"
+    before = os.stat(page).st_ino
+    page.write_text((HERE / "replaced").read_text())
+    assert os.stat(page).st_ino == before, "the edit is written into the same file"
+    for loader in engines["django"].engine.template_loaders:
+        loader.reset()
+    between_requests()
+    template = get_template("page.html")
+    MARKS.write_text("before")
+    template.render({"moved": "here"})
+    MARKS.write_text("after")
+
+
+main()
+"#;
+
+#[test]
+fn a_template_edited_in_place_is_bound_against_the_new_parse() {
+    // the file keeps its identity through an edit made into it, and bpd walked
+    // a file only the first time django parsed it, so the parse of the new text
+    // was never walked. a breakpoint on it was answered from the old text —
+    // bound to a line of it, or `NoRenderedNode` past its end — while django
+    // rendered the new text, and it never fired
+    let source = format!("{}{EDITED_IN_PLACE}", bpd_test::django::preamble(true));
+    let fixture = Fixture::new("app", &source);
+    fixture.beside("templates/base.html", BASE);
+    fixture.beside("templates/page.html", PAGE);
+    fixture.beside("replaced", REPLACED);
+    let page = template(&fixture, "page.html");
+    let held = SourceBreakpoint::at(1, fixture.path(), line_of(&source, "held = True"));
+    let at = line_of(REPLACED, "{{ moved }}");
+    assert!(
+        u32::try_from(PAGE.lines().count()).expect("a fixture is short") < at,
+        "the line has to be one only the new text has code on"
+    );
+    let mut debuggee = launch(&fixture);
+
+    debuggee
+        .set_breakpoints(vec![held.clone()])
+        .expect("the breakpoint request was answered");
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "expected the stop after the edit, got {reason:?}"
+    );
+
+    // the reset let go of the only parse of the old text, and nothing has
+    // asked for the new one yet, so django holds no parse of the file at all
+    let resolved = debuggee
+        .set_breakpoints(vec![held, SourceBreakpoint::at(2, &page, at)])
+        .expect("the breakpoint request was answered");
+    assert!(
+        matches!(
+            latest(resolved).as_slice(),
+            [
+                (1, Binding::Bound { .. }),
+                (
+                    2,
+                    Binding::Unbound {
+                        reason: Unbound::NotLoaded { .. }
+                    }
+                )
+            ]
+        ),
+        "a parse nothing holds any more is not one a breakpoint is answered from"
+    );
+
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(2, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+    stopped_at(&reason, 2, &page, at);
+    assert_eq!(marks(&fixture), "before");
+    assert_eq!(evaluated_at_top(&mut debuggee, "moved"), "here");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}
+
+/// a program that holds on to the parse of `page.html` it rendered, edits the
+/// file in place, and renders both the new parse and the one it held
+///
+/// the way a module-level `get_template` keeps an old parse rendering after
+/// the loaders have let it go. both parses are django's, of one file, and
+/// both render
+const HELD_ACROSS_AN_EDIT: &str = r#"
+
+def between_requests():
+    held = True
+    return held
+
+
+def main():
+    import os
+
+    from django.template import engines
+
+    old = get_template("page.html")
+    old.render({"items": ["first"], "banner": "hello"})
+    page = HERE / "templates" / "page.html"
+    before = os.stat(page).st_ino
+    page.write_text((HERE / "replaced").read_text())
+    assert os.stat(page).st_ino == before, "the edit is written into the same file"
+    for loader in engines["django"].engine.template_loaders:
+        loader.reset()
+    between_requests()
+    new = get_template("page.html")
+    assert new is not old, "the reset made django parse the file again"
+    MARKS.write_text("new")
+    new.render({"moved": "here"})
+    MARKS.write_text("old")
+    old.render({"items": ["held"], "banner": "hello"})
+    MARKS.write_text("after")
+
+
+main()
+"#;
+
+#[test]
+fn a_breakpoint_binds_in_every_parse_of_a_template_django_still_holds() {
+    // the rule a python breakpoint follows for a module compiled again, where
+    // it binds in the old module's code and the new one's, because anything
+    // still holding the old code can still run it. here the program still holds
+    // the parse of the old text, and the parse of the new one is made later:
+    // each is answered from its own lines
+    let source = format!("{}{HELD_ACROSS_AN_EDIT}", bpd_test::django::preamble(true));
+    let fixture = Fixture::new("app", &source);
+    fixture.beside("templates/base.html", BASE);
+    fixture.beside("templates/page.html", PAGE);
+    fixture.beside("replaced", REPLACED);
+    let page = template(&fixture, "page.html");
+    let held = SourceBreakpoint::at(1, fixture.path(), line_of(&source, "held = True"));
+    let new_line = line_of(REPLACED, "{{ moved }}");
+    let old_line = line_of(PAGE, "{{ item }}");
+    assert!(
+        u32::try_from(PAGE.lines().count()).expect("a fixture is short") < new_line,
+        "one line has to be one only the new text has code on"
+    );
+    assert!(
+        !REPLACED
+            .lines()
+            .nth(usize::try_from(old_line - 1).expect("a line fits"))
+            .expect("the new text is longer than that line")
+            .contains('{'),
+        "and the other one only the old text has code on"
+    );
+    let mut debuggee = launch(&fixture);
+
+    debuggee
+        .set_breakpoints(vec![held.clone()])
+        .expect("the breakpoint request was answered");
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "expected the stop after the edit, got {reason:?}"
+    );
+
+    // only the old parse exists yet, and the program still holds it
+    let resolved = debuggee
+        .set_breakpoints(vec![
+            held,
+            SourceBreakpoint::at(2, &page, new_line),
+            SourceBreakpoint::at(3, &page, old_line),
+        ])
+        .expect("the breakpoint request was answered");
+    let resolved = latest(resolved);
+    assert!(
+        matches!(
+            resolved.as_slice(),
+            [
+                (1, Binding::Bound { .. }),
+                (
+                    2,
+                    Binding::Unbound {
+                        reason: Unbound::NoRenderedNode { .. }
+                    }
+                ),
+                (3, Binding::BoundInTemplate { .. })
+            ]
+        ),
+        "the old text has nothing past its end and `{{{{ item }}}}` where it was: {resolved:?}"
+    );
+
+    // the new parse binds the line only it has code on, and the old parse
+    // keeps the one only it has
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(2, (new_line, ["VariableNode".to_string()].as_slice()))]
+    );
+    stopped_at(&reason, 2, &page, new_line);
+    assert_eq!(marks(&fixture), "new");
+    assert_eq!(evaluated_at_top(&mut debuggee, "moved"), "here");
+
+    let (reason, _) = run_to_stop(&mut debuggee);
+    stopped_at(&reason, 3, &page, old_line);
+    assert_eq!(marks(&fixture), "old");
+    assert_eq!(evaluated_at_top(&mut debuggee, "item"), "held");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}
+
+/// a program whose engine does not cache, so every `get_template` parses
+/// `page.html` again, from the same text
+///
+/// django's own default caches, and a project that lists its loaders without
+/// the cached one gets this: a `Template` per render. the first parse is held
+/// across the second, so both are alive when the second is made
+const PARSED_PER_RENDER: &str = r#"
+
+def between_requests():
+    held = True
+    return held
+
+
+def main():
+    from django.template import Context, Engine
+
+    engine = Engine(
+        dirs=[str(HERE / "templates")],
+        loaders=["django.template.loaders.filesystem.Loader"],
+    )
+    first = engine.get_template("page.html")
+    first.render(Context({"items": ["first"], "banner": "hello"}))
+    between_requests()
+    second = engine.get_template("page.html")
+    assert second is not first, "the engine parsed the file again"
+    MARKS.write_text("before")
+    second.render(Context({"items": ["second"], "banner": "hello"}))
+    MARKS.write_text("after")
+
+
+main()
+"#;
+
+#[test]
+fn a_template_parsed_again_from_the_same_text_is_the_same_version() {
+    // every parse of a file is checked for whether it is a text bpd has
+    // walked, and one that is joins that version. were it walked as another,
+    // the breakpoint would be bound twice over the same nodes, and re-bound
+    // — reported moved — on every render of a template nothing had changed
+    let source = format!("{}{PARSED_PER_RENDER}", bpd_test::django::preamble(true));
+    let fixture = Fixture::new("app", &source);
+    fixture.beside("templates/base.html", BASE);
+    fixture.beside("templates/page.html", PAGE);
+    let page = template(&fixture, "page.html");
+    let held = SourceBreakpoint::at(1, fixture.path(), line_of(&source, "held = True"));
+    let at = line_of(PAGE, "{{ item }}");
+    let mut debuggee = launch(&fixture);
+
+    debuggee
+        .set_breakpoints(vec![held.clone()])
+        .expect("the breakpoint request was answered");
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "expected the stop between the two parses, got {reason:?}"
+    );
+
+    let resolved = debuggee
+        .set_breakpoints(vec![held, SourceBreakpoint::at(2, &page, at)])
+        .expect("the breakpoint request was answered");
+    assert_eq!(
+        latest(resolved)
+            .iter()
+            .filter(|(id, _)| *id == 2)
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(2, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert!(
+        rebound.is_empty(),
+        "a parse of the same text changes no binding: {rebound:?}"
+    );
+    stopped_at(&reason, 2, &page, at);
+    assert_eq!(marks(&fixture), "before");
+    assert_eq!(evaluated_at_top(&mut debuggee, "item"), "second");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}

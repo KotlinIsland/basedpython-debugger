@@ -58,6 +58,7 @@ use std::sync::{Arc, RwLock};
 
 use bpd_core::{Binding, SourceBreakpoint, Unbound};
 use pyo3::prelude::*;
+use pyo3::types::PyWeakrefReference;
 
 use crate::conditions::Plan;
 use crate::events;
@@ -119,6 +120,37 @@ struct Tags {
     block: Py<PyAny>,
 }
 
+/// one text of a template file that django holds a parse of
+///
+/// a file has as many of these as it has texts django still renders. an edit
+/// written into a file keeps the file's identity, so a parse of the new text
+/// is a second version of the same file rather than a file bpd has seen — and
+/// a program can hold the parse of the old text and go on rendering it, the
+/// way a python module compiled again leaves the old module's code callable
+/// by anything still holding it. so a template breakpoint is answered from
+/// every version, each from its own lines, for the reason a python one binds
+/// in every code object compiled from its file
+#[derive(Debug)]
+struct Version {
+    /// the text django parsed, its `Template.source`
+    ///
+    /// what tells a parse of a new text from another parse of the same one. a
+    /// loader that does not cache builds a `Template` per render, and each of
+    /// those is this version again rather than one more
+    source: String,
+    /// the lines of this text breakpoints can bind to
+    parsed: Parsed,
+    /// a weak reference to every nodelist django renders this text from
+    ///
+    /// what says the version can still render. a version is held while any of
+    /// them lives, and a nodelist is what renders: a `PartialTemplate` the
+    /// program holds keeps its body rendering after the loaders have let the
+    /// `Template` it came from go, measured against django 6.1. weak, because a
+    /// debugger that kept the parse alive would be keeping a text rendering that
+    /// the program let go
+    entries: Vec<Py<PyWeakrefReference>>,
+}
+
 /// one template django has parsed, as far as breakpoints are concerned
 #[derive(Debug, Default)]
 struct Parsed {
@@ -135,8 +167,12 @@ struct State {
     hooks: Option<Hooks>,
     /// resolved the first time a template is walked, and not before
     tags: Option<Tags>,
-    /// every template seen, by the identity of the file it came from
-    parsed: BTreeMap<FileId, Parsed>,
+    /// every text of every template file django holds a parse of, by the
+    /// identity of the file it came from, in the order django parsed them
+    ///
+    /// a file is here only while it has a version, and a version only while it
+    /// can render — see [`prune`]
+    parsed: BTreeMap<FileId, Vec<Version>>,
     /// `origin.name` -> that file's identity, worked out when it was registered
     ///
     /// so the event path never calls `stat`: by the time a node's line has
@@ -279,7 +315,7 @@ pub(crate) fn hook_codes(python: Python<'_>) -> Vec<Py<PyAny>> {
 /// had — while the template rendered under it. it is one call and one `stat`
 /// per template django builds, which under the cached loader is once per file
 /// until the loaders are reset, and the walk itself is only made the first
-/// time a file's identity is seen — see [`registered`].
+/// time a text of a file is seen — see [`registered`].
 /// `a_breakpoint_set_after_django_parsed_the_template_binds_and_stops` is that
 /// program
 pub(crate) fn local(address: usize) -> events::Local {
@@ -317,9 +353,9 @@ pub(crate) fn is_init_hook(address: usize) -> bool {
 
 /// register the template a returning `Template.__init__` has just built
 ///
-/// returns the file identity when this is the **first** sighting of it, which
-/// is the only moment a template breakpoint's answer can change from "django
-/// has not parsed that" to a binding
+/// returns every file whose template breakpoints may now have another answer:
+/// the one just parsed, when its text is one bpd has not walked, and any whose
+/// last parse the program has let go since — see [`prune`]
 ///
 /// a sighting is of the file's identity, not of its name, so the name is
 /// `stat`ed on every template django builds. a file replaced by rename — an
@@ -329,7 +365,14 @@ pub(crate) fn is_init_hook(address: usize) -> bool {
 /// django had not parsed a file it had.
 /// `a_template_replaced_by_rename_is_bound_against_the_new_file` is that
 /// program
-pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
+///
+/// and a sighting of a file already seen is of a **text**, not of the file. an
+/// edit written into the file keeps its identity, and when bpd walked only the
+/// first parse of an identity the parse of the new text was never walked: its
+/// breakpoints were answered from the old text's lines while django rendered
+/// the new one, and never fired.
+/// `a_template_edited_in_place_is_bound_against_the_new_parse` is that program
+pub(crate) fn registered(python: Python<'_>) -> PyResult<BTreeSet<FileId>> {
     let frame = events::current_frame(python)?;
     let Ok(template) = frame.getattr("f_locals")?.get_item("self") else {
         // the frame of `Template.__init__` has `self` bound before its body
@@ -340,17 +383,29 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
     let origin = template.getattr("origin")?;
     let name = origin.getattr("name")?;
     let Ok(name) = name.extract::<String>() else {
-        return Ok(None);
+        return Ok(BTreeSet::new());
     };
     // a template compiled from a string carries `<unknown source>`, which is
     // not a file and never resolves. it is left out for the reason a code
     // object whose `co_filename` is not a file is: nothing could ever bind to
     // it, and retaining one per parse would grow without bound
     let Ok(identity) = files::identify(std::path::Path::new(&name)) else {
-        return Ok(None);
+        return Ok(BTreeSet::new());
     };
-    if read().parsed.contains_key(&identity) {
-        return Ok(None);
+
+    // the versions the program has let go are dropped first, so that a loader
+    // that does not cache, building a `Template` per render, keeps one weak
+    // reference per parse that is alive rather than one per parse it ever made
+    let mut changed = prune(python);
+
+    let source: String = template.getattr("source")?.extract()?;
+    let entries = entries(&template)?;
+    let mut held = entries
+        .iter()
+        .map(|nodelist| PyWeakrefReference::new(nodelist).map(Bound::unbind))
+        .collect::<PyResult<Vec<_>>>()?;
+    if joined(&identity, &source, &mut held) {
+        return Ok(changed);
     }
 
     let inherited = {
@@ -372,7 +427,6 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
     // partial it defines. a nodelist that is an entry is not walked again from
     // wherever its definition sits, because where the definition sits is not
     // what decides whether django renders it
-    let entries = entries(&template)?;
     let starts: BTreeSet<usize> = entries
         .iter()
         .map(|nodelist| nodelist.as_ptr() as usize)
@@ -389,10 +443,105 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
         )?;
     }
 
+    // another thread may have walked the same text while this one did, and
+    // two versions of one text would report every node of it twice
+    if joined(&identity, &source, &mut held) {
+        return Ok(changed);
+    }
+    {
+        let mut state = write();
+        state.by_name.insert(name, identity.clone());
+        state
+            .parsed
+            .entry(identity.clone())
+            .or_default()
+            .push(Version {
+                source,
+                parsed,
+                entries: held,
+            });
+    }
+    changed.insert(identity);
+    Ok(changed)
+}
+
+/// add a parse to the version of `identity` that has the same text, if bpd
+/// has one, and say whether it did
+///
+/// the references are moved under the lock and nothing else is done there:
+/// see [`prune`] for why nothing that calls into the interpreter may be
+fn joined(identity: &FileId, source: &str, held: &mut Vec<Py<PyWeakrefReference>>) -> bool {
     let mut state = write();
-    state.by_name.insert(name, identity.clone());
-    state.parsed.insert(identity.clone(), parsed);
-    Ok(Some(identity))
+    let Some(version) = state
+        .parsed
+        .get_mut(identity)
+        .and_then(|versions| versions.iter_mut().find(|version| version.source == source))
+    else {
+        return false;
+    };
+    version.entries.append(held);
+    true
+}
+
+/// drop every version the program no longer holds a nodelist of, and say
+/// which files lost one
+///
+/// a version nothing can render is not one a breakpoint may be answered from.
+/// left in, the reset a template edit brings — `runserver`'s autoreloader
+/// resets the loaders, which lets go of the only parse of the old text —
+/// would leave a breakpoint bound to a line of a text that will never render
+/// again, while django renders the new one. so a breakpoint is answered from
+/// the versions that are held at the moment it is resolved, and every
+/// resolution prunes first
+///
+/// the template lock is held for map operations and increfs only, for the
+/// reason [`crate::bytecode`]'s table is: following a weak reference or
+/// dropping one can wait on the interpreter, and on a free-threaded build a
+/// thread waiting on this lock while attached is one a collection's stop of
+/// the world waits for forever. so the references are cloned out, followed
+/// with the lock released, and the dead ones are dropped after the guard
+pub(crate) fn prune(python: Python<'_>) -> BTreeSet<FileId> {
+    let references: Vec<Py<PyWeakrefReference>> = read()
+        .parsed
+        .values()
+        .flatten()
+        .flat_map(|version| version.entries.iter())
+        .map(|reference| reference.clone_ref(python))
+        .collect();
+    let dead: BTreeSet<usize> = references
+        .iter()
+        .filter(|reference| reference.bind(python).upgrade().is_none())
+        .map(|reference| reference.as_ptr() as usize)
+        .collect();
+    drop(references);
+    if dead.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // the references themselves are held by the versions, so an address in
+    // `dead` cannot have been reused by the time the lock is taken again
+    let mut changed = BTreeSet::new();
+    let mut gone = Vec::new();
+    {
+        let mut state = write();
+        for (identity, versions) in &mut state.parsed {
+            for version in versions.iter_mut() {
+                let (died, live): (Vec<_>, Vec<_>) = std::mem::take(&mut version.entries)
+                    .into_iter()
+                    .partition(|reference| dead.contains(&(reference.as_ptr() as usize)));
+                version.entries = live;
+                gone.extend(died);
+            }
+            let before = versions.len();
+            versions.retain(|version| !version.entries.is_empty());
+            if versions.len() != before {
+                changed.insert(identity.clone());
+            }
+        }
+        state.parsed.retain(|_, versions| !versions.is_empty());
+    }
+    drop(gone);
+    changed
 }
 
 /// every nodelist django renders a template from
@@ -591,7 +740,7 @@ pub(crate) fn resolve(
     armed: &mut BTreeMap<(FileId, u32), Vec<Arc<Plan>>>,
 ) -> Binding {
     let state = read();
-    let Some(parsed) = state.parsed.get(identity) else {
+    let Some(versions) = state.parsed.get(identity) else {
         return Binding::Unbound {
             reason: Unbound::NotLoaded {
                 file: request.file.clone(),
@@ -600,15 +749,35 @@ pub(crate) fn resolve(
         };
     };
 
-    let Some((&line, nodes)) = parsed.lines.range(request.line..).next() else {
+    // the line is the first at or after the one asked for that any version
+    // renders a node on, and it is armed for all of them. that is the rule a
+    // python breakpoint follows over the code objects of a file compiled
+    // twice: a version with no node there does not fire, and each version
+    // that has one fires at its own node, at a line that is true of the text it
+    // was parsed from
+    let Some(line) = versions
+        .iter()
+        .filter_map(|version| version.parsed.lines.range(request.line..).next())
+        .map(|(&line, _)| line)
+        .min()
+    else {
         return Binding::Unbound {
             reason: Unbound::NoRenderedNode {
                 file: request.file.clone(),
                 requested: request.line,
-                last_rendered: parsed.lines.keys().next_back().copied(),
+                last_rendered: versions
+                    .iter()
+                    .filter_map(|version| version.parsed.lines.keys().next_back().copied())
+                    .max(),
             },
         };
     };
+    let nodes: Vec<String> = versions
+        .iter()
+        .filter_map(|version| version.parsed.lines.get(&line))
+        .flatten()
+        .cloned()
+        .collect();
 
     let plans = armed.entry((identity.clone(), line)).or_default();
     plans.push(Arc::clone(plan));
@@ -616,7 +785,7 @@ pub(crate) fn resolve(
 
     Binding::BoundInTemplate {
         line,
-        nodes: nodes.clone(),
+        nodes,
         evaluation: plan.evaluation(),
     }
 }

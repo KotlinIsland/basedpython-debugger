@@ -923,11 +923,10 @@ fn on_py_return<'py>(
     // a template parsed while a condition of ours is running is not one the
     // program parsed, and registering it would rebind from inside a callback
     // that is already inside a callback
-    if !conditions::evaluating()
-        && templates::is_init_hook(code.as_ptr() as usize)
-        && let Some(loaded) = templates::registered(python)?
-    {
-        session::announce_rebinding(breakpoints::rebind(python, &loaded)?);
+    if !conditions::evaluating() && templates::is_init_hook(code.as_ptr() as usize) {
+        for loaded in templates::registered(python)? {
+            session::announce_rebinding(breakpoints::rebind(python, &loaded)?);
+        }
     }
     Ok(python.None().into_bound(python))
 }

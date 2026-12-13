@@ -226,11 +226,11 @@ the refusals that are real are the ones below
 
 ## what is actually refused, and why
 
-| situation                                                                                             | what bpd says                                                                                                                            |
-| ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| the file is on disk, the interpreter has compiled no python from it, and django is not in the process | `NotLoaded`, unchanged from the python case                                                                                              |
-| the same, and django's template machinery **is** loaded                                               | `NotLoaded`, saying django has not parsed a template from that file yet and that it binds the first time one is loaded                   |
-| django has parsed the template and no node renders at or after the line                               | `NoRenderedNode`, naming the last line that does render one, and naming both reasons a line has none — literal text, and `{% extends %}` |
+| situation                                                                                             | what bpd says                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| the file is on disk, the interpreter has compiled no python from it, and django is not in the process | `NotLoaded`, unchanged from the python case                                                                                                      |
+| the same, and django's template machinery **is** loaded                                               | `NotLoaded`, saying django holds no parse of that file — none yet, or none since the program let go of it — and that it binds when one is parsed |
+| django has parsed the template and no node renders at or after the line                               | `NoRenderedNode`, naming the last line that does render one, and naming both reasons a line has none — literal text, and `{% extends %}`         |
 
 the second is the template analogue of "a breakpoint in a module that has not
 been imported is unbound and binds later", and it works the same way: it stays
@@ -282,16 +282,58 @@ so they are armed on different conditions:
 - `Template.__init__` — whenever django's template machinery is loaded,
     whatever the breakpoint set holds. it is one call and one `stat` per template
     django builds, which under the cached loader is once per file until the
-    loaders are reset, and the tree is only walked the first time a file's
-    identity is seen — so a template replaced by rename, a new file at the same
-    path, is walked again. this is the same arrangement as the hook on
-    asyncio's `create_task`, which is armed whenever asyncio is
+    loaders are reset, and the tree is only walked the first time a **text** of
+    a file is seen — see [a template edited while it runs](#a-template-edited-while-it-runs).
+    this is the same arrangement as the hook on asyncio's `create_task`, which
+    is armed whenever asyncio is
 - `Node.render_annotated` — only while a breakpoint really is bound in a
     template. this is the expensive one, once per node rendered, and it is off
     the rest of the time
 
 both are resolved from `sys.modules` rather than by matching a path — django's
 location on disk is not something bpd should be guessing at
+
+### a template edited while it runs
+
+a parse is of a text, not of a file. `runserver`'s autoreloader resets the
+loaders when a template changes, and the next `get_template` parses the file
+again. an editor that saves by rename makes that a new file at the same path,
+with an identity of its own. one that writes into the file keeps the identity,
+and its parse is a second text of a file bpd has already seen. when bpd walked
+only the first parse of an identity, that second parse was never walked: a
+breakpoint on the edited file was answered from the old text's lines, bound to
+a line and a node the file no longer held, and the render ran through it
+
+so bpd keeps a **version** per text django holds a parse of, told apart by the
+parse's `Template.source`, and a template breakpoint is answered from every
+version the program still holds. it is the rule a python breakpoint follows in
+a module compiled again: it binds in the old module's code and the new one's,
+because anything still holding the old code can still call it. here a program
+can hold the old parse — a module-level `get_template` does — and go on
+rendering it, so the line bound to is the first at or after the one asked for
+that any version renders a node on, and each version that has a node there
+fires at its own node, at a line true of the text it was parsed from
+
+a version is held while any nodelist it renders from is alive: the template's
+own, and the body of each partial it defines, since a `PartialTemplate` the
+program holds keeps its body rendering after the loaders have let the
+`Template` go. bpd keeps a **weak** reference to each, so the debugger is not the
+thing keeping an old text rendering, and every resolution drops the versions
+nothing holds any more. after a reset that is the old text's only parse, so a
+breakpoint set before the next render is `NotLoaded` — django holds no parse of
+the file — and binds against the new text when something renders it
+
+a parse of a text bpd has seen joins that version rather than being walked as
+another one. a loader that does not cache builds a `Template` per render, and
+walking each as a version of its own would bind every breakpoint twice over
+the same nodes and announce it moved on every request
+
+| test                                                                 | what it pins                                                     |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `a_template_edited_in_place_is_bound_against_the_new_parse`          | an edit into the file, after a reset, binds against the new text |
+| `a_template_replaced_by_rename_is_bound_against_the_new_file`        | the same edit made by rename, a new file at the same path        |
+| `a_breakpoint_binds_in_every_parse_of_a_template_django_still_holds` | an old parse the program holds still fires at its own lines      |
+| `a_template_parsed_again_from_the_same_text_is_the_same_version`     | a parse per render is one version, bound once and never moved    |
 
 ### a module in `sys.modules` is not a module that has finished importing
 
@@ -490,17 +532,6 @@ bpd launch manage.py runserver --noreload
     and it will not fire. whether a view will ever ask the loader for it is not
     something any amount of reading the template answers — it is the same
     analogue, a function nothing has called yet
-- **a template edited in place while the program runs.** bpd walks a file's
-    tree the first time django parses it and never again, and an edit written
-    into the same file keeps its identity — one replaced by rename does not,
-    and is walked again — so a parse of the edited file
-    — after the loaders are reset, which is what `runserver`'s autoreloader does
-    when a template changes — is not walked. measured: a breakpoint set on a
-    line of the edited file is bound against the first parse, to a line and a
-    node the file no longer holds, and the render runs through without
-    stopping. that is a breakpoint reported bound that will not fire, and it is
-    a known fault rather than a design: deciding which parse a breakpoint means
-    while an older `Template` may still be alive and rendering is not built
 - **jinja2 templates.** the same idea applies to a different node model and it
     is separate work rather than a variation of this one
 - **writing a template context variable.** `Request::SetVariable` against a

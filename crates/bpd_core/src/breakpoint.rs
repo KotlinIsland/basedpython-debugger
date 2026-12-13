@@ -441,9 +441,10 @@ pub enum Unbound {
 
     /// the path is a file, and nothing in the process has read it as code
     ///
-    /// there are two ways a file becomes bindable and neither has happened: the
-    /// interpreter has compiled no python from it, and no django template has
-    /// been parsed from it
+    /// there are two ways a file becomes bindable and neither holds: the
+    /// interpreter has compiled no python from it, and django holds no parse of
+    /// a template from it — it has made none, or the program has let go of
+    /// every one it made
     NotLoaded {
         /// the path as the client gave it
         file: PathBuf,
@@ -695,9 +696,11 @@ fn not_loaded(
     )?;
     if templates_available {
         formatter.write_str(
-            ". django is in this process and has not parsed a template from it \
-             either — a template breakpoint binds the first time django loads \
-             the template, so this one binds when something renders it",
+            ". django is in this process and holds no parse of it either — none \
+             yet, or none since the program let its last one go, as a loader \
+             reset does when a template is edited. a template breakpoint binds \
+             when django parses the template, so this one binds when something \
+             renders it",
         )
     } else {
         Ok(())
@@ -904,7 +907,7 @@ mod tests {
                     file: file.clone(),
                     templates_available: true,
                 },
-                "when something renders it",
+                "holds no parse of it either",
             ),
             (
                 Unbound::NoRenderedNode {

@@ -302,6 +302,9 @@ fn resolve_all(python: Python<'_>) -> PyResult<(Vec<Resolved>, Vec<Resolved>)> {
     // dictionary lookup per resolution, and a resolution happens when the
     // breakpoint set changes or a new file is loaded — never on an event path
     templates::resolve_hooks(python)?;
+    // a template breakpoint is answered from the parses the program still
+    // holds, and only those
+    templates::prune(python);
 
     let mut all = Vec::with_capacity(pending.len());
     let mut armed: BTreeMap<usize, Armed> = BTreeMap::new();
