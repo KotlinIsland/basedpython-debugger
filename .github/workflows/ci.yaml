@@ -116,14 +116,15 @@ jobs:
       # `_developer` user's: anybody else is asked for a password. a runner has
       # no screen to ask on, and every attach that reached a live process waited
       # until the job was cancelled. putting the runner's user in `_developer`
-      # alone did not change that, so the right is opened outright, as debugger
-      # CI on these runners does, with developer mode on
+      # alone did not change that, and developer mode is turned on too. the
+      # right is not opened outright: `authorizationdb write … allow` let a bpd
+      # with no entitlement and a hardened interpreter in, which are the two
+      # refusals macos is tested to make
       - name: let this user debug a process it did not start
         if: runner.os == 'macOS'
         run: |
           sudo dseditgroup -o edit -a "$USER" -t user _developer
           sudo DevToolsSecurity -enable
-          sudo security authorizationdb write system.privilege.taskport allow
       - name: pin pyo3's configuration to this interpreter
         shell: bash
         run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
