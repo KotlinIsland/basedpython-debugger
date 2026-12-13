@@ -50,6 +50,15 @@ pub(crate) fn detaching() -> bool {
 /// what was done and is raised the same way
 pub(crate) fn arrive(python: Python<'_>, path: &str) -> PyResult<()> {
     crate::verify(python)?;
+    if !python.detach(given_back_by_the_last) {
+        return Err(PyRuntimeError::new_err(format!(
+            "the program is still being given back by the session before this \
+             one, {}s after that session's debugger went. a thread is still \
+             inside one of bpd's callbacks, which is a condition or a log \
+             message that has not finished; try again once it has",
+            GIVEN_BACK_WITHIN.as_secs()
+        )));
+    }
     if attach::in_session() {
         return Err(PyRuntimeError::new_err(
             "the program is already being debugged by bpd. end that session, \
@@ -246,6 +255,31 @@ fn detach(answering: bool) {
         ));
     }
     attach::hang_up_detached();
+}
+
+/// how long an attach waits for the session before it to finish being given
+/// back: as long as that give-back waits for a callback, and the settings it
+/// puts back either side of it
+const GIVEN_BACK_WITHIN: std::time::Duration =
+    LEAVE_WITHIN.saturating_add(std::time::Duration::from_secs(5));
+
+/// wait for a give-back that has begun to finish, and say whether it did
+///
+/// a give-back runs on a thread of the agent's own, and until it is done the
+/// session is the last one's: it has said it detached, or its debugger has
+/// gone, and it has not yet freed the tool id. an attach that arrives then is
+/// the next session rather than a second one, and refusing it as a program
+/// still being debugged says something that is not so. measured on 3.14t and
+/// 3.15t in ci: an attach right after an mcp client hung up was refused that way
+fn given_back_by_the_last() -> bool {
+    let deadline = std::time::Instant::now() + GIVEN_BACK_WITHIN;
+    while detaching() && attach::in_session() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
 }
 
 /// how long a detach waits for the threads inside a callback to leave it

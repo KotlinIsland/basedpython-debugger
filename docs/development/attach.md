@@ -341,6 +341,14 @@ that watch for children, which return at once with no session. a second attach
 reuses all three, and works: the tests attach to one program twice, and once
 more after a client hung up
 
+a give back runs on a thread of the agent's, and an attach that arrives
+while one is under way waits for it, for as long as the give back itself waits
+for a callback and 5 s more, rather than being refused as a program still being
+debugged. the session is over at that point and has not yet let go: a detach
+has answered, or a client has hung up, and the tool id is not free. measured on
+3.14t and 3.15t on linux in CI, where an attach right after an MCP client hung
+up was refused as a second debugger
+
 one bpd at a time. an attach to a program a bpd session already holds is
 refused by the agent, as is one to a program whose tool id something else holds,
 naming it. a tool id held by bpd with no session behind it — a give back that
@@ -386,12 +394,21 @@ hardened or at launching the program under bpd. the python.org installer's
 interpreter is signed that way; it was not installed here, so it is the
 synthetic copy that was measured, not python.org's own
 
-**not measured: a user outside the `_developer` group.** every measurement here
-was as a user in it, which is the default for the first account on a mac. the
-entitlement is what the kernel checks, and whether a user outside that group is
-asked to authorise it is not known — creating an account to find out was not
-possible here. a refusal there is the task port refusal, with the
-`task_for_pid` result in it
+**a user outside the `_developer` group waits for a password.** the
+entitlement is what the kernel checks, and `taskgated` then asks for the
+authorization right `system.privilege.taskport`, which
+`security authorizationdb read system.privilege.taskport` shows is a
+`_developer` user's (`class user`, `group _developer`). a user in the group —
+the default for the first account on a mac — is given it with no prompt. any
+other is asked for a `_developer` user's password. measured on github's macos
+runners, whose user is not in the group: every attach that reached a live
+process waited until the job was cancelled at 30 minutes, with no output. that
+a prompt with no screen to show it on is what it waited for is inferred from
+the rule rather than seen, and the CI run with the runner's user put in the
+group is what tests it. CI and the release do that first, with
+`sudo dseditgroup -o edit -a "$USER" -t user _developer`, which is the remedy
+for a person too. **bpd does not yet say any of this itself**: an attach by a
+user outside the group waits, rather than refusing with the remedy
 
 ## linux
 

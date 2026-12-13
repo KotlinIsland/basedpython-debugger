@@ -111,6 +111,14 @@ jobs:
       # went from 3.14.10 to 3.14.11 between two runs, the restored cache's
       # pyo3 configuration still named 3.14.10's `bin/python`, which was no
       # longer on the runner, and the agent's build could not run it
+      # macos gives a debugger a task port for a process it did not start only
+      # when `system.privilege.taskport` allows it, and that right is a
+      # `_developer` user's. anybody else is asked for one's password, and a
+      # runner has no screen to ask on, so every attach waited until the job
+      # was cancelled. a developer's mac has its user in the group
+      - name: let this user debug a process it did not start
+        if: runner.os == 'macOS'
+        run: sudo dseditgroup -o edit -a "$USER" -t user _developer
       - name: pin pyo3's configuration to this interpreter
         shell: bash
         run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"

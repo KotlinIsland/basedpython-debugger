@@ -644,19 +644,46 @@ fn the_same_script_over_the_same_run_produces_the_same_transcript() {
 /// and is not something bpd may claim. everything else has to be equal, which is
 /// what determinism means here: nothing in a transcript is a measurement, so the
 /// same script over the same program state produces the same record of it
+///
+/// `bytes` counts the records as they were written, thread ids and all, so the
+/// digits taken out are taken out of it too. windows hands out ids of more than
+/// one length, and two runs there were 2802 and 2809 bytes over seven records
+/// that were otherwise the same
 fn without_the_thread(transcript: &Transcript) -> String {
-    let written =
-        serde_json::to_string(transcript).expect("a transcript's serde is derived and cannot fail");
-    let mut normalised = String::with_capacity(written.len());
-    let mut rest = written.as_str();
-    while let Some(at) = rest.find("\"thread\":") {
-        let (before, after) = rest.split_at(at + "\"thread\":".len());
-        normalised.push_str(before);
-        normalised.push_str("<the operating system's>");
-        rest = after.trim_start_matches(|character: char| character.is_ascii_digit());
+    let mut written =
+        serde_json::to_value(transcript).expect("a transcript's serde is derived and cannot fail");
+    let mut digits = 0_u64;
+    take_the_threads(&mut written, &mut digits);
+    written["bytes"] = serde_json::Value::from(
+        transcript
+            .bytes
+            .checked_sub(digits)
+            .expect("the bytes recorded include every thread id written"),
+    );
+    written.to_string()
+}
+
+/// replace every `thread` with a placeholder, counting the digits it held
+fn take_the_threads(value: &mut serde_json::Value, digits: &mut u64) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (name, field) in fields.iter_mut() {
+                if name == "thread" && field.is_u64() {
+                    let id = field.to_string();
+                    *digits += u64::try_from(id.len()).expect("an id's digits fit a u64");
+                    *field = serde_json::Value::from("<the operating system's>");
+                } else {
+                    take_the_threads(field, digits);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                take_the_threads(item, digits);
+            }
+        }
+        _ => {}
     }
-    normalised.push_str(rest);
-    normalised
 }
 
 #[test]

@@ -222,6 +222,14 @@ jobs:
         with:
           python-version: "3.15t"
           allow-prereleases: true
+      # macos gives a debugger a task port for a process it did not start only
+      # when `system.privilege.taskport` allows it, and that right is a
+      # `_developer` user's. anybody else is asked for one's password, and a
+      # runner has no screen to ask on, so every attach waited until the job
+      # was cancelled. a developer's mac has its user in the group
+      - name: let this user debug a process it did not start
+        if: runner.os == 'macOS'
+        run: sudo dseditgroup -o edit -a "$USER" -t user _developer
       - name: build, install and debug
         shell: bash
         env:
