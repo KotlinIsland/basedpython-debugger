@@ -89,6 +89,79 @@ and on a line after `{% endblock %}`, and the program runs to completion without
 stopping at any of them — which is what
 `crates/bpd_engine/tests/django.rs` pins
 
+## template partials
+
+`{% partialdef name %}...{% endpartialdef %}` is built into django from 6.0,
+and an htmx project is made of them: a page defines its rows and cards as
+partials, renders them inside itself with `{% partial name %}`, and a view
+answering an htmx request renders one alone by asking the loader for
+`"page.html#name"`
+
+a partial is **not** a template of its own. its nodes are parsed as part of
+the enclosing template, by the same `Parser`, with the same origin, and
+`{% partialdef %}` stores its body in the parse's `extra_data["partials"]` as a
+`PartialTemplate` — a small wrapper over that nodelist. `PartialTemplate` never
+goes through `Template.__init__`, and it does not need to: the enclosing
+template does, and that parse is what registers every line of the partial.
+even the htmx route parses the whole enclosing file — `Engine.get_template`
+splits off the `#name`, loads `page.html` and returns the partial from its
+`extra_data` — so a partial loaded alone, in a process that never rendered the
+page, binds the same way
+
+what a partial does change is **which nodes are rendered**. a partial's body is
+rendered from the partial, not from the tree it was parsed into:
+`{% partial name %}` and the loader both render the `PartialTemplate`'s
+nodelist directly, wherever the `{% partialdef %}` sits. so the walk that
+registers a template starts at every nodelist django renders it from — the
+template's own, and the body of each partial in `extra_data["partials"]`,
+read the way `Engine.get_template` reads it — and walks each once, as
+rendered. this matters under `{% extends %}`: a partial defined outside every
+block of an extending template is a definition django never renders, and a
+body it does
+
+the walk used to decide a partial's body by where its definition sits, and
+under `{% extends %}` that was wrong twice over. rendered whole, a breakpoint in
+the body moved onto the `{% partial %}` tag's line — a line nobody asked for,
+outside the partial. loaded alone as `"child.html#name"`, it was reported bound
+to that same line, and the program ran through without stopping. so the claim
+this page used to make — that partials "do not go through `Template.__init__`,
+so nothing registers them" — was wrong about the cause, and right only that
+something was broken
+
+measured against django 6.1, every route binds the line asked for and stops on
+it, and each is a test in `crates/bpd_engine/tests/django.rs`:
+
+| route                                                                        | test                                                                            |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `{% partialdef name inline %}`, rendered where it is defined                 | `a_breakpoint_in_an_inline_partial_stops_where_the_partial_is_defined`          |
+| `{% partial name %}` in the same template, once per render                   | `a_breakpoint_in_a_partial_stops_each_time_a_partial_tag_renders_it`            |
+| `"page.html#name"` alone, in a process that never rendered the page          | `a_breakpoint_in_a_partial_the_loader_hands_out_alone_stops_in_a_fresh_process` |
+| a partial outside every block of an extending template, by `{% partial %}`   | `a_partial_defined_outside_every_block_of_an_extending_template_is_rendered`    |
+| the same partial, as `"child.html#name"`                                     | `a_partial_of_an_extending_template_the_loader_hands_out_alone_stops`           |
+| `"page.html#name"` served from the cache, the breakpoint set after the parse | `a_breakpoint_set_after_django_parsed_the_template_binds_and_stops`             |
+
+the last is not about partials, and it is where the htmx route broke hardest —
+see [the two hooks](#the-two-hooks-are-not-armed-together). the fixtures assert,
+inside the debuggee, the two facts of django's that the binding of a partial rests
+on: that the loader hands out a `PartialTemplate` for `"file.html#name"`, and
+that its nodelist is the one the enclosing parse stored in
+`extra_data["partials"]`
+
+the stack is the chain django really has. under `{% partial %}` the partial's
+line sits over the `PartialNode` that rendered it, and above whatever rendered
+that; from the loader, the partial is the whole render and its line is the only
+template frame. an `inline` partial rendered where it is defined sits over its
+own `PartialDefNode`
+
+a breakpoint on the `{% partialdef %}` line itself binds to the definition, and
+the definition is a node of the page that django renders where it sits — to
+nothing, unless it is `inline`. so it stops when the enclosing template reaches
+the definition, not when the partial's body is rendered, which is the template
+analogue of a breakpoint on a python `def` line. a breakpoint meant for the
+partial belongs on a line of its body. under `{% extends %}` and outside every
+block the definition is never rendered at all, so a breakpoint there moves into
+the body, which is
+
 ## a node the parser did not build
 
 `Parser.extend_nodelist` is the only thing that gives a node an origin and a
@@ -193,10 +266,24 @@ template was parsed is this hook. waiting for a binding before arming it is
 waiting for something that can never happen, and the first version of this
 feature did exactly that and never bound anything
 
+the second version armed it while any breakpoint in the set was one a parse
+could answer, and that was not enough either. a template django parsed while no
+such breakpoint existed was never seen, and it was never going to be parsed
+again: django's cached loader keeps the `Template` it built and hands the same
+one back on every later `get_template`. so a breakpoint set in a server that was
+already serving the page — the ordinary way to debug one — was answered
+`NotLoaded`, saying django had not parsed a file it had, while the template
+rendered straight through it.
+`a_breakpoint_set_after_django_parsed_the_template_binds_and_stops` is that
+program, served from the cache, with the breakpoint set between two requests
+
 so they are armed on different conditions:
 
-- `Template.__init__` — while any breakpoint in the set is one a template parse
-    could answer. that is once per template django loads, for the whole process
+- `Template.__init__` — whenever django's template machinery is loaded,
+    whatever the breakpoint set holds. it is one call per template django builds,
+    which under the cached loader is once per file, and the tree is only walked
+    the first time a file is seen. this is the same arrangement as the hook on
+    asyncio's `create_task`, which is armed whenever asyncio is
 - `Node.render_annotated` — only while a breakpoint really is bound in a
     template. this is the expensive one, once per node rendered, and it is off
     the rest of the time
@@ -396,6 +483,20 @@ bpd launch manage.py runserver --noreload
     django's loaders, which parses the parent template — the debugger changing
     the program, which this feature refuses to do anywhere else. it is the
     template analogue of a breakpoint in a function nothing calls
+- **a partial nothing renders.** the body of a `{% partialdef %}` that no
+    `{% partial %}` names and no `"file.html#name"` loads is reported **bound**,
+    and it will not fire. whether a view will ever ask the loader for it is not
+    something any amount of reading the template answers — it is the same
+    analogue, a function nothing has called yet
+- **a template edited while the program runs.** bpd walks a file's tree the
+    first time django parses it and never again, so a parse of the edited file
+    — after the loaders are reset, which is what `runserver`'s autoreloader does
+    when a template changes — is not walked. measured: a breakpoint set on a
+    line of the edited file is bound against the first parse, to a line and a
+    node the file no longer holds, and the render runs through without
+    stopping. that is a breakpoint reported bound that will not fire, and it is
+    a known fault rather than a design: deciding which parse a breakpoint means
+    while an older `Template` may still be alive and rendering is not built
 - **jinja2 templates.** the same idea applies to a different node model and it
     is separate work rather than a variation of this one
 - **writing a template context variable.** `Request::SetVariable` against a
@@ -409,8 +510,6 @@ bpd launch manage.py runserver --noreload
 - **stepping in template terms.** a step from a template frame is a step in the
     python underneath it. stepping node to node is a different operation and is
     not built
-- **template partials** (`PartialTemplate`, django 6.1). they do not go through
-    `Template.__init__`, so nothing registers them, and nothing claims to
 - **template compilation errors.** those happen before anything is running, and
     are a linter's job
 
