@@ -596,18 +596,6 @@ pub enum Held {
     /// this object, read as a value is read
     Value {
         /// what it was
-        value: Value,
-    },
-    /// looking the key up raised
-    ///
-    /// a `str` key is compared natively against `str` keys, so this is a dict
-    /// that also holds a key of the program's own type whose hash collides
-    /// with it, and whose `__eq__` raised. the exception's type is all that is
-    /// kept: its message is its own code, and the lookup was made inside the
-    /// interpreter's mutation of the dict, where none of the program's code may
-    /// run on bpd's account
-    Unread {
-        /// the exception's type
-        kind: String,
+        value: Box<Value>,
     },
 }

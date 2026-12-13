@@ -199,8 +199,6 @@ struct Armed {
 enum Kept {
     Absent,
     Value(Py<PyAny>),
-    /// looking it up raised, and this is the exception's type
-    Unread(String),
 }
 
 /// one write, from the moment it was made until it is reported
@@ -417,7 +415,7 @@ fn write(
     for candidate in candidates {
         // the agent's own copy of the key, the same text as the one the
         // mutation names
-        let watched = candidate.key.bind(python).as_any();
+        let watched = candidate.key.bind(python);
         let (change, before, after) = match event {
             ADDED => (Change::Added, Kept::Absent, kept(new_value)),
             MODIFIED => {
@@ -435,7 +433,7 @@ fn write(
             DELETED => (Change::Deleted, lookup(python, dict, watched), Kept::Absent),
             CLEARED => match lookup(python, dict, watched) {
                 Kept::Absent => continue,
-                before => (Change::Cleared, before, Kept::Absent),
+                before @ Kept::Value(_) => (Change::Cleared, before, Kept::Absent),
             },
             CLONED => {
                 // cpython passes the dict being copied in the key's place,
@@ -445,7 +443,7 @@ fn write(
                 };
                 match lookup(python, source, watched) {
                     Kept::Absent => continue,
-                    after => (Change::Cloned, Kept::Absent, after),
+                    after @ Kept::Value(_) => (Change::Cloned, Kept::Absent, after),
                 }
             }
             other => unreachable!(
@@ -538,24 +536,51 @@ fn same_key(key: &Bound<'_, PyAny>, watched: &Bound<'_, PyString>) -> bool {
 /// what a dict holds for a key, as a write finds it
 ///
 /// the dict still holds the old value: a watcher is called before the
-/// mutation it reports. the lookup is cpython's own, which compares a `str`
-/// key against `str` keys natively — a key's `__eq__` runs only for a stored
-/// key of the program's own type whose hash collides with it, and if that
-/// raises, what is kept is the exception's type
-fn lookup(python: Python<'_>, dict: &Bound<'_, PyAny>, key: &Bound<'_, PyAny>) -> Kept {
-    let Ok(dict) = dict.cast::<PyDict>() else {
-        unreachable!("cpython only watches dicts, and only clones from one")
-    };
-    match dict.get_item(key) {
-        Ok(Some(value)) => Kept::Value(value.unbind()),
-        Ok(None) => Kept::Absent,
-        Err(error) => Kept::Unread(
-            error
-                .get_type(python)
-                .fully_qualified_name()
-                .map_or_else(|_| "an exception".to_string(), |name| name.to_string()),
-        ),
+/// mutation it reports. its entries are **walked**, and each key compared as
+/// [`same_key`] compares them, rather than the key being looked up: cpython's
+/// lookup compares against a stored key of the program's own type whose hash
+/// collides by calling that key's `__eq__`, which is the program's code run
+/// inside a mutation that is half made — code that can let the interpreter go,
+/// or write the very dict
+///
+/// the walk needs no lock of its own, and must not take one: the mutation holds
+/// the GIL, or on a free-threaded build the dict's critical section, which every
+/// path that writes a dict that exists takes, and a clone takes its source's as
+/// well. a critical section begun here on a mutex this thread already holds is
+/// skipped only when it is the topmost, and otherwise waits on it — which
+/// suspends the mutation's own
+#[expect(
+    unsafe_code,
+    reason = "`PyDict_Next` walks a dict's entries and runs nothing"
+)]
+fn lookup(python: Python<'_>, dict: &Bound<'_, PyAny>, key: &Bound<'_, PyString>) -> Kept {
+    assert!(
+        dict.cast::<PyDict>().is_ok(),
+        "cpython only watches dicts, and only clones from one"
+    );
+    let mut position: ffi::Py_ssize_t = 0;
+    let mut stored: *mut ffi::PyObject = std::ptr::null_mut();
+    let mut value: *mut ffi::PyObject = std::ptr::null_mut();
+    // SAFETY: `dict` is a live dict, guarded as above. `PyDict_Next` hands out
+    // borrowed references to its entries, which live while the dict is
+    // unchanged — and it does not change until this callback returns
+    while unsafe {
+        ffi::PyDict_Next(
+            dict.as_ptr(),
+            &raw mut position,
+            &raw mut stored,
+            &raw mut value,
+        )
+    } != 0
+    {
+        // SAFETY: both are borrowed references to a live entry, see above
+        let stored = unsafe { Bound::from_borrowed_ptr(python, stored) };
+        if same_key(&stored, key) {
+            // SAFETY: as above
+            return Kept::Value(unsafe { Bound::from_borrowed_ptr(python, value) }.unbind());
+        }
     }
+    Kept::Absent
 }
 
 fn kept(value: Option<&Bound<'_, PyAny>>) -> Kept {
@@ -779,10 +804,11 @@ fn reported(python: Python<'_>, seen: Seen) -> PyResult<Write> {
     let read = |kept: Kept| -> PyResult<bpd_core::Held> {
         Ok(match kept {
             Kept::Absent => bpd_core::Held::Absent,
-            Kept::Unread(kind) => bpd_core::Held::Unread { kind },
             Kept::Value(value) => bpd_core::Held::Value {
-                value: Reader::new(python, Detail::default())
-                    .read(value.bind(python), &seen.place.key)?,
+                value: Box::new(
+                    Reader::new(python, Detail::default())
+                        .read(value.bind(python), &seen.place.key)?,
+                ),
             },
         })
     };

@@ -116,7 +116,6 @@ fn written(debuggee: &mut Debuggee) -> (Stop, Vec<u32>, Vec<Write>, u32) {
 fn shown(held: &Held) -> String {
     match held {
         Held::Absent => "<absent>".to_string(),
-        Held::Unread { kind } => format!("<unread: {kind}>"),
         Held::Value { value } => match &value.content {
             Content::Int { text, .. } => text.clone(),
             Content::Str { text, .. } => format!("{text:?}"),
@@ -214,7 +213,12 @@ fn a_global_written_holds_the_thread_that_wrote_it_after_the_write() {
         let bpd_core::Evaluated::Value { value } = read else {
             panic!("reading `counter` raised: {read:?}")
         };
-        assert_eq!(shown(&Held::Value { value }), after);
+        assert_eq!(
+            shown(&Held::Value {
+                value: Box::new(value)
+            }),
+            after
+        );
     }
     exits(&mut debuggee);
 }
@@ -913,6 +917,105 @@ fn what_bpd_writes_for_a_client_is_not_a_write_of_the_programs() {
     assert_eq!(
         std::fs::read_to_string(fixture.directory().join("value")).expect("written"),
         "42"
+    );
+}
+
+/// two dicts, each holding a key of the program's own type that shares its hash
+/// with `"x"` and counts the calls of its `__eq__`, written the same way
+///
+/// cpython's lookup of `"x"` in such a dict compares against the colliding key,
+/// and that comparison is the program's `__eq__`. so a debugger that looked the
+/// key up from inside a mutation would run the program's code there — code
+/// that can let the interpreter go, or write the very dict whose own mutation
+/// is half made — and the count it leaves is the witness
+///
+/// the unwatched twin is the control, in the same process, because how often
+/// cpython itself compares depends on the probe sequence, and that depends on
+/// the hash of `"x"`, which is randomised per process: measured at 5, 6 and 10
+/// calls for the same writes under different `PYTHONHASHSEED`s, on every build
+const COLLIDING: &str = r#"
+import pathlib
+
+
+class Collider:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        self.calls.append(other)
+        return False
+
+
+def writes(mapping):
+    mapping["x"] = 1
+    mapping["x"] = 2
+    del mapping["x"]
+    mapping["x"] = 3
+    mapping.clear()
+
+
+unwatched, watched = [], []
+control = {Collider(unwatched): "theirs"}
+shared = {Collider(watched): "theirs"}
+control["x"] = 0
+shared["x"] = 0
+start = 1  # held here
+writes(control)
+writes(shared)
+pathlib.Path(__file__).with_name("calls").write_text(f"{len(unwatched)} {len(watched)}")
+"#;
+
+#[test]
+fn a_write_is_read_without_running_any_of_the_programs_code() {
+    let fixture = Fixture::new("colliding", COLLIDING);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let place = place(&mut debuggee, stop, expression("shared['x']"));
+    watch(&mut debuggee, DataBreakpoint::on(1, place.id));
+
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let (_, _, writes, _) = written(&mut debuggee);
+        seen.push((
+            writes[0].change,
+            shown(&writes[0].before),
+            shown(&writes[0].after),
+        ));
+    }
+    assert_eq!(
+        seen,
+        [
+            (Change::Modified, "0".into(), "1".into()),
+            (Change::Modified, "1".into(), "2".into()),
+            (Change::Deleted, "2".into(), "<absent>".into()),
+            (Change::Added, "<absent>".into(), "3".into()),
+            (Change::Cleared, "3".into(), "<absent>".into()),
+        ],
+        "each write, with what the key held before it, read past the colliding \
+         key rather than by asking it"
+    );
+    exits(&mut debuggee);
+
+    let counted = std::fs::read_to_string(fixture.directory().join("calls")).expect("written");
+    let (unwatched, watched) = counted
+        .split_once(' ')
+        .expect("the program writes both counts");
+    let unwatched: u32 = unwatched.parse().expect("a count");
+    assert!(
+        unwatched >= 4,
+        "every write but the clear looks `\"x\"` up past the colliding key, so \
+         the control has to have compared at least four times, or this test \
+         watches a dict whose key never collided: {counted}"
+    );
+    assert_eq!(
+        watched.parse::<u32>().expect("a count"),
+        unwatched,
+        "the program's `__eq__` was called more often on the watched dict than \
+         on its unwatched twin, so bpd ran the program's own code inside a \
+         mutation of the watched dict"
     );
 }
 

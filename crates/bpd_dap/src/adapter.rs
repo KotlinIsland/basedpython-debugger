@@ -5042,9 +5042,6 @@ fn said_of(write: &Written) -> String {
     let held = |held: &Kept| match held {
         Kept::Absent => "nothing".to_string(),
         Kept::Value { value } => summary(value),
-        Kept::Unread { kind } => {
-            format!("unread — looking the key up raised `{kind}`")
-        }
     };
     format!(
         "{} {} by `{}` at {}: {} before, {} after",
