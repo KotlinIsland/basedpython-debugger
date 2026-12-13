@@ -283,6 +283,15 @@ interpreter what it is before building an agent for it, because an agent filed
 under a tag it was not compiled against refuses at import on somebody else's
 machine, and that is the only moment both halves are in one place
 
+on macos it signs `bpd` with `crates/bpd/debugger.entitlements` before the
+layout is assembled, because macos gives a task port for a process bpd did not
+start only to a binary entitled to one, and cargo signs what it links ad hoc
+with nothing. then, on linux and macos, it starts a program on every interpreter
+and attaches to it through the installed `bpd` — given back running on 3.14 and
+newer, refused by name on 3.13. a binary that lost its entitlement on the way
+into the wheel fails there rather than on somebody's mac — see
+[attaching to a running program](attach.md#macos)
+
 ### what stops a wrong release
 
 | checked                                    | why                                                                                    |
@@ -292,6 +301,7 @@ machine, and that is the only moment both halves are in one place
 | every interpreter says what its tag claims | an agent under the wrong tag imports and reads the wrong offsets                       |
 | the layout verifies before it is a wheel   | the last moment anything can check the digests                                         |
 | the installed wheel debugs every tag       | a layout that assembles, verifies and cannot launch is the failure this all exists for |
+| the installed wheel attaches, or refuses   | a macos binary without its entitlement installs, launches, and cannot attach           |
 | there are five wheels, not four            | a platform silently missing from a release gets no wheel and pip falls back to nothing |
 | a person approves the `pypi` environment   | a version on pypi can be yanked and never replaced                                     |
 

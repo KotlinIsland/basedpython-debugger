@@ -85,6 +85,15 @@ done
 cargo build --locked --release --bin bpd
 cargo build --locked --release --bin bpd-release
 
+# macos gives a task port for another process — which attaching to a running
+# program needs — only to a binary signed with this entitlement, and cargo signs
+# what it links ad hoc with none. signed before it is assembled, so the digest
+# the layout's manifest records is the digest of what ships
+if [ "$(uname -s)" = Darwin ]; then
+    codesign --force --sign - --entitlements crates/bpd/debugger.entitlements \
+        target/release/bpd
+fi
+
 release=target/release/bpd-release$exe
 "$release" assemble --binary "target/release/bpd$exe" "${carried[@]}" --out "$layout"
 "$release" verify "$layout"
@@ -113,5 +122,68 @@ for pair in "$@"; do
     fi
     echo "$0: the installed wheel debugged ${pair%%=*}"
 done
+
+# and attaching, on the two platforms it is built for: a program the installed
+# wheel did not start, attached to and given back — on macos that is what proves
+# the binary that shipped carries its entitlement. an interpreter older than PEP
+# 768 is refused, by name
+case "$(uname -s)" in
+    Darwin | Linux)
+        marker=$(mktemp -d)
+        cat >"$marker/target.py" <<'TARGET'
+import ctypes, os, sys, time
+if sys.platform == "linux":
+    # PR_SET_PTRACER, PR_SET_PTRACER_ANY: yama lets a process that is not this
+    # one's ancestor in only when it is asked to
+    ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)
+print("ready", flush=True)
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.01)
+TARGET
+        for pair in "$@"; do
+            tag=${pair%%=*}
+            rm -f "$marker/go" "$marker/said"
+            "${pair#*=}" "$marker/target.py" "$marker/go" >"$marker/said" &
+            pid=$!
+            for _ in $(seq 600); do
+                grep -q ready "$marker/said" && break
+                sleep 0.05
+            done
+            if ! grep -q ready "$marker/said"; then
+                echo "$0: $tag did not start the program to attach to" >&2
+                exit 1
+            fi
+            case "$tag" in
+                3.13*)
+                    if refused=$("$bin/bpd$exe" attach "$pid" 2>&1); then
+                        echo "$0: the installed wheel attached to $tag, which has no PEP 768" >&2
+                        exit 1
+                    fi
+                    case "$refused" in
+                        *"needs 3.14 or newer"*) ;;
+                        *)
+                            echo "$0: attaching to $tag was refused without saying why: $refused" >&2
+                            exit 1
+                            ;;
+                    esac
+                    ;;
+                *)
+                    attached=$("$bin/bpd$exe" attach "$pid")
+                    case "$attached" in
+                        *"detached, and pid $pid is running"*) ;;
+                        *)
+                            echo "$0: the installed wheel could not attach to $tag: said \`$attached\`" >&2
+                            exit 1
+                            ;;
+                    esac
+                    ;;
+            esac
+            touch "$marker/go"
+            wait "$pid"
+            echo "$0: the installed wheel attached to $tag, or refused it by name"
+        done
+        rm -rf "$marker"
+        ;;
+esac
 
 ls -l "$dist"
