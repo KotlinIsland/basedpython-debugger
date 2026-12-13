@@ -20,7 +20,7 @@ best. they live in `crates/bpd/benches/workloads/`:
 | `calls`   | ten million python calls across three functions — the worst case for the global `PY_START`          |
 | `imports` | fifty-odd stdlib packages — thousands of code objects, each seen once                               |
 | `mixed`   | a log parsed with a regex, grouped, summarised, hashed — ordinary python, most of its time inside C |
-| `writes` | a dict written a million times — the worst case for a dict watcher, and the `watch` group's alone |
+| `writes`  | a dict written a million times — the worst case for a dict watcher, and the `watch` group's alone   |
 
 the first five are each run three ways — bare, under `bpd`, and under debugpy — and `lines` is
 run twice more under each debugger, once with a breakpoint that is hit fifty
@@ -196,13 +196,13 @@ this group asks for no debugpy and runs first
 it was measured on the busy machine, at a load average near 35, and as
 criterion's mean with its 95% interval rather than a median and a range:
 
-| row | ms |
-| --- | --- |
-| bare | 62.8 (55.5–71.3) |
-| `bpd`, held and released | 66.7 (56.5–83.9) |
-| a data breakpoint on a dict never written | 59.2 (57.4–61.1) |
-| a data breakpoint on a key of the written dict | 91.6 (83.5–102.4) |
-| a data breakpoint written fifty times | 155.0 (135.7–175.5) |
+| row                                            | ms                  |
+| ---------------------------------------------- | ------------------- |
+| bare                                           | 62.8 (55.5–71.3)    |
+| `bpd`, held and released                       | 66.7 (56.5–83.9)    |
+| a data breakpoint on a dict never written      | 59.2 (57.4–61.1)    |
+| a data breakpoint on a key of the written dict | 91.6 (83.5–102.4)   |
+| a data breakpoint written fifty times          | 155.0 (135.7–175.5) |
 
 a watch on a dict nobody writes is inside the control's interval; a mutation of
 a watched dict is about 25 ns; a write of the watched key, stop and resume over

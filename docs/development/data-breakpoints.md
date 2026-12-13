@@ -14,12 +14,12 @@ stored under a key of a dict, and what is refused is everything that is not
 both front ends reach the same two requests of the core, and the parity test
 holds them to it
 
-| | DAP | MCP |
-| --- | --- | --- |
-| name what to watch | `dataBreakpointInfo` | `data_breakpoint_info` |
-| set the whole set | `setDataBreakpoints` | `set_data_breakpoints` |
-| the stop | a `stopped` event with reason `data breakpoint` | the answer of the call that ran the program |
-| a place freed | a `breakpoint` event, `changed`, unverified | `rebound_data_breakpoints` on the next answer |
+|                    | DAP                                             | MCP                                           |
+| ------------------ | ----------------------------------------------- | --------------------------------------------- |
+| name what to watch | `dataBreakpointInfo`                            | `data_breakpoint_info`                        |
+| set the whole set  | `setDataBreakpoints`                            | `set_data_breakpoints`                        |
+| the stop           | a `stopped` event with reason `data breakpoint` | the answer of the call that ran the program   |
+| a place freed      | a `breakpoint` event, `changed`, unverified     | `rebound_data_breakpoints` on the next answer |
 
 a place is named in a frame of a **held** thread, either by an expression — a
 name, `value.attribute` or `mapping[key]`, everything before the last step
@@ -47,27 +47,27 @@ hit condition goes across typed, as `hits`
 
 ## what can be watched
 
-| target | watched as |
-| --- | --- |
+| target                                                                     | watched as                                                                                                  |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | a global, a module-level name, a class-body name, an `exec` namespace name | the key in the frame's namespace dict. a name not yet bound is watchable too, and binding it is an addition |
-| `o.x`, an ordinary instance | the key `x` of `o.__dict__` |
-| `C.x`, a class defined in python | the key `x` of the dict behind the class's mappingproxy |
-| `m.x`, a module | the key `x` of the module's dict |
-| `d["k"]`, a dict or a subclass of one | the key `k` of `d` |
+| `o.x`, an ordinary instance                                                | the key `x` of `o.__dict__`                                                                                 |
+| `C.x`, a class defined in python                                           | the key `x` of the dict behind the class's mappingproxy                                                     |
+| `m.x`, a module                                                            | the key `x` of the module's dict                                                                            |
+| `d["k"]`, a dict or a subclass of one                                      | the key `k` of `d`                                                                                          |
 
 and what is refused, each with a reason that names the thing in the way:
 
-| target | why |
-| --- | --- |
-| a function's local, cell or free variable | since PEP 667 a function's locals are slots of its frame rather than keys of a dict, and cpython can watch a dict and nothing else |
-| `o.x` where `x` is a property, a `__slots__` member or another data descriptor | a write calls the descriptor rather than storing under the name, so the key a watch would be on is never written |
-| `o.x` where `o` has no instance dict | there is no dict for the key to be in |
-| an attribute of a builtin type | the type is immutable, and nothing is ever stored in its dict |
-| an element of a list or a tuple | cpython has no list watchers |
-| a key that is not a `str` | matching a written key against it would run its `__eq__` inside the mutation |
-| a mapping that is not a dict, or a mappingproxy | only a dict can be watched |
-| an expression whose last step is a call, an operator, anything but a name, an attribute or a subscript | it names a value rather than somewhere a value is stored |
-| a step of a path that no longer leads anywhere | every thread but the held one keeps running, so what was shown may have changed since |
+| target                                                                                                 | why                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| a function's local, cell or free variable                                                              | since PEP 667 a function's locals are slots of its frame rather than keys of a dict, and cpython can watch a dict and nothing else |
+| `o.x` where `x` is a property, a `__slots__` member or another data descriptor                         | a write calls the descriptor rather than storing under the name, so the key a watch would be on is never written                   |
+| `o.x` where `o` has no instance dict                                                                   | there is no dict for the key to be in                                                                                              |
+| an attribute of a builtin type                                                                         | the type is immutable, and nothing is ever stored in its dict                                                                      |
+| an element of a list or a tuple                                                                        | cpython has no list watchers                                                                                                       |
+| a key that is not a `str`                                                                              | matching a written key against it would run its `__eq__` inside the mutation                                                       |
+| a mapping that is not a dict, or a mappingproxy                                                        | only a dict can be watched                                                                                                         |
+| an expression whose last step is a call, an operator, anything but a name, an attribute or a subscript | it names a value rather than somewhere a value is stored                                                                           |
+| a step of a path that no longer leads anywhere                                                         | every thread but the held one keeps running, so what was shown may have changed since                                              |
 
 **a read is refused.** `read` and `readWrite` in DAP, `read` and `read_write` in
 MCP, are answered with the breakpoint unbound and the reason: a dict watcher is
@@ -187,11 +187,11 @@ changes, and `sys.getsizeof` does not move, but `STORE_ATTR` on that one object
 stops specialising, because the specialised store guards on there being no
 dict. measured, per store:
 
-| build | before | after |
-| --- | --- | --- |
-| 3.13 | 9.5 ns | 28.4 ns |
-| 3.14 | 10.5 ns | 15.9 ns |
-| 3.15 | 8.6 ns | 15.2 ns |
+| build | before  | after   |
+| ----- | ------- | ------- |
+| 3.13  | 9.5 ns  | 28.4 ns |
+| 3.14  | 10.5 ns | 15.9 ns |
+| 3.15  | 8.6 ns  | 15.2 ns |
 | 3.14t | 10.7 ns | 25.0 ns |
 | 3.15t | 15.8 ns | 24.4 ns |
 
@@ -230,13 +230,13 @@ page and **not** idle — other builds ran throughout, at a load average near 35
 read each row against `held and released` beside it, which is the same session
 with nothing watched:
 
-| row | ms |
-| --- | --- |
-| bare | 62.8 (55.5–71.3) |
-| `bpd`, held and released | 66.7 (56.5–83.9) |
-| a data breakpoint on a dict the loop never writes | 59.2 (57.4–61.1) |
-| a data breakpoint on a key of the written dict, never written itself | 91.6 (83.5–102.4) |
-| a data breakpoint written fifty times | 155.0 (135.7–175.5) |
+| row                                                                  | ms                  |
+| -------------------------------------------------------------------- | ------------------- |
+| bare                                                                 | 62.8 (55.5–71.3)    |
+| `bpd`, held and released                                             | 66.7 (56.5–83.9)    |
+| a data breakpoint on a dict the loop never writes                    | 59.2 (57.4–61.1)    |
+| a data breakpoint on a key of the written dict, never written itself | 91.6 (83.5–102.4)   |
+| a data breakpoint written fifty times                                | 155.0 (135.7–175.5) |
 
 - **a watch costs a dict nobody writes nothing that can be seen.** the row is
     inside the control's interval, because cpython only calls a watcher for a
