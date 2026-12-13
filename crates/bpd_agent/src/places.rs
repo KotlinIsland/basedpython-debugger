@@ -596,11 +596,16 @@ fn subscript<'py>(container: &Bound<'py, PyAny>, key: &Bound<'py, PyAny>) -> PyR
 }
 
 /// a type's flags
-#[expect(unsafe_code, reason = "`tp_flags` is a field of the type object")]
+///
+/// through `PyType_GetFlags` rather than the field: a free-threaded build
+/// keeps `tp_flags` atomic, and the call is how both kinds of build read it
+#[expect(
+    unsafe_code,
+    reason = "`PyType_GetFlags` is the C call that reads them"
+)]
 fn flags(class: &Bound<'_, PyType>) -> std::ffi::c_ulong {
-    // SAFETY: `as_type_ptr` on a live `Bound<PyType>` is a valid type object,
-    // and its flags are a plain field read
-    unsafe { (*class.as_type_ptr()).tp_flags }
+    // SAFETY: `as_type_ptr` on a live `Bound<PyType>` is a valid type object
+    unsafe { ffi::PyType_GetFlags(class.as_type_ptr()) }
 }
 
 /// a class, as `PyType_GetFullyQualifiedName` writes it: qualified by its
