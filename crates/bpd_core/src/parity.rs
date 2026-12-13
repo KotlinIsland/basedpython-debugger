@@ -428,6 +428,9 @@ pub enum Told {
     /// the ui runtime wrote a trace record while a client watched — [`Reporting::recomposed`]
     Recomposed,
 
+    /// a watched place was written and no thread was held — [`Reporting::unheld`]
+    Unheld,
+
     /// a thread stopped — [`Running::Stopped`]
     Stopped,
 
@@ -446,13 +449,14 @@ pub enum Told {
 
 impl Told {
     /// every one of them, for a test that has to cover all of them
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Logged,
         Self::Pausing,
         Self::Spawned,
         Self::BlindSpot,
         Self::Attached,
         Self::Recomposed,
+        Self::Unheld,
         Self::Stopped,
         Self::Exited,
         Self::Finishing,
@@ -469,6 +473,7 @@ impl Told {
             Self::BlindSpot => "a way of starting a child this interpreter hides",
             Self::Attached => "a debugged fork joining as a session of its own",
             Self::Recomposed => "a trace record the ui runtime wrote while watched",
+            Self::Unheld => "a write of a watched place no thread was held for",
             Self::Stopped => "a thread stopping",
             Self::Exited => "the program exiting",
             Self::Finishing => "the program ending with threads still held",
@@ -488,7 +493,8 @@ impl Told {
             | Self::Spawned
             | Self::BlindSpot
             | Self::Attached
-            | Self::Recomposed => true,
+            | Self::Recomposed
+            | Self::Unheld => true,
             Self::Stopped | Self::Exited | Self::Finishing | Self::Ended | Self::StillRunning => {
                 false
             }
@@ -610,6 +616,9 @@ pub mod mark {
     /// turns up whichever way it is carried: in the record as data, and in the
     /// sentence the record renders to
     pub const RECOMPOSED: &str = "WhyDidThisRerender";
+
+    /// the key of the place the unheld write [`super::say`] makes wrote
+    pub const UNHELD: &str = "written_in_a_hook";
 }
 
 /// what a report is called, worked out by being handed one
@@ -658,6 +667,10 @@ impl Reporting for Naming {
         // front end with no data channel shows, and the name is in both
         self.heard
             .push((Told::Recomposed, recomposed.record.to_string()));
+    }
+
+    fn unheld(&mut self, unheld: crate::Unheld) {
+        self.heard.push((Told::Unheld, unheld.to_string()));
     }
 }
 
@@ -747,6 +760,23 @@ pub fn say(to: &mut dyn Reporting) {
     to.recomposed(Recomposed {
         record: recomposed(),
         dropped_before: 3,
+    });
+    to.unheld(crate::Unheld {
+        breakpoints: vec![1],
+        place: crate::watch::Place {
+            id: "place-1".to_string(),
+            key: mark::UNHELD.to_string(),
+            holder: crate::Holder::Module {
+                name: "__main__".to_string(),
+            },
+        },
+        change: Some(crate::Change::Modified),
+        thread: mark::RUNNING,
+        why: crate::Unholdable::InsideAHook {
+            file: "/tmp/fake.py".to_string(),
+            line: 7,
+            function: "hook".to_string(),
+        },
     });
 }
 
@@ -1188,6 +1218,16 @@ mod tests {
                 .expect("serde is derived")
                 .contains(mark::RECOMPOSED),
             "the mark has to survive the record being carried as data"
+        );
+
+        let (_, unheld) = naming
+            .heard
+            .iter()
+            .find(|(told, _)| *told == Told::Unheld)
+            .unwrap_or_else(|| unreachable!("`say` makes one report of every kind"));
+        assert!(
+            unheld.contains(mark::UNHELD),
+            "the unheld write said {unheld}"
         );
     }
 

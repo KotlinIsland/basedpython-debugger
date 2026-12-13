@@ -37,6 +37,7 @@ mod inplace;
 mod interpframe;
 mod libraries;
 mod linetable;
+mod muted;
 mod own_thread;
 mod pause;
 mod places;
@@ -127,7 +128,7 @@ const TOOL_NAME: &str = "bpd";
 mod bpd_agent {
     use super::{
         BUILT_FOR, DEBUGGER_TOOL_ID, arm, attach, frames, monitoring, run, running_version,
-        session, spawns,
+        session, spawns, watches,
     };
     #[cfg(unix)]
     use super::{children, forks};
@@ -212,6 +213,11 @@ mod bpd_agent {
             Ok(()) => Ok(()),
             Err(error) => Err(run::report_uncaught(python, error)),
         };
+
+        // what a data breakpoint's callback left is done now, while this thread
+        // can still run python: once the interpreter is finalizing no thread
+        // of the agent's own can attach to do it
+        watches::deliver(python);
 
         // the program is over on every path out of here, including the ones
         // that exit. anything still held has to be named before the interpreter
@@ -565,7 +571,7 @@ fn on_line<'py>(
     // ahead of `INSTRUCTION` for the instruction that starts a line, so this
     // is the first event of the thread's after the write
     if watches::landing_here() {
-        written_here(python)?;
+        written_here(python, watches::Frame::GoesOn)?;
     }
 
     // where the program went, before anything decides whether to stop. it is
@@ -720,7 +726,9 @@ fn on_line<'py>(
 /// the landing of every step whose frame returned. it is the most expensive
 /// event `sys.monitoring` has — every instruction of the code object, on every
 /// thread running it — and it is armed between a return and the single
-/// instruction that follows it, then taken off by the landing itself
+/// instruction that follows it, then taken off by the landing itself. a
+/// free-threaded build with a data breakpoint set has it armed for the whole
+/// program instead — see [`watches`]
 ///
 /// there is no breakpoint, pause or stopped world to consider here the way
 /// there is on a line: all three are decided at lines, and the line this lands
@@ -738,12 +746,13 @@ fn on_instruction<'py>(
     };
     let _ours = catches::ours();
     // the landing of a data breakpoint's write, which is armed the same way: on
-    // the writing frame's code, for its next instruction. an expression of
-    // bpd's running on this thread is not that frame going on
+    // the writing frame's code, for its next instruction — or everywhere, on a
+    // free-threaded build. an expression of bpd's running on this thread is not
+    // that frame going on
     if watches::landing_here() && !conditions::evaluating() {
         // held in an `INSTRUCTION` event, which cpython moves no frame from
         let _held = held::unmovable(bpd_core::HeldIn::Instruction);
-        written_here(python)?;
+        written_here(python, watches::Frame::GoesOn)?;
     }
     if !steps::armed_here() {
         return Ok(python.None().into_bound(python));
@@ -828,9 +837,12 @@ impl Disarmed {
 ///
 /// the thread is held the way a breakpoint holds it, so whatever else it had
 /// armed — a step being made over the line that wrote — is taken off first
-fn written_here(python: Python<'_>) -> PyResult<()> {
+fn written_here(python: Python<'_>, frame: watches::Frame) -> PyResult<()> {
     let thread = events::thread_ident(python)?;
-    if let Some(reason) = watches::reached(python, thread)? {
+    // what the writes kept is let go of when this goes, after the hold — see
+    // [`watches::Released`]
+    let (reason, _released) = watches::reached(python, thread, frame)?;
+    if let Some(reason) = reason {
         let taken_off = left_armed_here(python)?;
         session::stop_taking_off(python, taken_off, thread, reason)?;
     }
@@ -1161,7 +1173,7 @@ fn on_py_unwind<'py>(
     // runs another instruction is held as it is left, while it is still there
     // to be shown. first, because the write came before the exception did
     if watches::landing_here() {
-        written_here(python)?;
+        written_here(python, watches::Frame::Leaving)?;
     }
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Unwound)?;

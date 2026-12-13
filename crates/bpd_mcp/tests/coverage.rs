@@ -1190,6 +1190,8 @@ fn shown(said: Told, told: &Transcript) -> bool {
         // its own key, with the records whole under it. the fake's own ring
         // names its scope differently, so the mark can only be the pulled one
         Told::Recomposed => told.answered(&["\"recompositions\"", "\"records\"", mark::RECOMPOSED]),
+        // its own key, with the sentence and the write as data under it
+        Told::Unheld => told.answered(&["\"unheld_writes\"", "\"says\"", mark::UNHELD]),
         Told::Stopped => told.answered(&["\"outcome\":\"stopped\""]),
         // the code, the field, **and** the reason. the exit `ran` makes is one
         // whose output is still being written, and an agent handed the code

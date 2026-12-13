@@ -213,6 +213,14 @@ impl bpd_core::Reporting for Watching {
              sent {recomposed:?}"
         )
     }
+
+    /// a watched place was written and no thread was held
+    ///
+    /// `bpd launch` sets no data breakpoint, so nothing is watched and nothing
+    /// can be written unheld
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        unreachable!("`bpd launch` sets no data breakpoint, and the agent said: {unheld}")
+    }
 }
 
 impl Watching {

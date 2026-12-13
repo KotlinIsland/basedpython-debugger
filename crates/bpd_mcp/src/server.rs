@@ -105,6 +105,13 @@ const CHILDREN_KEPT: usize = 50;
 /// more often
 const RECOMPOSITIONS_KEPT: usize = 200;
 
+/// how many writes of a watched place that held no thread are kept between
+/// calls
+///
+/// a hook that writes a watched place in a loop says one per iteration, so
+/// there is no bound on these either. the first are kept and the rest counted
+const UNHELD_KEPT: usize = 200;
+
 /// serve one MCP client over `input` and `output`
 ///
 /// returns when the client hangs up. the debuggee never outlives it: a client
@@ -1401,6 +1408,9 @@ impl<'a> Server<'a> {
         if let Some(recomposed) = self.said.recompositions() {
             answer["recompositions"] = recomposed;
         }
+        if let Some(unheld) = self.said.unheld_writes() {
+            answer["unheld_writes"] = unheld;
+        }
         if !answer.is_object() {
             unreachable!("every tool answers with an object, and one answered with {answer}");
         }
@@ -1658,9 +1668,36 @@ struct Said {
     /// one is cured by asking more often, and the other by a client that
     /// reads the stream while the program runs
     recomposed_unsent: u64,
+    /// writes of a watched place that held no thread, since the last answer
+    unheld: Vec<bpd_core::Unheld>,
+    /// those that arrived after [`UNHELD_KEPT`] were held
+    unheld_dropped: usize,
 }
 
 impl Said {
+    /// the writes of a watched place that held no thread since the last answer
+    ///
+    /// its own key rather than part of the logs: an agent that found one under
+    /// `logged` would read it as a logpoint firing, and it is the opposite — a
+    /// data breakpoint that **could not** stop
+    fn unheld_writes(&mut self) -> Option<serde_json::Value> {
+        if self.unheld.is_empty() && self.unheld_dropped == 0 {
+            return None;
+        }
+        let writes: Vec<serde_json::Value> = self.unheld.iter().map(render::unheld).collect();
+        self.unheld.clear();
+        let dropped = std::mem::take(&mut self.unheld_dropped);
+        let mut rendered = serde_json::json!({ "writes": writes });
+        if dropped > 0 {
+            rendered["dropped"] = dropped.into();
+            rendered["says"] = format!(
+                "more than the {UNHELD_KEPT} writes bpd keeps between calls held no thread, so {dropped} later ones are gone. these are the first"
+            )
+            .into();
+        }
+        Some(rendered)
+    }
+
     /// the trace records the ui runtime wrote since the last answer, if any
     ///
     /// its own key rather than part of the logs, for the reason a child has
@@ -1853,6 +1890,17 @@ impl Reporting for Said {
             self.recomposed.push(recomposed.record);
         } else {
             self.recomposed_capped += 1;
+        }
+    }
+
+    /// a watched place was written and no thread was held for it
+    ///
+    /// bounded like the logs, for the reason they are, and counted
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        if self.unheld.len() < UNHELD_KEPT {
+            self.unheld.push(unheld);
+        } else {
+            self.unheld_dropped += 1;
         }
     }
 }

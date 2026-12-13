@@ -944,6 +944,17 @@ pub fn blind_to(blindspot: &bpd_core::Blindspot) -> serde_json::Value {
     })
 }
 
+/// one write of a watched place that held no thread
+///
+/// the sentence is what an agent reads, and the write beside it is what one
+/// acts on: which breakpoints, which place, and why
+pub fn unheld(unheld: &bpd_core::Unheld) -> serde_json::Value {
+    serde_json::json!({
+        "says": unheld.to_string(),
+        "write": unheld,
+    })
+}
+
 /// one logpoint record
 ///
 /// a catchpoint's names itself as one, with the event it caught, rather than

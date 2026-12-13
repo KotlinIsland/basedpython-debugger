@@ -67,6 +67,15 @@
 //! a forked child gets a queue and a thread of its own — [`abandon`], from
 //! [`crate::attach::detach`] — because the requests its parent had queued are
 //! its parent's
+//!
+//! ## it is also where a data breakpoint's work goes that its callback cannot do
+//!
+//! a dict watcher runs in the middle of a mutation, where nothing that could
+//! let the thread go is allowed — see [`crate::watches`]. what it leaves
+//! undone is queued here as one job, [`Job::Watches`], and this thread does it:
+//! it is already the thread that does work for a program with nothing held, it
+//! already stands down for a fork, and a second thread doing the same would be
+//! a second thread cpython counts at `os.fork()`
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, MutexGuard};
@@ -79,13 +88,26 @@ use crate::attach;
 use crate::cells::ForkCell;
 use crate::own_thread::{self, OwnThread};
 
+/// one thing for the thread to do
+enum Job {
+    /// answer a request about the process
+    Answer(FromEngine),
+    /// do what a data breakpoint's callback left for a thread of the agent's
+    /// own — see [`crate::watches::deliver`]
+    ///
+    /// one job however many writes left work, because the work is taken in
+    /// one go: a second one queued behind it would find nothing left to do
+    Watches,
+}
+
 /// what is waiting to be answered, and who is answering it
 ///
 /// **nothing under this lock needs the interpreter**, which is what makes it
-/// safe to take from a fork handler: a thread holding it always makes progress
+/// safe to take from a fork handler — and from a dict watcher, in the middle of
+/// a mutation: a thread holding it always makes progress
 struct Answering {
-    /// the requests waiting, oldest first
-    queue: VecDeque<FromEngine>,
+    /// the jobs waiting, oldest first
+    queue: VecDeque<Job>,
     /// a request has been taken off the queue and is being answered
     ///
     /// the answer needs the interpreter, so this is what [`stand_down`] reads
@@ -131,8 +153,29 @@ fn answering() -> MutexGuard<'static, Answering> {
 /// called from the connection's reader, which has no interpreter and must not
 /// wait for one
 pub(crate) fn answer(request: FromEngine) {
+    queue(Job::Answer(request));
+}
+
+/// have the thread do what the data breakpoints' callback left for it
+///
+/// called from a dict watcher, in the middle of a mutation: it takes a lock
+/// nothing that waits for the interpreter is done under, and at most starts a
+/// thread, and neither lets this one go
+pub(crate) fn deliver_watches() {
     let mut state = answering();
-    state.queue.push_back(request);
+    if state.queue.iter().any(|job| matches!(job, Job::Watches)) {
+        return;
+    }
+    push(&mut state, Job::Watches);
+}
+
+fn queue(job: Job) {
+    let mut state = answering();
+    push(&mut state, job);
+}
+
+fn push(state: &mut Answering, job: Job) {
+    state.queue.push_back(job);
     state.wake.notify_one();
     if state.running.is_some() {
         return;
@@ -143,7 +186,7 @@ pub(crate) fn answer(request: FromEngine) {
         // started inside the window is one cpython counts
         return;
     }
-    start(&mut state);
+    start(state);
 }
 
 /// put the answering thread on the process
@@ -167,10 +210,10 @@ fn start(state: &mut Answering) {
     }
 }
 
-/// answer requests for as long as this thread holds the queue
+/// do jobs for as long as this thread holds the queue
 fn answer_requests() {
     loop {
-        let request = {
+        let job = {
             let mut state = answering();
             loop {
                 if state.stopping {
@@ -178,16 +221,19 @@ fn answer_requests() {
                     // answered by the thread that comes after the fork
                     return;
                 }
-                if let Some(request) = state.queue.pop_front() {
+                if let Some(job) = state.queue.pop_front() {
                     state.in_flight = true;
-                    break request;
+                    break job;
                 }
                 let wake = Arc::clone(&state.wake);
                 state = wake.wait(state).expect(HELD_FOR);
             }
         };
 
-        answer_one(request);
+        match job {
+            Job::Answer(request) => answer_one(request),
+            Job::Watches => watches_one(),
+        }
 
         answering().in_flight = false;
     }
@@ -228,6 +274,21 @@ fn answer_one(request: FromEngine) {
             reason: Refusal::ProgramEnding { wanted },
         });
     }
+}
+
+/// do what the data breakpoints' callback left, attached
+///
+/// an interpreter that is finalizing is one whose program has ended, and what
+/// was left is left: there is no thread to arm a landing for and no client
+/// left to tell
+fn watches_one() {
+    // `None` is the interpreter going, and nothing is said about that here:
+    // the engine is about to see the connection close
+    let _finished = Python::try_attach(|python| {
+        // a thread of the agent's own, so what it writes is bpd's
+        let _bpds = crate::watches::bpds_own();
+        crate::watches::deliver(python);
+    });
 }
 
 /// take the answering thread off the process, because it is about to fork

@@ -52,11 +52,9 @@ pub(crate) fn place_of(
         Ok(found) => found,
         Err(reason) => return Ok(Watchable::Refused { reason }),
     };
-    Ok(match watches::watch(python, &dict, &key, holder) {
+    Ok(match watches::watch(python, &dict, &key, holder)? {
         Ok(place) => Watchable::Place { place },
-        Err(error) => Watchable::Refused {
-            reason: Unwatchable::NoWatcher { error },
-        },
+        Err(reason) => Watchable::Refused { reason },
     })
 }
 
@@ -406,22 +404,20 @@ fn step<'py>(
             }
             lost(format!("a `{}` has no items", kind_of(value)?))
         }
-        Hop::Key(index) | Hop::Value(index) => {
+        Hop::Key(index) => Ok(Err(Unwatchable::ThroughAKey { index: *index })),
+        Hop::Value(text) => {
             let Ok(mapping) = value.cast::<PyDict>() else {
                 return lost(format!("a `{}` has no entries", kind_of(value)?));
             };
-            let Some((key, held)) = entry(mapping, *index)? else {
-                return lost(format!(
-                    "a `{}` of {} entries has none at {index}",
+            match entry(mapping, text) {
+                Entry::Found { value: held, .. } => Ok(Ok(held)),
+                Entry::Absent => lost(format!(
+                    "a `{}` of {} entries has none under {text:?}",
                     kind_of(value)?,
                     mapping.len()
-                ));
-            };
-            Ok(Ok(if matches!(hop, Hop::Key(_)) {
-                key
-            } else {
-                held
-            }))
+                )),
+                Entry::Twice => lost(twice(value, text)?),
+            }
         }
     }
 }
@@ -446,16 +442,14 @@ fn last_step<'py>(container: &Bound<'py, PyAny>, hop: &Hop) -> PyResult<Found<'p
             kind: kind_of(container)?,
         })),
         Hop::Item(_) => nowhere(),
-        Hop::Key(index) | Hop::Value(index) => {
+        Hop::Key(_) => Ok(Err(Unwatchable::MappingKey)),
+        Hop::Value(text) => {
             let Ok(mapping) = container.cast::<PyDict>() else {
                 return nowhere();
             };
-            let Some((key, _)) = entry(mapping, *index)? else {
+            let Entry::Found { key, .. } = entry(mapping, text) else {
                 return nowhere();
             };
-            if matches!(hop, Hop::Key(_)) {
-                return Ok(Err(Unwatchable::MappingKey));
-            }
             subscript(container, &key)
         }
     }
@@ -476,17 +470,49 @@ fn items_of<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyList
 }
 
 /// a dict's nth entry, in its order
-fn entry<'py>(
-    mapping: &Bound<'py, PyDict>,
-    index: u32,
-) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-    let items = mapping.items();
-    let at = index as usize;
-    if at >= items.len() {
-        return Ok(None);
+fn entry<'py>(mapping: &Bound<'py, PyDict>, text: &str) -> Entry<'py> {
+    let mut found = Entry::Absent;
+    for (key, value) in mapping.iter() {
+        let Ok(key) = key.cast_into::<PyString>() else {
+            continue;
+        };
+        // a key with a lone surrogate has no utf-8, and so is no text a client
+        // could have sent
+        if key.to_cow().ok().as_deref() != Some(text) {
+            continue;
+        }
+        if matches!(found, Entry::Found { .. }) {
+            return Entry::Twice;
+        }
+        found = Entry::Found {
+            key: key.into_any(),
+            value,
+        };
     }
-    let pair = items.get_item(at)?;
-    Ok(Some((pair.get_item(0)?, pair.get_item(1)?)))
+    found
+}
+
+/// what a dict holds under a key's text
+enum Entry<'py> {
+    /// one entry, and the key it is under
+    Found {
+        key: Bound<'py, PyAny>,
+        value: Bound<'py, PyAny>,
+    },
+    /// no `str` key has the text
+    Absent,
+    /// two do: a `str` and a subclass of it that hashes differently can both
+    /// be keys of one dict, and the text does not say which was meant
+    Twice,
+}
+
+/// why a step by a key's text that two keys have is not taken
+fn twice(mapping: &Bound<'_, PyAny>, text: &str) -> PyResult<String> {
+    Ok(format!(
+        "a `{}` holds two entries under keys reading {text:?}, a `str` and a \
+         subclass of it that hashes differently, and the text does not say which",
+        kind_of(mapping)?
+    ))
 }
 
 /// where `value.name = …` stores
@@ -717,7 +743,7 @@ fn flags(class: &Bound<'_, PyType>) -> std::ffi::c_ulong {
 
 /// a class, as `PyType_GetFullyQualifiedName` writes it: qualified by its
 /// module unless that is `builtins` or `__main__`
-fn qualified(class: &Bound<'_, PyType>) -> PyResult<String> {
+pub(crate) fn qualified(class: &Bound<'_, PyType>) -> PyResult<String> {
     Ok(class.fully_qualified_name()?.to_string_lossy().into_owned())
 }
 

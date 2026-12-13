@@ -105,4 +105,8 @@ impl Reporting for Told {
     fn recomposed(&mut self, recomposed: bpd_core::recompose::Recomposed) {
         unreachable!("`bpd attach` watches no ui, and was sent {recomposed:?}")
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        unreachable!("`bpd attach` sets no data breakpoint, and the agent said: {unheld}")
+    }
 }

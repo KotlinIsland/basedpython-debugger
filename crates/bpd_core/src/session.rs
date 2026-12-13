@@ -1010,6 +1010,15 @@ pub trait Reporting {
     /// in the report as `dropped_before`, for the front end to carry beside
     /// its own count rather than instead of it
     fn recomposed(&mut self, recomposed: crate::recompose::Recomposed);
+
+    /// a watched place was written and no thread could be held for it
+    ///
+    /// a data breakpoint's normal output is a stop, so this is the message that
+    /// keeps the absence of one from reading as "the place was not written".
+    /// one per write, so a hook that writes a watched place in a loop says so
+    /// once per iteration — a front end with no event stream keeps a bounded
+    /// number between answers and counts the rest. see [`crate::Unheld`]
+    fn unheld(&mut self, unheld: crate::Unheld);
 }
 
 /// what a session answered a [`Request`] with

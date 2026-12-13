@@ -208,6 +208,11 @@ pub(crate) struct Global {
     pub(crate) py_throw: bool,
     /// how a generator or coroutine resumption is seen, which a step in enters
     pub(crate) py_resume: bool,
+    /// how a data breakpoint's write is landed on a free-threaded build, where
+    /// the frame that wrote cannot be armed in the callback that saw the write
+    ///
+    /// only ever on a free-threaded build — see [`crate::watches`]
+    pub(crate) instruction: bool,
     /// how a raise is seen, for the exception breakpoints
     ///
     /// `RAISE` cannot be a local event either
@@ -376,6 +381,7 @@ pub(crate) fn watch_globally(python: Python<'_>, wanted: Global) -> PyResult<()>
         (wanted.py_unwind, handles.py_unwind),
         (wanted.py_throw, handles.py_throw),
         (wanted.py_resume, handles.py_resume),
+        (wanted.instruction, handles.instruction),
         (wanted.raised, handles.raised),
     ] {
         if armed {

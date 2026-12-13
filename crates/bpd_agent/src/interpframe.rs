@@ -107,17 +107,57 @@ pub(crate) struct Layout {
     null_bits: usize,
 }
 
-/// the layout of this interpreter's frames, calibrated once
+/// the layout of this interpreter's frames, once calibrated
 ///
 /// `None` once a calibration has been attempted and did not match, so a build
 /// this does not understand costs one probe rather than one per request
+static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+
+/// the layout of this interpreter's frames, calibrated once
 fn layout(python: Python<'_>) -> PyResult<Option<Layout>> {
-    static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
     if let Some(found) = LAYOUT.get() {
         return Ok(*found);
     }
     let calibrated = calibrate(python)?;
     Ok(*LAYOUT.get_or_init(|| calibrated))
+}
+
+/// calibrate the layout now, and say whether this build matched it
+///
+/// what has to have happened before [`running`] is asked anything, because
+/// that is asked where nothing can be calibrated
+pub(crate) fn measure(python: Python<'_>) -> PyResult<bool> {
+    Ok(layout(python)?.is_some())
+}
+
+/// the interpreter's own data for a frame object, read with no lock taken and
+/// no python run
+///
+/// for a dict watcher, which is called in the middle of a mutation: cpython's
+/// accessors for a frame take the frame's critical section on a free-threaded
+/// 3.15, and one that has to wait for it lets the mutation's own go. the word
+/// read is the one the calibration found `f_frame` at, and the unstable api
+/// that reads the data back — `PyUnstable_InterpreterFrame_GetCode` and
+/// `_GetLine` — takes nothing
+///
+/// # panics
+///
+/// when the layout was never measured, or did not match: a place is only
+/// watched once [`measure`] said it did
+pub(crate) fn running(frame: *mut pyo3::ffi::PyObject) -> *mut pyo3::ffi::_PyInterpreterFrame {
+    let Some(Some(layout)) = LAYOUT.get() else {
+        unreachable!("a place is only watched once the frame layout was measured and matched")
+    };
+    // SAFETY: `frame` is a live frame object, and the calibration found
+    // `f_frame` inside every frame object's own size on this build. a running
+    // frame's object points at the data on the thread's stack for as long as
+    // it runs
+    let data = unsafe { frame.cast::<usize>().add(layout.f_frame).read() };
+    assert!(
+        data != 0 && data % size_of::<usize>() == 0,
+        "a running frame's `f_frame` is its data, which is never null and is word aligned"
+    );
+    data as *mut pyo3::ffi::_PyInterpreterFrame
 }
 
 /// unbind every local of `frame` that `keep` does not name

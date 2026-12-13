@@ -9,12 +9,12 @@ use std::ffi::OsString;
 
 use bpd_core::{
     Binding, Change, Content, DataBreakpoint, FrameId, Held, HitCondition, Holder, Hop, Running,
-    Scope, SourceBreakpoint, Stop, StopReason, Target, Unbound, Unwatchable, WatchAccess,
-    Watchable, Write,
+    Scope, SourceBreakpoint, Stop, StopReason, Target, Unbound, Unheld, Unholdable, Unwatchable,
+    WatchAccess, Watchable, Write,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
-use bpd_test::reporting::Unreported;
+use bpd_test::reporting::{Unhelds, Unreported};
 
 fn launch(program: &std::path::Path) -> Debuggee {
     let args: &[OsString] = &[];
@@ -621,8 +621,8 @@ fn what_cannot_be_watched_is_refused_with_what_stands_in_the_way() {
     );
 
     // down a path the way a variables view opens one: a key of a mapping is
-    // not somewhere anything is stored, and an entry whose key is not a `str`
-    // is not watched
+    // not somewhere anything is stored, a path through one goes by a position
+    // that moves, and a dict's value is reached by its key's text
     assert_eq!(
         refused(
             &mut debuggee,
@@ -642,12 +642,25 @@ fn what_cannot_be_watched_is_refused_with_what_stands_in_the_way() {
             Target::Variable {
                 scope: Scope::Global,
                 name: "table".to_string(),
-                path: vec![Hop::Value(0)],
+                path: vec![Hop::Key(0), Hop::Attribute("real".to_string())],
             },
         ),
-        Unwatchable::KeyNotStr {
-            kind: "int".to_string()
-        }
+        Unwatchable::ThroughAKey { index: 0 }
+    );
+    assert_eq!(
+        refused(
+            &mut debuggee,
+            stop,
+            Target::Variable {
+                scope: Scope::Global,
+                name: "table".to_string(),
+                path: vec![Hop::Value("one".to_string())],
+            },
+        )
+        .to_string(),
+        "`[\"one\"]` leads nowhere in the program as it is now: a `dict` of 2 \
+         entries has none under \"one\". every thread but the held one keeps \
+         running, so what was shown may have changed since"
     );
     let by_path = place(
         &mut debuggee,
@@ -655,7 +668,7 @@ fn what_cannot_be_watched_is_refused_with_what_stands_in_the_way() {
         Target::Variable {
             scope: Scope::Global,
             name: "table".to_string(),
-            path: vec![Hop::Value(1)],
+            path: vec![Hop::Value("name".to_string())],
         },
     );
     assert_eq!(by_path.key, "name");
@@ -1187,6 +1200,608 @@ fn the_interpreter_clearing_modules_as_it_finalizes_is_not_a_write() {
             DataBreakpoint::on(2, entry.id),
         ])
         .expect("the set was answered");
+    exits(&mut debuggee);
+}
+
+/// what an expression evaluates to in the frame a stop holds, as [`shown`]
+/// writes it
+fn evaluated(debuggee: &mut Debuggee, stop: u64, text: &str) -> String {
+    let read = debuggee
+        .evaluate(
+            FrameId { stop, depth: 0 },
+            text,
+            bpd_core::Detail::default(),
+        )
+        .expect("the evaluation was answered");
+    let bpd_core::Evaluated::Value { value } = read else {
+        panic!("reading `{text}` raised: {read:?}")
+    };
+    shown(&Held::Value {
+        value: Box::new(value),
+    })
+}
+
+/// run on to the end, collecting what was told about writes no thread was
+/// held for
+fn told_until_the_end(debuggee: &mut Debuggee) -> Vec<Unheld> {
+    let mut told = Unhelds::default();
+    match debuggee.run(&mut told).expect("the debuggee ran") {
+        Running::Exited { status, .. } => assert!(status.success(), "{status}"),
+        other => panic!("expected the program to finish, got {other:?}"),
+    }
+    told.writes
+}
+
+const NO_FRAME: &str = r#"
+import _thread
+import atexit
+import time
+
+d = {"x": 0}
+start = 1  # held here
+_thread.start_new_thread(d.__setitem__, ("x", 1))
+while d["x"] != 1:
+    time.sleep(0.01)
+atexit.register(d.__setitem__, "x", 2)
+"#;
+
+/// a write made with no python frame running is told, not dropped
+///
+/// a thread started on a builtin runs no python code, and nor does an
+/// `atexit` handler that is one: there is nothing to hold either in, and no
+/// frame comes after. the client is told unprompted, because a data breakpoint
+/// that said nothing about a write it saw would be one the client believes
+/// saw none
+#[test]
+fn a_write_with_no_python_frame_is_told_rather_than_dropped() {
+    let fixture = Fixture::new("noframe", NO_FRAME);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let main_thread = debuggee.held()[0].thread;
+    let place = place(&mut debuggee, stop, expression("d['x']"));
+    watch(&mut debuggee, DataBreakpoint::on(1, place.id.clone()));
+
+    let told = told_until_the_end(&mut debuggee);
+    assert_eq!(
+        told.len(),
+        2,
+        "the thread's write and the atexit one: {told:?}"
+    );
+    for unheld in &told {
+        assert_eq!(unheld.breakpoints, [1]);
+        assert_eq!(unheld.place, place);
+        assert_eq!(unheld.change, Some(Change::Modified));
+        assert_eq!(unheld.why, Unholdable::NoFrame, "{unheld}");
+    }
+    assert_ne!(
+        told[0].thread, main_thread,
+        "the first write is the started thread's"
+    );
+    assert_eq!(
+        told[1].thread, main_thread,
+        "the atexit write is the main thread's"
+    );
+}
+
+const IN_A_HOOK: &str = r#"
+import gc
+import sys
+import weakref
+
+
+class Thing:
+    pass
+
+
+d = {"x": None}
+refs = []
+
+
+def hook(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "work":
+        thing = Thing()
+        refs.append(weakref.ref(thing))
+        d["x"] = thing  # written inside a profile hook
+
+
+def work():
+    return 1
+
+
+start = 1  # held here
+sys.setprofile(hook)
+for _ in range(3):
+    work()
+sys.setprofile(None)
+d["x"] = None  # a plain write
+gc.collect()
+alive = sum(ref() is not None for ref in refs)
+done = 1  # after
+"#;
+
+/// a write inside a profile hook is told, and nothing it kept outlives it
+///
+/// cpython raises no monitoring event on a thread inside a profile or trace
+/// hook, so the frame that wrote is never seen again. a landing armed for it
+/// would wait for ever, holding what the key held — and the write would be
+/// one nobody was told of
+#[test]
+fn a_write_inside_a_profile_hook_is_told_and_keeps_nothing_alive() {
+    let fixture = Fixture::new("hook", IN_A_HOOK);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let place = place(&mut debuggee, stop, expression("d['x']"));
+    watch(&mut debuggee, DataBreakpoint::on(1, place.id.clone()));
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(
+            2,
+            fixture.path(),
+            line_of(IN_A_HOOK, "# after"),
+        )])
+        .expect("the breakpoint was answered");
+
+    let mut told = Unhelds::default();
+    let Running::Stopped { stop, .. } = debuggee.run(&mut told).expect("it ran") else {
+        panic!("expected the plain write to stop")
+    };
+    let StopReason::DataBreakpoint { writes, .. } = &stop.reason else {
+        panic!("expected the plain write to stop, got {:?}", stop.reason)
+    };
+    assert_eq!(writes[0].line, line_of(IN_A_HOOK, "# a plain write"));
+    assert_eq!(shown(&writes[0].after), "None");
+
+    assert_eq!(
+        told.writes.len(),
+        3,
+        "one for each call the hook saw: {:?}",
+        told.writes
+    );
+    for unheld in &told.writes {
+        assert_eq!(unheld.place, place);
+        assert_eq!(unheld.change, Some(Change::Modified));
+        let Unholdable::InsideAHook {
+            file,
+            line,
+            function,
+        } = &unheld.why
+        else {
+            panic!("expected a write inside a hook, got {unheld}")
+        };
+        assert_eq!(file, &fixture.path().display().to_string());
+        assert_eq!(*line, line_of(IN_A_HOOK, "# written inside a profile hook"));
+        assert_eq!(function, "hook");
+    }
+
+    let Running::Stopped { stop, .. } = debuggee.run(&mut Unreported).expect("it ran") else {
+        panic!("expected the breakpoint after the collection")
+    };
+    assert!(
+        matches!(stop.reason, StopReason::Breakpoint { .. }),
+        "{:?}",
+        stop.reason
+    );
+    assert_eq!(
+        evaluated(&mut debuggee, stop.stop, "alive"),
+        "0",
+        "what the hook wrote is not kept alive by bpd once the key holds \
+         something else"
+    );
+    exits(&mut debuggee);
+}
+
+const FINALISER: &str = r#"
+class Noisy:
+    def __del__(self):
+        d["x"] = 2  # written by a finaliser
+
+
+d = {"x": None}
+d["x"] = Noisy()
+start = 1  # held here
+d["x"] = 1  # the last reference goes
+after = 1
+"#;
+
+/// what a write replaced is let go of after its stop, and a finaliser that
+/// runs then is a write of the program's
+///
+/// the value a key held before a write can be the last reference to it. let
+/// go of while the stop is made, its `__del__` would change the place after
+/// the stop had said what the place holds — and its own write would be made
+/// inside a callback of bpd's, where no event is raised to hold it at
+#[test]
+fn a_finaliser_a_write_sets_off_runs_after_its_stop_and_is_held_as_a_write() {
+    let fixture = Fixture::new("finaliser", FINALISER);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let place = place(&mut debuggee, stop, expression("d['x']"));
+    watch(&mut debuggee, DataBreakpoint::on(1, place.id));
+
+    let (stop, _, writes, _) = written(&mut debuggee);
+    assert_eq!(
+        writes[0].line,
+        line_of(FINALISER, "# the last reference goes")
+    );
+    assert!(
+        shown(&writes[0].before).starts_with('<'),
+        "{:?}",
+        writes[0].before
+    );
+    assert_eq!(shown(&writes[0].after), "1");
+    assert_eq!(
+        evaluated(&mut debuggee, stop.stop, "d['x']"),
+        "1",
+        "the place holds what the stop says it does"
+    );
+
+    let (stop, _, writes, _) = written(&mut debuggee);
+    assert_eq!(
+        writes[0].line,
+        line_of(FINALISER, "# written by a finaliser")
+    );
+    assert_eq!(writes[0].function, "Noisy.__del__");
+    assert_eq!(
+        (shown(&writes[0].before), shown(&writes[0].after)),
+        ("1".to_string(), "2".to_string())
+    );
+    assert_eq!(
+        function_held_in(&mut debuggee, stop.stop),
+        "<module>",
+        "held in the frame the finaliser was set off from, which is going on"
+    );
+    assert_eq!(evaluated(&mut debuggee, stop.stop, "d['x']"), "2");
+    exits(&mut debuggee);
+}
+
+const COLLECTED: &str = r#"
+import gc
+
+
+def make():
+    d = {"x": 1}
+    d["self"] = d
+    return d
+
+
+d = make()
+start = 1  # held here
+del d
+gc.collect()
+after = 2  # after the collection
+"#;
+
+/// the collector clearing a dict nothing reaches is its death, not a write
+///
+/// cpython clears a dict in an unreachable cycle and then frees it, in one
+/// collection, from whatever frame the collection ran in. what happened to the
+/// place is that it is gone, and that is what is said
+#[test]
+fn a_dict_the_collector_clears_is_said_to_be_gone_rather_than_written() {
+    let fixture = Fixture::new("collected", COLLECTED);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let place = place(&mut debuggee, stop, expression("d['x']"));
+    watch(&mut debuggee, DataBreakpoint::on(3, place.id));
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(
+            4,
+            fixture.path(),
+            line_of(COLLECTED, "# after the collection"),
+        )])
+        .expect("the breakpoint was answered");
+
+    let Running::Stopped { stop, rebound } = debuggee.run(&mut Unreported).expect("it ran") else {
+        panic!("expected the breakpoint after the collection")
+    };
+    assert!(
+        matches!(stop.reason, StopReason::Breakpoint { .. }),
+        "the collector's clear is not a write: {:?}",
+        stop.reason
+    );
+    assert!(
+        rebound.iter().any(|one| one.id == 3
+            && matches!(
+                one.binding,
+                Binding::Unbound {
+                    reason: Unbound::PlaceFreed { .. }
+                }
+            )),
+        "{rebound:?}"
+    );
+    exits(&mut debuggee);
+}
+
+const KEYS: &str = r#"
+class Rehashed(str):
+    # equal in text to "x", and kept by a dict as another key
+    def __hash__(self):
+        return 12345
+
+    def __eq__(self, other):
+        return type(other) is Rehashed and str.__eq__(self, other)
+
+    __ne__ = object.__ne__
+
+
+class Plain(str):
+    pass
+
+
+class Claims:
+    # a key the program's own `__eq__` says is "x"
+    def __hash__(self):
+        return hash("x")
+
+    def __eq__(self, other):
+        return other == "x"
+
+
+v = object()
+d = {"x": 0}
+e = {Rehashed("x"): v, "x": 0}
+k = Rehashed("x")
+start = 1  # held here
+d[k] = 2  # adds another key
+d[k] = 3  # changes that key
+e["x"] = v  # a write of "x"
+d[Plain("x")] = 4  # a str subclass that hashes and compares as str
+d[Claims()] = 5  # the program's own __eq__ says this is "x"
+done = (d["x"], len(d))
+"#;
+
+/// a key is judged the dict's way, and never by running the program's code
+///
+/// a `str` that hashes and compares as `str` is the watched key exactly when
+/// its text is. one whose class hashes it with code of its own names another
+/// entry, and a dict that holds such a key alongside `"x"` is still read for
+/// `"x"`. a key whose class compares with code of its own may or may not be
+/// the place, and that is said rather than guessed
+#[test]
+fn a_key_is_judged_as_the_dict_judges_it_without_running_the_programs_code() {
+    let fixture = Fixture::new("keys", KEYS);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+
+    let Unwatchable::KeyComparedByProgram { kind } =
+        refused(&mut debuggee, stop, expression("d[k]"))
+    else {
+        panic!("a key whose class hashes it is refused")
+    };
+    assert!(kind.ends_with("Rehashed"), "{kind}");
+    let in_d = place(&mut debuggee, stop, expression("d['x']"));
+    assert_eq!(
+        place(&mut debuggee, stop, expression("d[Plain('x')]")),
+        in_d,
+        "a str subclass that hashes and compares as str names the same place"
+    );
+    let in_e = place(&mut debuggee, stop, expression("e['x']"));
+    debuggee
+        .set_data_breakpoints(vec![
+            DataBreakpoint::on(1, in_d.id.clone()),
+            DataBreakpoint::on(2, in_e.id),
+        ])
+        .expect("the set was answered");
+
+    let mut told = Unhelds::default();
+    let mut stops = Vec::new();
+    loop {
+        match debuggee.run(&mut told).expect("the debuggee ran") {
+            Running::Stopped { stop, .. } => {
+                let StopReason::DataBreakpoint {
+                    breakpoints,
+                    writes,
+                    ..
+                } = stop.reason
+                else {
+                    panic!("expected a data breakpoint, got {:?}", stop.reason)
+                };
+                stops.push((
+                    breakpoints,
+                    writes[0].line,
+                    shown(&writes[0].before),
+                    shown(&writes[0].after).starts_with('<'),
+                ));
+            }
+            Running::Exited { status, .. } => {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            other => panic!("expected a stop or the end, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        stops,
+        [
+            (
+                vec![2],
+                line_of(KEYS, "# a write of \"x\""),
+                "0".to_string(),
+                true
+            ),
+            (
+                vec![1],
+                line_of(KEYS, "# a str subclass that hashes"),
+                "0".to_string(),
+                false
+            ),
+        ],
+        "the two writes of `\"x\"`, and neither of the writes of the other key"
+    );
+    assert_eq!(told.writes.len(), 1, "{:?}", told.writes);
+    assert_eq!(told.writes[0].place, in_d);
+    assert_eq!(told.writes[0].change, None);
+    let Unholdable::KeyUnjudged { kind } = &told.writes[0].why else {
+        panic!("expected a key bpd could not judge, got {}", told.writes[0])
+    };
+    assert!(kind.ends_with("Claims"), "{kind}");
+}
+
+const LEAVING: &str = r#"
+d = {"x": 0}
+
+
+def gen():
+    d["x"] = 1  # in a generator, first
+    yield 1
+    d["x"] = 2  # in a generator, again
+    yield 2
+
+
+class Ctx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        d["x"] = 3  # in an exit
+        return False
+
+
+def raising():
+    d["x"] = 4  # then raises at once
+    raise ValueError
+
+
+def returns():
+    d["x"] = 5  # as its last statement
+
+
+async def coro():
+    d["x"] = 6  # in a coroutine
+
+
+start = 1  # held here
+list(gen())
+with Ctx():
+    pass
+try:
+    raising()
+except ValueError:
+    pass
+returns()
+try:
+    coro().send(None)
+except StopIteration:
+    pass
+"#;
+
+/// a write is held in the frame that made it, however that frame goes on
+///
+/// a generator that suspends, a function that returns or raises at once: on a
+/// build with the gil the landing is armed before the write's mutation ends,
+/// and on a free-threaded one it can be armed after its frame has gone on, so
+/// a return or a suspension that comes first is where it is held
+#[test]
+fn a_write_is_held_in_the_frame_that_made_it_however_that_frame_goes_on() {
+    let fixture = Fixture::new("leaving", LEAVING);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let place = place(&mut debuggee, stop, expression("d['x']"));
+    watch(&mut debuggee, DataBreakpoint::on(1, place.id));
+
+    for (function, marker, after) in [
+        ("gen", "# in a generator, first", "1"),
+        ("gen", "# in a generator, again", "2"),
+        ("Ctx.__exit__", "# in an exit", "3"),
+        ("raising", "# then raises at once", "4"),
+        ("returns", "# as its last statement", "5"),
+        ("coro", "# in a coroutine", "6"),
+    ] {
+        let (stop, _, writes, _) = written(&mut debuggee);
+        assert_eq!(writes[0].line, line_of(LEAVING, marker));
+        assert_eq!(writes[0].function, function);
+        assert_eq!(shown(&writes[0].after), after);
+        assert_eq!(function_held_in(&mut debuggee, stop.stop), function);
+    }
+    exits(&mut debuggee);
+}
+
+const RACE: &str = r#"
+import faulthandler
+import threading
+
+faulthandler.enable()
+
+N = 1500
+d = {"k": 0}
+d2 = {"k": 0}
+done = False
+
+
+def writer(target, delete):
+    for i in range(N):
+        value = object()
+        target["k"] = value
+        assert target["k"] is value, "a write was lost"
+        if delete:
+            del target["k"]
+            assert "k" not in target, "a deletion was lost"
+
+
+def churn(tag):
+    keys = [f"{tag}{i}" for i in range(200)]
+    while not done:
+        for key in keys:
+            d[key] = key
+        for key in keys:
+            assert d.get(key) is key, f"{key} holds {d.get(key)!r}"
+        for key in keys:
+            del d[key]
+
+
+def collect():
+    import gc
+
+    while not done:
+        gc.collect(0)
+
+
+start = 1  # held here
+writers = [
+    threading.Thread(target=writer, args=(d, True)),
+    threading.Thread(target=writer, args=(d2, False)),
+]
+others = [threading.Thread(target=churn, args=(tag,)) for tag in "abc"]
+others.append(threading.Thread(target=collect))
+for thread in others + writers:
+    thread.start()
+for thread in writers:
+    thread.join()
+done = True
+for thread in others:
+    thread.join()
+assert sorted(d) == [], sorted(d)
+"#;
+
+/// watched keys written while other threads churn the same dict, and nothing
+/// the watcher does lets a mutation go half made
+///
+/// on a free-threaded build the watcher runs inside the dict's critical
+/// section, and anything that detaches the thread there — stopping the world
+/// to arm a landing was the measured one — suspends it, so another thread
+/// writes the dict mid-mutation. the program checks every write it makes, and
+/// a crash, a lost write or a stray key fails it. every write lands, and a
+/// condition that is always false lets each go on
+#[test]
+fn watched_writes_racing_other_threads_on_one_dict_never_let_its_mutation_go() {
+    let fixture = Fixture::new("race", RACE);
+    let mut debuggee = launch(&fixture.path());
+    let stop = held_at(&mut debuggee, &fixture, "# held here");
+    let mut set = Vec::new();
+    for (id, text) in [(1, "d['k']"), (2, "d2['k']")] {
+        let place = place(&mut debuggee, stop, expression(text));
+        let mut breakpoint = DataBreakpoint::on(id, place.id);
+        breakpoint.condition = Some("False".to_string());
+        set.push(breakpoint);
+    }
+    let resolved = debuggee
+        .set_data_breakpoints(set)
+        .expect("the set was answered");
+    assert!(
+        resolved
+            .iter()
+            .all(|one| matches!(one.binding, Binding::Watching { .. })),
+        "{resolved:?}"
+    );
     exits(&mut debuggee);
 }
 

@@ -115,6 +115,7 @@ over_each_transport!(
     an_object_read_with_its_repr_still_opens_onto_its_attributes,
     a_module_namespace_spends_nothing_on_what_was_not_opened,
     a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote,
+    a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed,
 );
 
 /// the scenarios about a signal: a `SIGTERM` is a unix thing, and so is the
@@ -3519,6 +3520,121 @@ fn a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote(transpor
         "the program read what it wrote: {}",
         client.output()
     );
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+/// a dict of two objects, the first of which is written after the stop
+const ENTRIES: &str = r#"class Box:
+    def __init__(self):
+        self.x = 0
+
+
+boxes = {"first": Box(), "second": Box()}
+start = 1  # held here
+boxes["second"].x = 2  # writes the second
+boxes["first"].x = 1  # writes the first
+"#;
+
+fn a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed(transport: Transport) {
+    // measured before this: a view's path into a dict named its entries by
+    // position, so the reference the client opened on `first` reached
+    // `second` once `first` moved to the end — the breakpoint was set on an
+    // object the client never asked about, and held at the write it did not
+    // want
+    let fixture = Fixture::new("entries", ENTRIES);
+    let mut client = Client::start(transport);
+
+    client.request("initialize", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": fixture.path() },
+            "breakpoints": [ { "line": line_of(ENTRIES, "# held here") } ],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    let thread = stopped["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    let frame = stack["body"]["stackFrames"][0]["id"].clone();
+    let scopes = client.request("scopes", &serde_json::json!({ "frameId": frame }));
+    let local = scopes["body"]["scopes"][0]["variablesReference"].clone();
+    let read = client.request(
+        "variables",
+        &serde_json::json!({ "variablesReference": local }),
+    );
+    let boxes = client.request(
+        "variables",
+        &serde_json::json!({ "variablesReference": variable(&read, "boxes")["variablesReference"] }),
+    );
+    let first = variable(&boxes, "first")["variablesReference"].clone();
+
+    // the entry the client opened moves to the end, and the dict's first
+    // entry is now `second`
+    let moved = client.request(
+        "evaluate",
+        &serde_json::json!({
+            "expression": "boxes.__setitem__('first', boxes.pop('first'))",
+            "frameId": frame,
+            "context": "repl",
+        }),
+    );
+    assert_eq!(moved["success"], true, "{moved}");
+
+    let info = client.request(
+        "dataBreakpointInfo",
+        &serde_json::json!({ "variablesReference": first, "name": "x" }),
+    );
+    assert_eq!(info["success"], true, "{info}");
+    let address = client.request(
+        "evaluate",
+        &serde_json::json!({ "expression": "hex(id(boxes['first']))", "frameId": frame }),
+    );
+    // a `str` is shown quoted, with its length after it
+    let address = address["body"]["result"]
+        .as_str()
+        .and_then(|shown| shown.split('"').nth(1))
+        .unwrap_or_else(|| panic!("a `str` is shown in quotes: {address}"))
+        .to_string();
+    let described = info["body"]["description"]
+        .as_str()
+        .expect("a place is described");
+    assert!(
+        described.contains(&address),
+        "the place is `x` of the object the client opened, at {address}: {info}"
+    );
+
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({ "source": { "path": fixture.path() }, "breakpoints": [] }),
+    );
+    let set = client.request(
+        "setDataBreakpoints",
+        &serde_json::json!({ "breakpoints": [ { "dataId": info["body"]["dataId"] } ] }),
+    );
+    assert_eq!(set["body"]["breakpoints"][0]["verified"], true, "{set}");
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    let written = client.event("stopped");
+    assert_eq!(written["body"]["reason"], "data breakpoint", "{written}");
+    let said = written["body"]["description"]
+        .as_str()
+        .expect("a stop is described");
+    assert!(
+        said.contains("0 before, 1 after"),
+        "held for the write to the entry the client opened, which stores 1: {said}"
+    );
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
 }

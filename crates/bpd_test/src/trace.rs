@@ -221,4 +221,8 @@ impl Reporting for Trace {
             recomposed.record
         ))
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        self.refuse(&format!("a write held no thread: {unheld}"))
+    }
 }

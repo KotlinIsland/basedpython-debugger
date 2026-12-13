@@ -1133,6 +1133,10 @@ impl bpd_core::Reporting for Counted {
     fn recomposed(&mut self, recomposed: bpd_core::Recomposed) {
         panic!("this program has no ui runtime, and the agent sent {recomposed:?}")
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        panic!("no data breakpoint was set, and the agent said: {unheld}")
+    }
 }
 
 /// a program whose condition is the first thing to run another module

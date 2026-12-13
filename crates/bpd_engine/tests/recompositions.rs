@@ -1240,6 +1240,10 @@ impl Reporting for Forking {
         self.dropped += recomposed.dropped_before;
         self.records.push(recomposed.record);
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        panic!("no data breakpoint was set, and the agent said: {unheld}")
+    }
 }
 
 /// a program that forks while watched, whose child records before and after a

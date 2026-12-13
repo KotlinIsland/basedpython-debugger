@@ -698,4 +698,8 @@ impl bpd_core::Reporting for LogsAndChildren<'_> {
     fn recomposed(&mut self, recomposed: bpd_core::Recomposed) {
         self.logs.recomposed(recomposed);
     }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        self.logs.unheld(unheld);
+    }
 }
