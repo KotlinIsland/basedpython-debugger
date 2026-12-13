@@ -101,6 +101,8 @@ shape of what bpd can see from here
 | tool                               | what it is                                                           |
 | ---------------------------------- | -------------------------------------------------------------------- |
 | `launch`                           | start a program and hold it before its first statement               |
+| `attach`                           | debug a program that is already running, through PEP 768 — running   |
+| `detach`                           | give a program bpd attached to back, running                         |
 | `set_breakpoints`                  | replace the whole breakpoint set                                     |
 | `set_exception_breakpoints`        | stop where an exception is raised, or leaves the program             |
 | `continue_`                        | let every held thread go, and return the next stop                   |
@@ -548,8 +550,10 @@ what produces one is `debug_children` — off by default, and see
     a **step of `run_script`**, where the engine owns the whole composition
     including the removal — that reasoning, and what became of the failure mode,
     is [the debug script](scripts.md#run_to-lives-here-and-nowhere-else)
-- **attach**, which is PEP 768 and needs cpython 3.14. `launch` is the only way
-    in, and a tool that needs a program says so by name
+- **the output of a program bpd attached to.** `attach` and `detach` debug and
+    give back a program that is already running — see
+    [attaching to a running program](attach.md) — and that program's streams
+    are where they were before bpd arrived, so no answer carries what it printed
 - **a subscription for a program that stops on its own.** `wait` touches the
     program in no way and returns whatever it did, so an agent that wants to hear
     about a background stop asks for one. what is not answered is the agent that is

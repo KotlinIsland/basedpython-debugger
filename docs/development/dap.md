@@ -387,8 +387,9 @@ fork debugged too. two fields are bpd's own, because DAP has none for either:
 the client connects to that endpoint with that header and sends `attach` with
 that `bpdSession`. it is **not** PEP 768 attaching and nothing is injected into
 anything: the process is already there and already held, and what the second
-connection takes up is a session the engine already holds. an `attach` that does
-not name `bpdSession` is still refused with the PEP 768 reason
+connection takes up is a session the engine already holds. an `attach` naming
+`processId` is the other one — below — and one naming both, or neither, is
+refused naming the two
 
 ### `console`
 
@@ -985,8 +986,21 @@ not advertised, and why:
 | `supportsTerminateRequest`                                                                                                      | there is no *graceful* end. `disconnect` ends the debuggee, and a second request that did the same thing under a name promising more would be a promise nothing keeps    |
 | `supportsSetExpression`, `supportsFunctionBreakpoints`, `supportsDataBreakpoints`, `supportsStepBack`, `supportsRestartRequest` | no capability behind them exists                                                                                                                                         |
 
-`attach` is refused by name: attaching is PEP 768, it needs cpython 3.14, and
-`bpd` refuses rather than injecting by another route
+`attach` naming `processId` attaches to a python program that is already
+running, through PEP 768 — [attaching to a running program](attach.md). the
+session begins with the program running and nothing held, so no entry stop
+follows the `configurationDone`. the program runs while the client configures
+it, so a breakpoint set then can be hit before the client has finished, and that
+stop is announced when it does — a thread held at a breakpoint the editor was
+never told of would be a program shown running that is not. every field that says how to **start** a
+program is refused rather than ignored: `program`, `args`, `launcher`, `python`,
+`console`, `inheritStdin`, `noDebug` and `stopOnEntry`. a `disconnect` gives the
+program back running unless it says `terminateDebuggee: true`, which is the
+spec's default for a session begun with `attach`; bpd cannot end a program it
+did not start, says so on the console, and gives it back all the same. the
+program's output is not bpd's to forward — it was not started with bpd's pipes
+— so no `output` event carries it. a `launch` that names no `program` is
+refused, pointing at `processId`
 
 a client that asks for 0-based lines or columns, or for sources as URIs, is
 refused too. bpd reports the line numbers cpython reports, and renumbering them
@@ -1422,7 +1436,8 @@ session — a connection with something to say is answered the moment it says it
 
 ## what is not built
 
-- **`attach`**, which is PEP 768 and needs 3.14
+- **an `attach` to a program whose interpreter bpd carries no agent for** —
+    see [attaching](attach.md#what-is-not-built)
 - **variable paging**. `start`, `count` and `filter` are refused rather than
     ignored: a value is read with a stated bound on how many children come back,
     and the answer says when the bound bit

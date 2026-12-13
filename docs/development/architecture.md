@@ -324,26 +324,29 @@ being one implementation
 
 ## attaching
 
-**this is design, not description. there is no `bpd attach` command**, and this
-section says what it will be rather than what it does — the whole of it is M8 in
-`ROADMAP.md`. `bpd doctor` reports whether an interpreter carries the api, which
-is a fact about the interpreter and not an offer
-
 attaching to a running process is PEP 768. cpython 3.14 exposes
 `sys.remote_exec(pid, script)`, and documents the underlying [attachment protocol](https://docs.python.org/3.14/howto/remote_debugging.html) — read the
 target's debug offsets, write a script path into its control section, set the
 pending flag, and the interpreter picks it up at its next safe point
 
-it will implement that protocol directly in rust rather than shelling out to
-`sys.remote_exec`. the python level API requires the *calling* interpreter to
-match the target's major and minor version, which would mean shipping or
-locating a matching python just to start a debug session. the wire protocol has
-no such requirement
+`bpd_engine::attach` implements that protocol directly in rust rather than
+shelling out to `sys.remote_exec`. the python level API requires the *calling*
+interpreter to match the target's major and minor version, which would mean
+shipping or locating a matching python just to start a debug session. the wire
+protocol has no such requirement, so bpd needs no python of its own
 
-on 3.13 it will refuse. there is no ptrace fallback, no `gdb` injection, no
-signal handler trick, and there will not be. those techniques work until they
-corrupt a process, and a debugger that can corrupt the program it is measuring
-is not a debugger
+on 3.13 it refuses. there is no ptrace fallback, no `gdb` injection, no signal
+handler trick, and there will not be. those techniques work until they corrupt
+a process, and a debugger that can corrupt the program it is measuring is not a
+debugger
+
+what the script loads is the same agent a launch starts with, and from then on
+the session is the same: the engine, both front ends and the agent do not know
+which way a session began, except that a program bpd attached to is given back
+rather than ended. it arrives running, with nothing held, and a breakpoint in
+code the program loaded before bpd arrived is bound against the file as the
+import system compiles it, only where every live code object of the file
+equals what that compile produced
 
 on macos PEP 768 needs a task port, and the kernel gives one only to a caller
 entitled to it: an unentitled `sys.remote_exec` is refused, even by the
@@ -352,6 +355,9 @@ target's own parent, and a caller ad-hoc signed with
 against a process that was not its child. so a `bpd` that attaches on macos
 carries that entitlement in its own signature, and one that does not refuses,
 naming it
+
+the whole of it — what it needs, how it gets in, what it gives back and every
+refusal — is [attaching to a running program](attach.md)
 
 ## threads and free-threading
 

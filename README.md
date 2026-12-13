@@ -53,12 +53,13 @@ this is still a checkout. see
 is, [ROADMAP.md](ROADMAP.md) for what is being built and in what order, and
 `docs/development/` for the design
 
-what exists today — five subcommands:
+what exists today — six subcommands:
 
 ```sh
 cargo run --bin bpd -- doctor
 cargo run --bin bpd -- launch --python python3.14 script.py
 cargo run --bin bpd -- launch --debug-children manage.py runserver
+cargo run --bin bpd -- attach 4242
 cargo run --bin bpd -- dap
 cargo run --bin bpd -- mcp
 cargo run --bin bpd -- cache
@@ -69,7 +70,11 @@ it cannot. `launch` runs a program with the agent attached, holds it before its
 first statement, and lets it go — producing a run indistinguishable from a bare
 one, which is checked rather than claimed. `--debug-children` makes each child a
 session of its own, held before it runs anything, which is what a `runserver`
-needs. `cache` says what the two staging caches are holding and clears them when
+needs. `attach` debugs a python 3.14 program that is already running, through
+PEP 768 and nothing else, and gives it back running — on macos the binary has to
+be signed for it, which a release is and
+[attaching to a running program](docs/development/attach.md) says how to do for
+a build from source. `cache` says what the two staging caches are holding and clears them when
 asked — nothing prunes either on its own, and
 [the staging caches](docs/development/caches.md) says why
 

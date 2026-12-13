@@ -16,10 +16,11 @@ event model rather than as a compatibility exercise, and that is only true if it
 is being run against before it ships. `3.13t` is the one absence, and it is
 pyo3's rather than a decision — see below
 
-the attach row is the floor a **future** feature will have, not one bpd offers:
-there is no `bpd attach` command, and `bpd doctor` reports PEP 768 as a property
-of the interpreter rather than as something it can do for you. it is M8 on the
-roadmap
+the attach row is the floor of `bpd attach`: a program on 3.13 is refused naming
+its version and the minimum, and debugged by launching it under bpd instead.
+`bpd doctor` reports PEP 768 as a property of the interpreter, and says
+attaching is available only when the interpreter has it and this bpd can attach
+on this machine — see [attaching to a running program](attach.md)
 
 there is no compatibility layer, no capability fallback ladder, and no branch
 anywhere in the tree that keeps an older interpreter partly working. an

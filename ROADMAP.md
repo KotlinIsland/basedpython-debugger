@@ -686,7 +686,7 @@ unreachable without the undocumented rewrite this design rules out; and windows,
 where `debugChildren` is refused because there is no `fork` for the other half of
 it
 
-### M8 — attach
+### M8 — attach · done
 
 PEP 768, implemented as the wire protocol in rust rather than through
 `sys.remote_exec`, so **no local interpreter is needed at all**. 3.14 or newer,
@@ -739,6 +739,42 @@ same present-tense claim was in
 [architecture](docs/development/architecture.md#attaching), which described this
 protocol as implemented, and in
 [python support](docs/development/python-support.md); both now say it is design
+
+**built.** `bpd attach <pid>`, `attach` with `processId` in DAP and the
+`attach` and `detach` tools in MCP, through one engine entry point and with
+`Facet::AttachToRunning` in the parity table. the program arrives **running**
+and nothing is held, and is given back running — on a `disconnect`, a `detach`,
+or bpd going away. a breakpoint in code the program loaded before bpd arrived is
+bound against the file as the import system compiles it, and only where every
+live code object of the file equals that compile, measured equal on 3.14, 3.14t
+and 3.15; a line held only by a module or class body that already ran is refused
+as having run before bpd attached, and an edited file is refused naming the
+function that disagrees. every agent carries the tag it was built for, and an
+attach loads only the one stamped with the target's
+
+the hardened case is measured now, on a copy of uv's 3.14 re-signed with the
+hardened runtime and without `get-task-allow`: refused, entitled or not, and the
+refusal says so from the target's code signing flags. the python.org build
+itself was not installed, and a user outside `_developer` is still not
+measured. linux was measured in docker without yama; the CI runners have it, and
+the tests exercise it there. windows is refused as not built
+
+**the first DAP disconnect with a thread held found a bug no other test could
+have.** the give back freed `sys.monitoring`'s tool id while the thread it had
+just let go was still on its way out of the callback, and putting the
+instrumentation back raised `ValueError: tool 0 is not in use` into the program
+at the line it was on. a give back now waits for every thread inside a callback
+to leave it, and a callback that begins after it has started returns at once.
+`an_editor_attaches_to_a_running_program_stops_in_it_and_disconnecting_gives_it_back`
+holds it. the same test then failed one run in seven: a program that runs while
+the client configures it can hit a breakpoint on the way to the answer that set
+it, and the adapter announced nothing before `configurationDone` and nothing
+already held after it. an attached session now announces what is held when it
+begins, and `crates/bpd_dap/tests/attached.rs` makes that interleaving the only
+one
+
+what it all is, and every refusal, is
+[attaching to a running program](docs/development/attach.md)
 
 ### M9 — reset stack frame to here · done
 

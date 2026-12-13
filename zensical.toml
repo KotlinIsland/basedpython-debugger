@@ -60,6 +60,7 @@ basedpythondebugger = "index.md"
 development = [
     "development/architecture.md",
     "development/launching.md",
+    "development/attach.md",
     "development/caches.md",
     "development/async-stacks.md",
     "development/breakpoints.md",
