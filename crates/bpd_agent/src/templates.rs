@@ -21,13 +21,13 @@
 //! observes what django loads on its own, and a breakpoint in a template django
 //! has not parsed is unbound with that as the reason until it does
 //!
-//! they are **not** armed on the same condition, and assuming they were is how
-//! the first version of this bound nothing at all. `Template.__init__` is armed
-//! while any breakpoint is one a template parse could answer — waiting for a
-//! template breakpoint to bind before arming the only thing that can make one
-//! bind is waiting forever. `Node.render_annotated` is the expensive one, once
-//! per node rendered, and it is armed only while a breakpoint really is bound
-//! in a template
+//! they are **not** armed on the same condition. `Template.__init__` is armed
+//! for as long as django's template machinery is loaded, whatever the
+//! breakpoint set holds: a parse bpd did not see is one it never sees again,
+//! because django's cached loader keeps the template it built and does not
+//! parse that file a second time. `Node.render_annotated` is the expensive
+//! one, once per node rendered, and it is armed only while a breakpoint really
+//! is bound in a template
 //!
 //! ## what django will never render
 //!
@@ -149,18 +149,6 @@ struct State {
     /// the event path's first question, and the one that rejects almost every
     /// node for the cost of one integer comparison
     lines: BTreeSet<u32>,
-    /// whether any breakpoint in the set could be answered by a template parse
-    ///
-    /// the two hooks are not armed together, and this is why. a template
-    /// breakpoint cannot be *bound* until django has parsed the template, and
-    /// the only way bpd learns that is the `Template.__init__` hook — so waiting
-    /// for a binding before arming it is waiting for something that can never
-    /// happen. it is armed while any breakpoint is one a parse could answer,
-    /// which is one call per template django loads
-    ///
-    /// the `Node.render_annotated` hook is the expensive one — once per node
-    /// rendered — and it stays off until a breakpoint really is bound
-    watching_parses: bool,
 }
 
 static STATE: RwLock<State> = RwLock::new(State {
@@ -170,7 +158,6 @@ static STATE: RwLock<State> = RwLock::new(State {
     by_name: BTreeMap::new(),
     armed: BTreeMap::new(),
     lines: BTreeSet::new(),
-    watching_parses: false,
 });
 
 fn read() -> std::sync::RwLockReadGuard<'static, State> {
@@ -282,6 +269,18 @@ pub(crate) fn hook_codes(python: Python<'_>) -> Vec<Py<PyAny>> {
 /// half of what the interpreter is told about it, for the reason
 /// [`crate::breakpoints::local`] is half: `set_local_events` replaces a code
 /// object's whole mask
+///
+/// `Template.__init__` is watched whenever the hooks are resolved, with no
+/// breakpoint asking. it was once watched only while a breakpoint was one a
+/// parse could answer, and a template django parsed before such a
+/// breakpoint existed was never seen: the cached loader hands the same
+/// `Template` back on every later `get_template` and never builds it again, so
+/// the breakpoint stayed `NotLoaded` — saying django had not parsed a file it
+/// had — while the template rendered under it. it is one call per template
+/// django builds, which under the cached loader is once per file, and the walk
+/// itself is only made the first time a file is seen.
+/// `a_breakpoint_set_after_django_parsed_the_template_binds_and_stops` is that
+/// program
 pub(crate) fn local(address: usize) -> events::Local {
     let state = read();
     let Some(hooks) = &state.hooks else {
@@ -291,7 +290,7 @@ pub(crate) fn local(address: usize) -> events::Local {
     events::Local {
         line: false,
         instruction: false,
-        py_return: state.watching_parses && hooks.init.as_ptr() as usize == address,
+        py_return: hooks.init.as_ptr() as usize == address,
         py_start: !state.armed.is_empty() && hooks.render.as_ptr() as usize == address,
     }
 }
@@ -333,6 +332,11 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
     let Ok(name) = name.extract::<String>() else {
         return Ok(None);
     };
+    // a file seen once is not walked again, and not `stat`ed again either:
+    // this runs for every template django builds, not only the first
+    if read().by_name.contains_key(&name) {
+        return Ok(None);
+    }
 
     // a template compiled from a string carries `<unknown source>`, which is
     // not a file and never resolves. it is left out for the reason a code
@@ -613,17 +617,12 @@ pub(crate) fn resolve(
     }
 }
 
-/// replace what the template hooks watch for
-///
-/// `watching_parses` is whether any breakpoint in the set is one a template
-/// parse could answer — see [`State::watching_parses`] for why that is a
-/// different question from whether one is bound
-pub(crate) fn rearm(armed: BTreeMap<(FileId, u32), Vec<Arc<Plan>>>, watching_parses: bool) {
+/// replace what the template breakpoints are bound to
+pub(crate) fn rearm(armed: BTreeMap<(FileId, u32), Vec<Arc<Plan>>>) {
     let lines = armed.keys().map(|(_, line)| *line).collect();
     let mut state = write();
     state.armed = armed;
     state.lines = lines;
-    state.watching_parses = watching_parses;
 }
 
 /// where a node about to render is, and what the breakpoints there do

@@ -1431,3 +1431,78 @@ fn a_partial_of_an_extending_template_the_loader_hands_out_alone_stops() {
     assert_eq!(marks(&fixture), "after");
     assert_eq!(rendered(&fixture), "\n  titled\n");
 }
+
+/// a program that renders the htmx partial, pauses, and renders it again
+///
+/// the shape of a server that is already up: the first request parsed
+/// `page.html` and the cached loader kept it, the breakpoint is set while the
+/// program is held between requests, and the second request is served from the
+/// cache without django parsing anything
+const SERVED_TWICE: &str = r#"
+
+def between_requests():
+    held = True
+    return held
+
+
+def main():
+    get_template("page.html#row").render({"item": "first"})
+    between_requests()
+    template = get_template("page.html#row")
+    MARKS.write_text("before")
+    template.render({"item": "second"})
+    MARKS.write_text("after")
+
+
+main()
+"#;
+
+#[test]
+fn a_breakpoint_set_after_django_parsed_the_template_binds_and_stops() {
+    // the parse hook used to be armed only while some breakpoint was one a
+    // parse could answer. nothing was, when `page.html` was parsed here, so
+    // the template breakpoint set later was answered `NotLoaded` — saying
+    // django had not parsed a file it had — and the second render, from the
+    // cache, ran straight through it
+    let source = format!("{}{SERVED_TWICE}", bpd_test::django::preamble(true));
+    let fixture = Fixture::new("app", &source);
+    fixture.beside("templates/base.html", BASE);
+    fixture.beside("templates/page.html", PAGE);
+    let page = template(&fixture, "page.html");
+    let held = SourceBreakpoint::at(1, fixture.path(), line_of(&source, "held = True"));
+    let at = line_of(PAGE, "{{ item }}");
+    let mut debuggee = launch(&fixture);
+
+    // only python is asked for, so no template breakpoint exists while django
+    // parses `page.html`
+    debuggee
+        .set_breakpoints(vec![held.clone()])
+        .expect("the breakpoint request was answered");
+    let (reason, _) = run_to_stop(&mut debuggee);
+    assert!(
+        matches!(&reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "expected the stop between the two requests, got {reason:?}"
+    );
+
+    // django has parsed it, bpd saw that, and so the answer is the binding
+    // itself rather than a promise of one
+    let resolved = debuggee
+        .set_breakpoints(vec![held, SourceBreakpoint::at(2, &page, at)])
+        .expect("the breakpoint request was answered");
+    assert_eq!(
+        latest(resolved)
+            .iter()
+            .filter(|(id, _)| *id == 2)
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(2, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+
+    let (reason, _) = run_to_stop(&mut debuggee);
+    stopped_at(&reason, 2, &page, at);
+    assert_eq!(marks(&fixture), "before");
+    assert_eq!(evaluated_at_top(&mut debuggee, "item"), "second");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}

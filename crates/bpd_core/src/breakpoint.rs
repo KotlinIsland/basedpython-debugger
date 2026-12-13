@@ -629,11 +629,9 @@ impl Unbound {
             // is `false` on exactly the same argument — the doc on this variant
             // calls the two analogues, and they now answer alike
             //
-            // this was briefly `true`, on the grounds that
-            // `templates::watching_parses` keeps a parse hook armed for it. that
-            // predicate is an `any()` over the whole breakpoint set and includes
-            // ones already bound, so it says the hook is worth keeping — not
-            // that this breakpoint can bind
+            // this was briefly `true`, on the grounds that a parse hook was
+            // kept armed for it. that said the hook was worth keeping — not that
+            // this breakpoint can bind
             Self::NoRenderedNode { .. } => false,
             // only part of the file is visible, and nothing answers from a
             // partial view — see the variant's own doc

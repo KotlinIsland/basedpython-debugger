@@ -362,20 +362,7 @@ fn resolve_all(python: Python<'_>) -> PyResult<(Vec<Resolved>, Vec<Resolved>)> {
         let mut state = write();
         std::mem::replace(&mut state.armed, armed)
     };
-    // the `Template.__init__` hook has to be armed *before* anything binds to a
-    // template, because it is the only thing that can make one bind. so it
-    // follows the breakpoints a template parse could still answer, not the ones
-    // already bound to a template
-    let watching_parses = all.iter().any(|resolution| {
-        matches!(
-            resolution.binding,
-            Binding::BoundInTemplate { .. }
-                | Binding::Unbound {
-                    reason: Unbound::NotLoaded { .. } | Unbound::NoRenderedNode { .. },
-                }
-        )
-    });
-    templates::rearm(in_templates, watching_parses);
+    templates::rearm(in_templates);
     arm(python, &previous)?;
 
     let mut state = write();
