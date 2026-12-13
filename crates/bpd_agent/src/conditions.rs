@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bpd_core::{
     Evaluation, HitCondition, LogRecord, Part, PythonError, SourceBreakpoint, Suspend,
-    TracebackFrame, Unbound,
+    TracebackFrame, Unbound, Uncatchable,
 };
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::PyKeyError;
@@ -120,6 +120,21 @@ impl<'py> Place<'py> {
         }
     }
 
+    /// namespaces that are not a frame's
+    ///
+    /// what a catchpoint's expressions are answered against: the event, rather
+    /// than whichever frame happened to raise it
+    pub(crate) const fn given(
+        python: Python<'py>,
+        globals: Bound<'py, PyAny>,
+        locals: Bound<'py, PyAny>,
+    ) -> Self {
+        Self {
+            python,
+            namespaces: Some((globals, locals)),
+        }
+    }
+
     /// the frame's globals and locals
     ///
     /// `f_locals` is PEP 667's write-through proxy on every interpreter `bpd`
@@ -156,6 +171,79 @@ pub(crate) struct Plan {
     count: AtomicU64,
 }
 
+/// why a condition or a log message cannot be used
+///
+/// one shape for both of the things that compile into a [`Plan`], because the
+/// reasons are the same and only the vocabulary a client is answered in
+/// differs: a breakpoint is [`Unbound`], a catchpoint [`Uncatchable`]
+#[derive(Debug)]
+pub(crate) enum Invalid {
+    /// the condition does not compile
+    Condition {
+        condition: String,
+        error: PythonError,
+    },
+    /// the log message cannot be used
+    LogMessage {
+        log: String,
+        expression: Option<String>,
+        reason: String,
+    },
+}
+
+impl Invalid {
+    fn unbound(self) -> Unbound {
+        match self {
+            Self::Condition { condition, error } => Unbound::ConditionInvalid { condition, error },
+            Self::LogMessage {
+                log,
+                expression,
+                reason,
+            } => Unbound::LogMessageInvalid {
+                log,
+                expression,
+                reason,
+            },
+        }
+    }
+
+    /// the same reason, in a catchpoint's words
+    pub(crate) fn uncatchable(self) -> Uncatchable {
+        match self {
+            Self::Condition { condition, error } => {
+                Uncatchable::ConditionInvalid { condition, error }
+            }
+            Self::LogMessage {
+                log,
+                expression,
+                reason,
+            } => Uncatchable::LogMessageInvalid {
+                log,
+                expression,
+                reason,
+            },
+        }
+    }
+}
+
+/// what a plan is compiled from: a breakpoint's half of it, or a catchpoint's
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    /// what owns the expressions, as a traceback out of one names it —
+    /// `breakpoint 3`, `catchpoint 3`
+    pub(crate) whose: &'a str,
+    /// the client's id
+    pub(crate) id: u32,
+    /// the condition as the client wrote it
+    pub(crate) condition: Option<&'a str>,
+    /// the hits to wait for
+    pub(crate) hits: Option<HitCondition>,
+    /// the log message as the client wrote it
+    pub(crate) log: Option<&'a str>,
+    /// what a hit that acts holds
+    pub(crate) suspend: Suspend,
+}
+
 impl Plan {
     /// compile a breakpoint's expressions, or say why it cannot be set
     ///
@@ -163,23 +251,37 @@ impl Plan {
     /// the event path, and never inside a monitoring callback that is running
     /// while the program is
     pub(crate) fn compile(python: Python<'_>, request: &SourceBreakpoint) -> Result<Self, Unbound> {
-        let condition = request
+        Self::of(
+            python,
+            Asked {
+                whose: &format!("breakpoint {}", request.id),
+                id: request.id,
+                condition: request.condition.as_deref(),
+                hits: request.hits,
+                log: request.log.as_deref(),
+                suspend: request.suspend,
+            },
+        )
+        .map_err(Invalid::unbound)
+    }
+
+    /// compile the expressions of anything that fires as a breakpoint does
+    pub(crate) fn of(python: Python<'_>, asked: Asked<'_>) -> Result<Self, Invalid> {
+        let condition = asked
             .condition
-            .as_deref()
-            .map(|source| Condition::compile(python, request.id, source))
+            .map(|source| Condition::compile(python, asked.whose, source))
             .transpose()?;
-        let log = request
+        let log = asked
             .log
-            .as_deref()
-            .map(|template| Template::compile(python, request.id, template))
+            .map(|template| Template::compile(python, asked.whose, template))
             .transpose()?;
 
         Ok(Self {
-            id: request.id,
+            id: asked.id,
             condition,
-            hits: request.hits,
+            hits: asked.hits,
             log,
-            holds: AtomicBool::new(request.suspend != Suspend::None),
+            holds: AtomicBool::new(asked.suspend != Suspend::None),
             count: AtomicU64::new(0),
         })
     }
@@ -245,6 +347,7 @@ impl Plan {
                 thread: at.thread,
                 hit,
                 message,
+                caught: None,
             })),
             Err((expression, error)) => Ok(Fired::Failed(Raised {
                 part: Part::LogMessage,
@@ -285,20 +388,17 @@ struct Condition {
 }
 
 impl Condition {
-    fn compile(python: Python<'_>, id: u32, source: &str) -> Result<Self, Unbound> {
+    fn compile(python: Python<'_>, whose: &str, source: &str) -> Result<Self, Invalid> {
         // compiled even when the native comparison will answer it, because the
         // interpreter is the authority on whether an expression is one — and
         // because a name that turns out not to be a local of the frame is
         // resolved by evaluating this
-        let code = events::compile_expression(
-            python,
-            source,
-            &format!("<bpd condition of breakpoint {id}>"),
-        )
-        .map_err(|error| Unbound::ConditionInvalid {
-            condition: source.to_string(),
-            error: capture(python, &error),
-        })?;
+        let code =
+            events::compile_expression(python, source, &format!("<bpd condition of {whose}>"))
+                .map_err(|error| Invalid::Condition {
+                    condition: source.to_string(),
+                    error: capture(python, &error),
+                })?;
 
         Ok(Self {
             source: source.to_string(),
@@ -559,8 +659,8 @@ enum Segment {
 }
 
 impl Template {
-    fn compile(python: Python<'_>, id: u32, template: &str) -> Result<Self, Unbound> {
-        let raw = parse_template(template).map_err(|reason| Unbound::LogMessageInvalid {
+    fn compile(python: Python<'_>, whose: &str, template: &str) -> Result<Self, Invalid> {
+        let raw = parse_template(template).map_err(|reason| Invalid::LogMessage {
             log: template.to_string(),
             expression: None,
             reason,
@@ -574,9 +674,9 @@ impl Template {
                     let code = events::compile_expression(
                         python,
                         &source,
-                        &format!("<bpd log message of breakpoint {id}>"),
+                        &format!("<bpd log message of {whose}>"),
                     )
-                    .map_err(|error| Unbound::LogMessageInvalid {
+                    .map_err(|error| Invalid::LogMessage {
                         log: template.to_string(),
                         expression: Some(source.clone()),
                         reason: format!("does not compile: {}", capture(python, &error)),

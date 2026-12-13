@@ -1294,7 +1294,7 @@ run to each of the two ways a program can end, and the test reads the
 transcript for what would prove each one arrived. an adapter that emptied one of
 those methods passes every other test in the file and fails that one
 
-### six capabilities are reached through an extension
+### seven capabilities are reached through an extension
 
 `Request::RunScript` — [the debug script](scripts.md) — is a capability of the
 core, so the parity rule does not let it be an agent's alone. DAP has no request
@@ -1375,7 +1375,39 @@ shown one `console` line per **run** record instead, nothing for a write or a
 frame, and a line on `important` whenever `dropped_before` is above zero, the
 way `bpd/restarting` narrates for a client that never heard of it
 
-nothing advertises any of the six. DAP has no capability flag for a custom
+`Request::SetCatchpoints` — [catchpoints](catchpoints.md) — is the seventh.
+DAP's breakpoints are places in source, its function breakpoints a call and its
+data breakpoints a variable, and a catchpoint is none of them: it is the program
+doing something, named by the audit event cpython raises for it. bending one of
+those to carry an event's name would be a breakpoint a client draws in a gutter
+that is not in any file
+
+```json
+{
+  "command": "bpd/setCatchpoints",
+  "arguments": {
+    "catchpoints": [
+      {
+        "id": 1,
+        "event": "open",
+        "condition": "str(args[0]).endswith('.json')"
+      }
+    ]
+  }
+}
+```
+
+answered one entry per catchpoint, each the core's resolution with a
+`verified`, a `message` and — when it is refused — a `reason` of `pending` or
+`failed`, the words a DAP `Breakpoint` uses. before there is a program each is
+`pending` and the set is held, then sent when the program starts, as exception
+filters are; one the program refuses is said on the console. a catch stops with
+`reason: "catchpoint"` and no `hitBreakpointIds`, because a catchpoint's id is
+not a breakpoint's — and a catchpoint whose condition raised with `exception`,
+which `exceptionInfo` answers. one whose `suspend` is `all` holds the program as
+a breakpoint's does
+
+nothing advertises any of the seven. DAP has no capability flag for a custom
 request, and a client that does not know about one never sends it
 
 ### and two extra fields, on requests DAP does have

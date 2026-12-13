@@ -255,6 +255,10 @@ pub(crate) fn about_the_process(python: Python<'_>, request: FromEngine) -> PyRe
                 classes,
             });
         }
+        FromEngine::SetCatchpoints { catchpoints } => {
+            let resolved = crate::catches::set(python, catchpoints);
+            attach::send(&FromAgent::CatchpointsSet { resolved });
+        }
         FromEngine::DebugChildren { on } => debug_children(python, on)?,
         FromEngine::Record { on, depth } => {
             let (held, dropped) = crate::trail::record(python, on, depth)?;
@@ -390,6 +394,9 @@ pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyRes
     if crate::running::detaching() {
         return Ok(());
     }
+    // everything a stop runs is bpd's, the evaluations a client asks for
+    // included: an `open` evaluated at a stop is not the program opening a file
+    let _ours = crate::catches::ours();
     // a record the ui runtime wrote before this stop reaches the engine before
     // the stop does: the stream's writer is waited for, with the GIL released,
     // so the rest of the program runs meanwhile. this thread is about to wait

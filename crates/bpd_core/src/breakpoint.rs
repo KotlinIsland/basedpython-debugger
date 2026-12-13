@@ -189,6 +189,14 @@ pub struct LogRecord {
     pub hit: u64,
     /// the log message, with every `{...}` replaced by `str()` of its value
     pub message: String,
+    /// the audit event a **catchpoint** logged, when it was one
+    ///
+    /// set, it says `breakpoint` is the id of a [`crate::Catchpoint`] rather
+    /// than of a breakpoint: the two are numbered apart, and a record that did
+    /// not say which it came from would be credited to whichever breakpoint
+    /// happened to have the same id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught: Option<String>,
 }
 
 /// what became of one requested breakpoint

@@ -1296,6 +1296,24 @@ fn drive_until(asked: &Asked, ending: Told) -> Transcript {
             { "name": "ValueError", "raised": true, "uncaught": false, "libraries": true },
         ] }),
     );
+    // with every half a front end could drop while still setting it. the fake
+    // checks what arrives against the surface's catchpoint
+    let catchpoints = answer(
+        &mut client_writes,
+        &mut reader,
+        "bpd/setCatchpoints",
+        serde_json::json!({ "catchpoints": [{
+            "id": 1,
+            "event": "open",
+            "condition": "args[0].endswith('.json')",
+            "hits": { "hits": "at_least", "count": 2 },
+            "log": "opened {args[0]}",
+        }] }),
+    );
+    assert_eq!(
+        catchpoints["body"]["catchpoints"][0]["verified"], true,
+        "the session armed the catchpoint and the client was not told: {catchpoints}"
+    );
     answer(
         &mut client_writes,
         &mut reader,
@@ -2161,6 +2179,32 @@ impl Session for FakeSession {
                     })
                     .collect(),
             },
+            // armed, on the one event it names. that a real interpreter
+            // checks the name and holds the program is
+            // `crates/bpd_engine/tests/catchpoints.rs`
+            Request::SetCatchpoints { catchpoints } => {
+                assert_eq!(
+                    Some(&catchpoints),
+                    surface().iter().find_map(|request| match request {
+                        Request::SetCatchpoints { catchpoints } => Some(catchpoints),
+                        _ => None,
+                    }),
+                    "the catchpoint reached the session with less than the client sent"
+                );
+                Response::CatchpointsSet {
+                    resolved: catchpoints
+                        .iter()
+                        .map(|catchpoint| bpd_core::CatchResolved {
+                            id: catchpoint.id,
+                            arming: bpd_core::Arming::Armed {
+                                covers: vec![catchpoint.event.clone()],
+                                interpreter: "3.14".to_string(),
+                                evaluation: Evaluation::Expression,
+                            },
+                        })
+                        .collect(),
+                }
+            }
             Request::SetExceptionBreakpoints {
                 raised,
                 uncaught,

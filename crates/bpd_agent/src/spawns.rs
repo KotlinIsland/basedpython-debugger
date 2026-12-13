@@ -343,8 +343,8 @@ fn resolve(path: &str) -> Option<String> {
 /// the interpreter calls this for **every** audit event the process raises
 ///
 /// so the first thing it does is a comparison against a six-element list of
-/// static strings, and the overwhelmingly common answer is that this event is
-/// not one of them
+/// static strings and one relaxed load of whether a catchpoint is armed, and
+/// the overwhelmingly common answer is that neither wants this event
 ///
 /// a panic here would cross an `extern "C"` boundary, which rust turns into an
 /// abort rather than an unwind. that is the right outcome for a broken
@@ -360,14 +360,26 @@ unsafe extern "C" fn saw(
     let name = unsafe { CStr::from_ptr(event) };
     let watched = WATCHED
         .get()
-        .unwrap_or_else(|| unreachable!("the hook is not installed before `install` ran"));
-    if !watched.contains(&name) {
+        .unwrap_or_else(|| unreachable!("the hook is not installed before `install` ran"))
+        .contains(&name);
+    // cpython goes on raising events while it finalises, after the runtime
+    // stops calling itself initialised — `cpython._PySys_ClearAuditHooks` is
+    // raised from `_interpreter_clear`. there is no program left to hold then,
+    // and no interpreter for `Python::attach` to attach to
+    //
+    // SAFETY: `Py_IsInitialized` reads a flag of the runtime's and takes nothing
+    let catching = crate::catches::armed() && unsafe { pyo3::ffi::Py_IsInitialized() } != 0;
+    if !watched && !catching {
         return 0;
     }
 
     // a forked child inherits this hook and the control connection's fd. it
-    // does not report — see the module documentation
-    if std::process::id() != ATTACHED.load(Ordering::Relaxed) {
+    // does not report — see the module documentation. and a subinterpreter
+    // calls it too, because a C hook is the runtime's: its frames are not the
+    // ones bpd debugs
+    if std::process::id() != ATTACHED.load(Ordering::Relaxed)
+        || !crate::catches::in_the_main_interpreter()
+    {
         return 0;
     }
 
@@ -375,41 +387,58 @@ unsafe extern "C" fn saw(
     // borrowed reference to the event's argument tuple that outlives this call
     Python::attach(|python| {
         let arguments = unsafe { Bound::from_borrowed_ptr_or_opt(python, args) };
-
-        // the ui runtime announcing a record it appended. not a child, and not
-        // read as one: the record is forwarded while a client is watching and
-        // costs one atomic load otherwise
-        if name == bpd_core::recompose::TRACE_EVENT {
-            crate::ui_trace::announced(python, arguments.as_ref());
-            return;
+        if watched {
+            reported(python, name, arguments.as_ref());
         }
-
-        let name = name.to_string_lossy();
-
-        // `import` is watched only on the interpreters that have the blind
-        // spot, and only ever means this. it is not a child and must not be
-        // read as one
-        if name == "import" {
-            let module = arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get_item(0).ok())
-                .and_then(|module| text(&module))
-                .unwrap_or_default();
-            announce_blindspot(&module);
-            return;
+        // after the report rather than before, so a catchpoint on a
+        // process-making event holds a program whose child has already been
+        // said — the engine learns of it whatever the user does at the stop
+        if catching
+            && let Ok(event) = name.to_str()
+            && let Err(error) = crate::catches::saw(python, event, arguments.as_ref())
+        {
+            // raised into the audited call, as an error in a monitoring
+            // callback is raised into the line — see `catches::saw`
+            error.restore(python);
+            return -1;
         }
+        0
+    })
+}
 
-        // the `subprocess.Popen` / `os.posix_spawn` pair, which is one child
-        let after_subprocess = AFTER_SUBPROCESS_POPEN.replace(name == "subprocess.Popen");
-        if after_subprocess && name == "os.posix_spawn" {
-            return;
-        }
+/// what bpd itself watches the hook for: a child, a blind spot, a ui record
+fn reported(python: Python<'_>, name: &CStr, arguments: Option<&Bound<'_, PyAny>>) {
+    // the ui runtime announcing a record it appended. not a child, and not
+    // read as one: the record is forwarded while a client is watching and
+    // costs one atomic load otherwise
+    if name == bpd_core::recompose::TRACE_EVENT {
+        crate::ui_trace::announced(python, arguments);
+        return;
+    }
 
-        if let Some(child) = describe(&name, arguments.as_ref()) {
-            attach::send(&FromAgent::Spawned { child });
-        }
-    });
-    0
+    let name = name.to_string_lossy();
+
+    // `import` is watched only on the interpreters that have the blind
+    // spot, and only ever means this. it is not a child and must not be
+    // read as one
+    if name == "import" {
+        let module = arguments
+            .and_then(|arguments| arguments.get_item(0).ok())
+            .and_then(|module| text(&module))
+            .unwrap_or_default();
+        announce_blindspot(&module);
+        return;
+    }
+
+    // the `subprocess.Popen` / `os.posix_spawn` pair, which is one child
+    let after_subprocess = AFTER_SUBPROCESS_POPEN.replace(name == "subprocess.Popen");
+    if after_subprocess && name == "os.posix_spawn" {
+        return;
+    }
+
+    if let Some(child) = describe(&name, arguments) {
+        attach::send(&FromAgent::Spawned { child });
+    }
 }
 
 /// what to say about one audit event, or nothing when the child is not python

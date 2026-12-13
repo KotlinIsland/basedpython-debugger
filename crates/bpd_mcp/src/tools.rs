@@ -569,6 +569,88 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "set_catchpoints",
+            title: "stop when the program does something",
+            description: "the whole set rather than a delta. a catchpoint stops the \
+                program when it raises a PEP 578 audit event — `open`, \
+                `socket.connect`, `subprocess.Popen`, `import`, `exec`, \
+                `os.remove` — **before** cpython does the thing: the file is not \
+                open yet, the child does not exist, the module's body has not \
+                run. the stop's `reason` is `caught`, with the `event`, its \
+                `arguments` read the way a variable is, and the innermost python \
+                frame's `file` and `line` — for most events a library's, with the \
+                program's own frame further down the stack.\n\n\
+                every name is checked against the audit events cpython raises on \
+                the running release, read from its source. a name it does not \
+                raise is refused with the nearest ones it does, rather than armed \
+                and never stopping; `custom` arms an event the program raises \
+                itself through `sys.audit`, unchecked. `family.*` is every event \
+                whose name begins `family.`, and `*` every event — the answer's \
+                `covers` lists them.\n\n\
+                events bpd raises itself — reading frames at a stop, evaluating — \
+                are never caught. a catchpoint costs nothing while none is set, \
+                and one hash lookup per event while any is."
+                .to_string(),
+            schema: object(
+                serde_json::json!({
+                    "session": integer(SESSION),
+                    "catchpoints": {
+                        "type": "array",
+                        "items": object(
+                            serde_json::json!({
+                                "id": integer(
+                                    "your id for it, echoed in every stop and log \
+                                     record it makes. numbered apart from the \
+                                     breakpoints, which this server numbers itself"
+                                ),
+                                "event": { "type": "string", "description":
+                                    "an audit event's whole name, `family.*`, or `*`" },
+                                "custom": { "type": "boolean", "description":
+                                    "the program raises this event itself through \
+                                     `sys.audit`, so no table of cpython's holds \
+                                     it. it is armed unchecked: one that never \
+                                     stops may be one the program never raises" },
+                                "condition": { "type": "string", "description":
+                                    "a python expression that has to be true before \
+                                     anything happens. it sees `event`, the name, \
+                                     and `args`, the tuple of arguments cpython \
+                                     raised it with — `args[0].endswith('.json')` \
+                                     on `open` — over the builtins. **not** the \
+                                     frame's locals: the frame that raises an event \
+                                     is usually a library's. one that raises \
+                                     **stops**, as `catch_failed`" },
+                                "hits": {
+                                    "type": "object",
+                                    "description": "which of the qualifying events \
+                                        to act on, counted as a breakpoint's hits are",
+                                    "properties": {
+                                        "hits": { "type": "string",
+                                            "enum": ["exactly", "at_least", "every"] },
+                                        "count": { "type": "integer", "minimum": 1 },
+                                    },
+                                    "required": ["hits", "count"],
+                                    "additionalProperties": false,
+                                },
+                                "log": { "type": "string", "description":
+                                    "produce a log record instead of stopping, \
+                                     with `{event}` and `{args[0]}` to put in it. \
+                                     the record names the event it `caught`" },
+                                "suspend": {
+                                    "type": "string",
+                                    "enum": ["all", "thread", "none"],
+                                    "default": "thread",
+                                    "description": "what a catch holds, as a \
+                                        breakpoint's `suspend` does",
+                                },
+                            }),
+                            &["id", "event"],
+                        ),
+                    },
+                }),
+                &["catchpoints"],
+            ),
+        },
+        Tool {
             name: "debug_children",
             title: "debug the program's children",
             description: "**off by default.** with this on, a child this \

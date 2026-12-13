@@ -712,6 +712,7 @@ pub fn say(to: &mut dyn Reporting) {
         thread: mark::RUNNING,
         hit: 1,
         message: mark::LOGGED.to_string(),
+        caught: None,
     });
     to.pausing(vec![mark::RUNNING]);
     // taken up, because that is the half a front end can drop without anything
@@ -991,6 +992,18 @@ fn asked_about_a_program(frame: FrameId) -> Vec<Request> {
         Request::WatchRecompositions { on: true },
         Request::JustMyCode { on: true },
         Request::StepInTargets { frame },
+        // with a condition, a hit count and a log message, because those are
+        // the halves a front end can drop with a catchpoint still being set
+        Request::SetCatchpoints {
+            catchpoints: vec![
+                crate::catch::Catchpoint::on(1, "open")
+                    .when("args[0].endswith('.json')")
+                    .counting(crate::HitCondition::AtLeast {
+                        count: NonZeroU32::new(2).expect("2 is not zero"),
+                    })
+                    .logging("opened {args[0]}"),
+            ],
+        },
     ]
 }
 

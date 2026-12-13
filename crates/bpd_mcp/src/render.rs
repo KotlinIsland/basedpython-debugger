@@ -869,15 +869,42 @@ pub fn blind_to(blindspot: &bpd_core::Blindspot) -> serde_json::Value {
 }
 
 /// one logpoint record
+///
+/// a catchpoint's names itself as one, with the event it caught, rather than
+/// under `breakpoint`: the two are numbered apart, and a record filed under a
+/// breakpoint id would be read as that breakpoint's
 pub fn logged(record: &LogRecord) -> serde_json::Value {
-    serde_json::json!({
-        "breakpoint": record.breakpoint,
+    let mut rendered = serde_json::json!({
         "file": record.file,
         "line": record.line,
         "thread": record.thread,
         "hit": record.hit,
         "message": record.message,
-    })
+    });
+    match &record.caught {
+        Some(event) => {
+            rendered["catchpoint"] = record.breakpoint.into();
+            rendered["caught"] = event.clone().into();
+        }
+        None => rendered["breakpoint"] = record.breakpoint.into(),
+    }
+    rendered
+}
+
+/// how every catchpoint of a set was armed
+///
+/// the resolution as the core has it, with the sentence that says it beside
+/// it, so an agent reading `refused` reads why in the same place
+pub fn catchpoints(resolved: &[bpd_core::CatchResolved]) -> Vec<serde_json::Value> {
+    resolved
+        .iter()
+        .map(|catchpoint| {
+            let mut rendered =
+                serde_json::to_value(catchpoint).expect("a resolution always encodes");
+            rendered["says"] = catchpoint.arming.to_string().into();
+            rendered
+        })
+        .collect()
 }
 
 /// what is holding an object, and what the walk could not see

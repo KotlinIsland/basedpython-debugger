@@ -212,6 +212,7 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
 /// read afterwards
 #[pyfunction]
 fn going_to_fork(python: Python<'_>) {
+    let _ours = crate::catches::ours();
     attach::stand_down();
     stream::stand_down();
     unheld::stand_down(python);
@@ -224,6 +225,7 @@ fn going_to_fork(python: Python<'_>) {
 /// given the session up and closed the descriptors a reader would read
 #[pyfunction]
 fn forked() {
+    let _ours = crate::catches::ours();
     attach::resume_reading();
     stream::resume_writing();
     unheld::resume_answering();
@@ -250,6 +252,7 @@ fn forked() {
 /// the interpreter can hold
 #[pyfunction]
 fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
+    let _ours = crate::catches::ours();
     if !attach::detach() {
         return Ok(());
     }

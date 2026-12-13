@@ -725,6 +725,17 @@ pub enum Request {
         /// whether to stop and step only in the program's own code
         on: bool,
     },
+
+    /// replace the whole catchpoint set, and say how every one of them was
+    /// armed
+    ///
+    /// the whole set rather than a delta, for the reason
+    /// [`Request::SetBreakpoints`] is. a catchpoint stops when the program
+    /// raises the audit event it names — see [`crate::catch`]
+    SetCatchpoints {
+        /// every catchpoint that should be armed after this request
+        catchpoints: Vec<crate::catch::Catchpoint>,
+    },
 }
 
 impl Request {
@@ -753,7 +764,7 @@ impl Request {
     /// four variants, and every parity assertion that iterates it — the
     /// comparison between the two front ends, the `JUSTIFIED` check, the
     /// "says what stands in the way" check — silently skipped those four
-    pub const KINDS: usize = 30;
+    pub const KINDS: usize = 31;
 
     /// where this variant sits in the enumeration
     ///
@@ -793,6 +804,7 @@ impl Request {
             Self::JustMyCode { .. } => 27,
             Self::StepInTargets { .. } => 28,
             Self::Detach => 29,
+            Self::SetCatchpoints { .. } => 30,
         }
     }
 
@@ -834,6 +846,7 @@ impl Request {
             Self::JustMyCode { .. } => "stopping and stepping only in the program's own code",
             Self::StepInTargets { .. } => "the calls a step in can choose between",
             Self::Detach => "detaching from the program",
+            Self::SetCatchpoints { .. } => "setting the catchpoints",
         }
     }
 
@@ -852,6 +865,8 @@ impl Request {
         match self {
             Self::SetBreakpoints { .. }
             | Self::SetExceptionBreakpoints { .. }
+            // the catchpoint set is the process's, like the breakpoint set
+            | Self::SetCatchpoints { .. }
             // about the whole process, and about a process that does not exist
             // yet at that
             | Self::DebugChildren { .. }
@@ -1098,6 +1113,12 @@ pub enum Response {
 
     /// the calls a step in can choose between, in the order the line makes them
     StepInTargets(Vec<StepInTarget>),
+
+    /// how every catchpoint of the requested set was armed
+    CatchpointsSet {
+        /// one entry per catchpoint in the request, in its order
+        resolved: Vec<crate::catch::CatchResolved>,
+    },
 }
 
 /// one call the held line is still to make
