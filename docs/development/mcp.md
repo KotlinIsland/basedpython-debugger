@@ -103,6 +103,7 @@ shape of what bpd can see from here
 | `launch`                           | start a program and hold it before its first statement               |
 | `set_breakpoints`                  | replace the whole breakpoint set                                     |
 | `set_exception_breakpoints`        | stop where an exception is raised, or leaves the program             |
+| `set_catchpoints`                  | stop when the program does something — see [catchpoints](catchpoints.md) |
 | `continue_`                        | let every held thread go, and return the next stop                   |
 | `step_over`, `step_in`, `step_out` | step one thread, and return where it landed                          |
 | `wait`                             | wait without touching the program                                    |

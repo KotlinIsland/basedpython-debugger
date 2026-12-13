@@ -1188,6 +1188,30 @@ the trap is the obvious one: a recorder that interpolates state it did not
 capture is a debugger inventing history. it reports what it has and refuses what
 it does not
 
+### catchpoints · done
+
+stop when the program **does** something rather than when it reaches a line:
+opens a file, connects a socket, starts a process, imports a module. gdb's
+`catch syscall`, `catch fork` and `catch exec`, named by the PEP 578 audit event
+cpython already raises for each, and held **before** the thing happens
+
+**built.** `Request::SetCatchpoints`, DAP's `bpd/setCatchpoints` and MCP's
+`set_catchpoints`, with a stop of its own carrying the event and its arguments.
+what had to be measured first was where the stop could be made: inside the
+audit hook, on 3.13, 3.14 and 3.14t, a held thread holds exactly what the python
+frame below it holds — a module's lock inside its import, nothing at `compile`
+or `exec` — and everything another thread was doing finished once it was let
+go. the hook is bpd's existing one, so with nothing set it costs one relaxed
+load more than it did, and a catchpoint on another event a hash lookup
+
+the hard part was the name. cpython has no registry of audit events, so a
+misspelled one is a catchpoint that is set and never fires. the table a name is
+checked against is read out of cpython's own source at each release by
+`scripts/audit_events.py`, and a name the running release does not raise is
+refused with the nearest it does. a condition sees the event and its arguments
+rather than the frame, which is usually a library's. see
+[catchpoints](docs/development/catchpoints.md)
+
 ## not planned
 
 - cpython 3.12 or older
