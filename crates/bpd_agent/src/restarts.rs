@@ -67,6 +67,18 @@ struct Restart {
     from: u32,
     /// `co_qualname` of what is being restarted, for the stop that says so
     function: String,
+    /// where the caller's line loads what it calls from
+    callee: crate::bytecode::Callee,
+    /// what that held when the restart was decided, which the move checks the
+    /// name still holds — see [`crate::frames::still_the_call`]
+    calls: Py<PyAny>,
+    /// the caller's call instruction
+    ///
+    /// the fresh frame is the call's only when the caller is at this
+    /// instruction as it begins. anything else the line runs that starts a
+    /// frame of the same code — a finaliser a store on the line sets off — is
+    /// at another
+    call_offset: u32,
     /// the stop that arranged it, for the stop that takes it off
     arranged_at: u64,
     /// the code object the fresh frame runs
@@ -86,6 +98,14 @@ enum Phase {
     /// waiting for a line event in the caller, which is where the rewind is made
     Rewinding,
     /// the caller was rewound; waiting for the frame its call builds
+    ///
+    /// the line runs again here, and the program can make it do something else
+    /// than it was checked to: a finaliser a store on it sets off, another
+    /// thread. so every way the caller can go on without the call building the
+    /// frame is watched for and ends the restart truthfully — a frame of other
+    /// code begun at the call, the line raising, the caller going on to another
+    /// line or returning — rather than leaving it armed and reporting a later,
+    /// unrelated call of the function as the restart
     Entering,
     /// the fresh frame exists; waiting for the first line of it
     Landing {
@@ -162,6 +182,7 @@ pub(crate) fn arm(
     from: u32,
     function: String,
     code: &Bound<'_, PyAny>,
+    calls: &frames::Call<'_>,
 ) -> PyResult<()> {
     // a step in flight on this thread is taken off first, for the reason
     // `steps::arm` takes off a restart: they share one registry entry
@@ -173,6 +194,9 @@ pub(crate) fn arm(
         call_line,
         from,
         function,
+        callee: calls.callee.clone(),
+        calls: calls.calls.clone().unbind(),
+        call_offset: calls.offset,
         arranged_at,
         code: code.clone().unbind(),
         watching: Vec::new(),
@@ -219,6 +243,7 @@ pub(crate) fn arm_retry(
     function: String,
     code: &Bound<'_, PyAny>,
     leaving_now: bool,
+    calls: &frames::Call<'_>,
 ) -> PyResult<()> {
     crate::steps::cancel(python)?;
 
@@ -228,6 +253,9 @@ pub(crate) fn arm_retry(
         call_line: line.line,
         from: line.from,
         function,
+        callee: calls.callee.clone(),
+        calls: calls.calls.clone().unbind(),
+        call_offset: calls.offset,
         arranged_at,
         code: code.clone().unbind(),
         watching: Vec::new(),
@@ -302,10 +330,10 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
     if !armed_here() {
         return Ok(Rewind::NotMine);
     }
-    let Some(mut restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
+    let Some(restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
         return Ok(Rewind::NotMine);
     };
-    if !matches!(restart.phase, Phase::Rewinding | Phase::Propagating(_)) {
+    if matches!(restart.phase, Phase::Landing { .. }) {
         RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
         return Ok(Rewind::NotMine);
     }
@@ -316,6 +344,10 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
         // thread's would never reach this thread local at all
         RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
         return Ok(Rewind::NotMine);
+    }
+
+    if matches!(restart.phase, Phase::Entering) {
+        return re_executing(python, restart, &frame);
     }
 
     let moved = match &restart.phase {
@@ -340,6 +372,9 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
                     },
                 )?));
             }
+            if let Some(why) = no_longer_the_call(python, &restart, &frame)? {
+                return Ok(Rewind::Abandoned(abandon(python, &restart, &frame, why)?));
+            }
             let moved = move_the_caller(&frame, restart.call_line)?;
             if let Ok(thrown) = &moved {
                 let retried = propagating.exception.bind(python);
@@ -353,6 +388,9 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
             moved
         }
         Phase::Rewinding => {
+            if let Some(why) = no_longer_the_call(python, &restart, &frame)? {
+                return Ok(Rewind::Abandoned(abandon(python, &restart, &frame, why)?));
+            }
             let moved = move_the_caller(&frame, restart.call_line)?;
             if let Ok(thrown) = &moved {
                 assert!(
@@ -410,15 +448,75 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
         )?));
     }
 
+    entering(python, restart, &frame)
+}
+
+/// the caller was moved: wait for the frame its call builds
+fn entering(
+    python: Python<'_>,
+    mut restart: Restart,
+    caller: &Bound<'_, PyAny>,
+) -> PyResult<Rewind> {
     // the fresh frame is caught by `PY_START` for the whole program: a frame
     // that does not exist yet cannot be watched for on its code object
     restart.phase = Phase::Entering;
     armed::amend(restart.thread, |interest| interest.entering = true);
     let code = restart.code.bind(python).clone();
     watch(python, &mut restart, &code, false, false)?;
+    // and the caller returning, which a call that is its line's last act does
+    // with no line event in between
+    let caller_code = caller.getattr("f_code")?;
+    watch(python, &mut restart, &caller_code, false, true)?;
     RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
     session::refresh_events(python)?;
     Ok(Rewind::Rewound)
+}
+
+/// a line event of the caller as it re-executes its line
+///
+/// one inside the line itself — a call split over source lines has one per
+/// argument line — is the line still on its way to the call. one anywhere else
+/// is the caller gone on without the call having built the frame, because what
+/// the line called this time was native code
+fn re_executing(
+    python: Python<'_>,
+    restart: Restart,
+    caller: &Bound<'_, PyAny>,
+) -> PyResult<Rewind> {
+    let reached: u32 = caller.getattr("f_lasti")?.extract()?;
+    if (restart.from..=restart.call_offset).contains(&reached) {
+        RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
+        return Ok(Rewind::NotMine);
+    }
+    Ok(Rewind::Abandoned(abandon(
+        python,
+        &restart,
+        caller,
+        Abandoned::NotCalledAgain,
+    )?))
+}
+
+/// what the caller's line no longer is, asked at the move and before it
+///
+/// `None` when it still calls the very object it did when the restart was
+/// decided, and still runs to the call without raising — see
+/// [`frames::still_the_call`]. **nothing is moved** when it is not: the line is
+/// not run again, so nothing it would have called is called
+fn no_longer_the_call(
+    python: Python<'_>,
+    restart: &Restart,
+    caller: &Bound<'_, PyAny>,
+) -> PyResult<Option<Abandoned>> {
+    Ok(frames::still_the_call(
+        caller,
+        restart.code.bind(python),
+        &restart.callee,
+        restart.calls.bind(python),
+        restart.call_line,
+        restart.from,
+        restart.call_offset,
+    )?
+    .map(|reason| Abandoned::NoLongerRestartable { reason }))
 }
 
 /// the stop a restart that cannot be finished is held with, and the restart
@@ -518,29 +616,90 @@ fn move_the_caller<'py>(
 }
 
 /// this thread entered a frame — the fresh one, if it is the call's own
-pub(crate) fn entered_frame(python: Python<'_>) -> PyResult<()> {
+///
+/// the call's own is the one begun by the caller **at its call instruction**,
+/// running the frame's code, and called directly. a frame begun anywhere else
+/// is not the call: a finaliser a store on the line sets off begins one at the
+/// store, and a recursion begins one from another frame. a frame begun at the
+/// call that is not the function called directly is the call made to something
+/// else, and the restart ends there, held where that frame begins
+pub(crate) fn entered_frame(python: Python<'_>) -> PyResult<Option<StopReason>> {
     let Some(mut restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
-        return Ok(());
+        return Ok(None);
     };
     if !matches!(restart.phase, Phase::Entering) {
         RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
-        return Ok(());
+        return Ok(None);
     }
 
     let frame = events::current_frame(python)?;
-    let mine = frame.getattr("f_code")?.is(restart.code.bind(python))
-        && frame.getattr("f_back")?.is(restart.caller.bind(python));
-    if mine {
+    let caller = restart.caller.bind(python).clone();
+    let at_the_call = frame.getattr("f_back")?.is(&caller) && {
+        let lasti: u32 = caller.getattr("f_lasti")?.extract()?;
+        lasti == restart.call_offset
+    };
+    if !at_the_call {
+        RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
+        return Ok(None);
+    }
+
+    let directly = match crate::interpframe::called_directly(&frame, &caller)? {
+        Ok(directly) => directly,
+        Err(why) => unreachable!(
+            "the restart was decided only after the caller's link to the frame \
+             it called was read through the calibrated layout, which is how a \
+             link is read here: {why:?}"
+        ),
+    };
+    let code = frame.getattr("f_code")?;
+    if directly && code.is(restart.code.bind(python)) {
         // the whole program's `PY_START` is not needed once the frame exists
         armed::amend(restart.thread, |interest| interest.entering = false);
         restart.phase = Phase::Landing {
             frame: frame.unbind(),
         };
         RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
-        return session::refresh_events(python);
+        session::refresh_events(python)?;
+        return Ok(None);
     }
-    RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
-    Ok(())
+    Ok(Some(abandon(
+        python,
+        &restart,
+        &frame,
+        Abandoned::CalledSomethingElse {
+            function: code.getattr("co_qualname")?.extract()?,
+            directly,
+        },
+    )?))
+}
+
+/// an exception was raised in a frame of this thread — the caller's line, if
+/// it is the caller re-executing it
+///
+/// the fresh frame was not begun, or the restart would be landing rather than
+/// entering, so what raised is the line itself: a load, binding the call's
+/// arguments, or native code it called instead. the exception is in flight in
+/// the caller, and the thread is held with it
+pub(crate) fn raised(
+    python: Python<'_>,
+    exception: &Bound<'_, PyAny>,
+) -> PyResult<Option<StopReason>> {
+    let Some(restart) = RESTART.with(|cell| cell.borrow_mut().take()) else {
+        return Ok(None);
+    };
+    let frame = events::current_frame(python)?;
+    if !matches!(restart.phase, Phase::Entering) || !frame.is(restart.caller.bind(python)) {
+        RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
+        return Ok(None);
+    }
+    Ok(Some(abandon(
+        python,
+        &restart,
+        &frame,
+        Abandoned::CallRaised {
+            error: capture(python, &PyErr::from_value(exception.clone())),
+        },
+    )?))
 }
 
 /// a frame a restart still needs was left before it could finish
@@ -646,6 +805,16 @@ pub(crate) fn returned(python: Python<'_>) -> PyResult<Option<StopReason>> {
         return Ok(None);
     };
     let returning = events::current_frame(python)?;
+    // the caller returning with the call not having built the frame: the call
+    // was the line's last act, and what it called this time was native code
+    if matches!(restart.phase, Phase::Entering) && returning.is(restart.caller.bind(python)) {
+        return Ok(Some(abandon(
+            python,
+            &restart,
+            &returning,
+            Abandoned::NotCalledAgain,
+        )?));
+    }
     let caught = matches!(
         &restart.phase,
         Phase::Propagating(Propagating {

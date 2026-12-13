@@ -399,8 +399,9 @@ pub fn restarted(restarted: &Restarted) -> serde_json::Value {
                 "wait for the next stop rather than asking this one anything \
                  more: it has ended. the stop that arrives is `restarted` at the \
                  first line of the fresh frame, or `restart_abandoned` when the \
-                 restart could not be finished — the frame gone and the call not \
-                 made again. that stop carries **which** of the reasons it was; \
+                 restart could not be finished — the frame gone, and the line not \
+                 run again, run again into something else, or run again and \
+                 raising. that stop carries **which** of the reasons it was; \
                  there is more than one and the list grows, so read it rather \
                  than assuming"
                     .to_string(),
@@ -434,10 +435,11 @@ pub fn restarted(restarted: &Restarted) -> serde_json::Value {
                 "wait for the next stop rather than asking this one anything \
                  more: it has ended. the stop that arrives is `restarted` at the \
                  first line of the fresh frame, or `restart_abandoned` when the \
-                 retry was not made — and that stop carries which of the reasons \
-                 it was, from a list that grows. a breakpoint, an exception \
-                 stop, a pause or a stopped world holding the thread first takes \
-                 the retry off, and then neither arrives"
+                 retry could not be finished — and that stop carries which of \
+                 the reasons it was, from a list that grows. a breakpoint, an \
+                 exception stop or a pause holding the thread first takes the \
+                 retry off, and then neither arrives. a stopped world does not \
+                 take it off"
                     .to_string(),
             );
         }

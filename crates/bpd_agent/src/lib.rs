@@ -513,9 +513,12 @@ fn on_py_start<'py>(
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
-    // and it is the way the frame a restart is waiting for comes into being
-    if restarts::armed_here() {
-        restarts::entered_frame(python)?;
+    // and it is the way the frame a restart is waiting for comes into being —
+    // or the frame of something else its caller's line called instead
+    if restarts::armed_here()
+        && let Some(reason) = restarts::entered_frame(python)?
+    {
+        session::stop(python, events::thread_ident(python)?, reason)?;
     }
     Ok(may_forget_a_code_object(python))
 }
@@ -1236,6 +1239,19 @@ fn on_raise<'py>(
         return Ok(python.None().into_bound(python));
     };
     let _ours = catches::ours();
+    // a restart's caller raising as it re-executes its line is the restart
+    // ending, and said as that rather than as an exception stop: the stop is
+    // the same exception, held at the same place, and it says why the program
+    // raised it. asked before the exception breakpoint's own gate, because it
+    // is armed whether or not the exception breakpoint is
+    if !conditions::evaluating()
+        && restarts::armed_here()
+        && let Some(reason) = restarts::raised(python, exception)?
+    {
+        let _held = held::in_flight(bpd_core::HeldIn::Raise, exception);
+        session::stop(python, events::thread_ident(python)?, reason)?;
+        return Ok(python.None().into_bound(python));
+    }
     // a library raising is not the program raising. it is reported where it
     // first arrives in the program's own code, which is the `RAISE` cpython
     // raises again in that frame — so it is left unrecorded here, and that

@@ -830,6 +830,56 @@ refused because of a `LOAD_GLOBAL` on the frame's own `return` was told the
 caller's line stored into a `__prepare__` namespace, which was wrong in every
 particular
 
+## what the line calls, asked twice and then watched
+
+running the caller's line again loads what it calls again, and a name can hold
+something else by then: a function that rebinds its own global, a `finally` the
+retry's exception passes, a `__del__` the forced return sets off. a frame the
+second pass built would then be a different call, and the stop calling it
+`restarted` would be false
+
+**before anything is let go**, the span up to the call is followed on a symbolic
+stack — every instruction in it is on `BESIDE_THE_CALL`, so that is exact — to
+the load the callable came from. a callable from no load on the line is
+`CalleeNotNamed`. the name is then read the way its opcode reads it, without
+running the program's code: a fast local or a cell through the frame's own
+slots, `LOAD_GLOBAL` through the globals and then the builtins, `LOAD_NAME`
+through the locals first, and a namespace that is not an exact dict is
+`CalleeNotNamed` too, because reading it could run its `__missing__`. what it
+holds has to be an exact function, or an exact bound method of one, running the
+frame's own code — anything else is `CallsSomethingElse`, naming the name and
+what it holds: another function, nothing, or an object of another type
+
+**at the move**, after the program has run, it is asked again, against the
+**object** found the first time: another function object running the same code
+has its own defaults, cells and globals, so it is a different call. the span up
+to the call is asked again too, because the namespace checks are about what the
+program has bound. a line that no longer holds up is
+`no_longer_restartable`, and **the caller is not moved**, so nothing runs a
+second time
+
+**while the line runs again** nothing can be asked in advance: the second pass
+itself runs code — a store on the line drops an object whose `__del__` rebinds
+the name. so the restart watches, and a fresh frame counts as the call only if
+it is begun by the caller **at its call instruction** — `f_back` is the caller
+and the caller's `f_lasti` is the call — called directly, running the frame's
+code. a frame begun anywhere else, a finaliser's included, is not the call and
+is let run. what can happen instead:
+
+| the second pass                                 | `why`                   | held                                     |
+| ----------------------------------------------- | ----------------------- | ---------------------------------------- |
+| began another python frame at the call          | `called_something_else` | where that frame begins                  |
+| raised in the caller before the frame was begun | `call_raised`           | in the caller, with it in flight         |
+| went past the call, or returned, beginning none | `not_called_again`      | at the caller's next line, or its return |
+
+a raise in the caller while the restart waits for its frame is the line's own:
+cpython raises `RAISE` again in every frame an exception propagates into, but the
+fresh frame was never built, so there is none it could have come up from. it is
+held as `call_raised` **before** an exception breakpoint sees it, because the
+exception was raised by a pass over the line the program would not have made.
+the caller's next line, or its return, with no frame begun, means what the call
+made was native code, which begins no frame to see it by
+
 ## the frames restart frame refuses, and what was measured
 
 a **generator, coroutine or async generator** frame, all three, and for one
@@ -877,11 +927,14 @@ to. everything else is read off bytecode first; this is cpython's answer and it
 gives it at the time
 
 so it is reported rather than swallowed. the thread is held where the refusal
-happened, with reason `restart_abandoned`, saying that the frame was forced out
-and returned and that the call was **not** made again. another way to reach it is
-an exception leaving the caller before it reaches a line, and a third is the
-rewind landing somewhere other than the line it asked for — `Abandoned` is
-`non_exhaustive`, and this is not a closed set
+happened, with reason `restart_abandoned`, and its `why` says what became of the
+line. other ways to reach it are an exception leaving the caller before it
+reaches a line, the rewind landing somewhere other than the line it asked for,
+and the four in [what the line calls](#what-the-line-calls-asked-twice-and-then-watched)
+— `Abandoned` is `non_exhaustive`, and this is not a closed set. no sentence is
+added around `why` by either front end: whether the call was made again, made to
+something else or not made at all differs between them, and one fixed sentence
+said the call was **not** made again on stops where it was
 
 no ordinary shape reaches a refusal there. every block shape was measured on
 3.13, 3.14 and 3.14t — a call in a `for` body, a `while` body, a `try`, a

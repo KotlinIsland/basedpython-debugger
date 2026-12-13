@@ -14,9 +14,10 @@ use std::ffi::OsString;
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Abandoned, Again, Arming, Binding, Blocked, Catchpoint, DataBreakpoint, ExceptionClass,
-    FrameId, HeldIn, Midway, Refusal, Restarted, Retrying, Running, SourceBreakpoint, Stack,
-    StepKind, Stop, StopReason, TakenOff, Target, Unrestartable, Watchable,
+    Abandoned, Again, Arming, Binding, Blocked, Catchpoint, DataBreakpoint, Detail, Evaluated,
+    ExceptionClass, FrameId, HeldIn, Holds, Midway, Refusal, Restarted, Retrying, Running,
+    SourceBreakpoint, Stack, StepKind, Stop, StopReason, TakenOff, Target, Unrestartable,
+    Watchable,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -1103,5 +1104,389 @@ fn a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes(
     assert_eq!(
         recorded(&fixture),
         "[('waits', 1), ('waits', 1), ('worker', 10)]"
+    );
+}
+
+/// callers whose line calls through a name the program rebinds, unbinds, or
+/// takes the defaults off — before the retry is asked for, on the way to the
+/// caller, or while the line runs again
+///
+/// `pending_target` is the one a finaliser plays with: the line that calls it
+/// stores into `SLOT` first, and the retry's second pass over the line drops
+/// the `Pending` the first pass left there, which runs its `__del__` **on the
+/// line, before the call**. which `__del__` it is, is the case on the command
+/// line
+const CALLEES: &str = r#"import pathlib
+import sys
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+FAILS = [1]
+
+
+def fallback(value):
+    RAN.append(("fallback", value))
+    return "fallback"
+
+
+def swapping(value):
+    global swapping
+    RAN.append(("swapping", value))
+    if FAILS[0]:
+        FAILS[0] -= 1
+        swapping = fallback
+        raise ValueError("first time")
+    return value
+
+
+def swaps():
+    try:
+        got = swapping(1)
+    except ValueError:
+        got = "caught"
+    RAN.append(("swaps", got))
+
+
+def swapping_late(value):
+    global swapping_late
+    RAN.append(("swapping_late", value))
+    failing = FAILS[0]
+    try:
+        if failing:
+            FAILS[0] -= 1
+            raise ValueError("first time")
+    finally:
+        if failing:
+            swapping_late = fallback
+    return value
+
+
+def swaps_late():
+    try:
+        got = swapping_late(2)
+    except ValueError:
+        got = "caught"
+    RAN.append(("swaps_late", got))
+
+
+def deleting_late(value):
+    RAN.append(("deleting_late", value))
+    try:
+        raise ValueError("first time")
+    finally:
+        del globals()["deleting_late"]
+
+
+def deletes_late():
+    try:
+        got = deleting_late(3)
+    except Exception as error:
+        got = ("caught", type(error).__name__)
+    RAN.append(("deletes_late", got))
+
+
+def defaulted(value=4):
+    RAN.append(("defaulted", value))
+    failing = FAILS[0]
+    try:
+        if failing:
+            FAILS[0] -= 1
+            raise ValueError("first time")
+    finally:
+        if failing:
+            defaulted.__defaults__ = None
+    return value
+
+
+def loses_its_default():
+    try:
+        got = defaulted()
+    except Exception as error:
+        got = ("caught", type(error).__name__)
+    RAN.append(("loses_its_default", got))
+
+
+class Pending:
+    pass
+
+
+def pending_target(value):
+    global SLOT
+    RAN.append(("pending_target", type(value).__name__))
+    if FAILS[0]:
+        FAILS[0] -= 1
+        SLOT = Pending()
+        raise ValueError("first time")
+    return value
+
+
+def rebind_to_fallback(self):
+    global pending_target
+    pending_target = fallback
+
+
+def rebind_to_str(self):
+    global pending_target
+    pending_target = str
+
+
+SLOT = None
+TOKEN = "token"
+
+
+def stores_first():
+    global SLOT
+    try:
+        SLOT = TOKEN; got = pending_target(5)
+    except ValueError:
+        got = "caught"
+    RAN.append(("stores_first", got))
+
+
+FINALISERS = {
+    "finalised_by_the_function": lambda: pending_target,
+    "finalised_into_fallback": lambda: rebind_to_fallback,
+    "finalised_into_str": lambda: rebind_to_str,
+}
+if sys.argv[1] in FINALISERS:
+    Pending.__del__ = FINALISERS[sys.argv[1]]()
+
+CASES = {
+    "swaps": swaps,
+    "swaps_late": swaps_late,
+    "deletes_late": deletes_late,
+    "loses_its_default": loses_its_default,
+    "finalised_by_the_function": stores_first,
+    "finalised_into_fallback": stores_first,
+    "finalised_into_str": stores_first,
+}
+
+ready = 1
+CASES[sys.argv[1]]()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+/// retry the frame a `CALLEES` case raised in, and require that it was arranged
+fn retried(fixture: &Fixture, case: &str) -> (Debuggee, Stop) {
+    let (mut debuggee, raised) = raised_in(fixture, case);
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    retrying(
+        debuggee
+            .restart_frame(stack.frames[0].id, Again::Either)
+            .expect("the retry was arranged"),
+    );
+    (debuggee, raised)
+}
+
+/// the reason a retry was abandoned at the move, which has to be the line
+/// calling something else now
+fn no_longer_calls(stop: &Stop) -> (&str, &Holds) {
+    match abandoned(stop).0 {
+        Abandoned::NoLongerRestartable {
+            reason: Unrestartable::CallsSomethingElse { name, holds, .. },
+        } => (name, holds),
+        other => panic!("expected the line to call something else now, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_callee_that_rebound_its_own_name_before_it_raised_is_refused_a_retry() {
+    // the line calls whatever `swapping` holds, and `swapping` rebound it to
+    // `fallback` before raising. a second pass over the line calls
+    // `fallback`. measured before this was refused: the answer was a retry, the
+    // program ran `fallback`, and no stop ever came
+    let fixture = Fixture::new("retry_swapped", CALLEES);
+    let (mut debuggee, _) = raised_in(&fixture, "swaps");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(
+        said(&stack)[0],
+        ("swapping".to_string(), false),
+        "the stack does not offer what the restart would refuse"
+    );
+
+    let (said, reason) = refused(debuggee.restart_frame(stack.frames[0].id, Again::Either));
+    let Blocked::ThroughTheCaller(Unrestartable::CallsSomethingElse { name, holds, .. }) = &reason
+    else {
+        panic!("expected the line to be refused for what it calls, got {reason:?}")
+    };
+    assert_eq!(&**name, "swapping");
+    assert_eq!(
+        **holds,
+        Holds::Function {
+            qualname: "fallback".to_string(),
+            line: line_of(CALLEES, "def fallback(value):"),
+        }
+    );
+    assert!(said.contains("`swapping` holds `fallback`"), "{said}");
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('swapping', 1), ('swaps', 'caught')]",
+        "nothing was retried, and nothing called `fallback`"
+    );
+}
+
+#[test]
+fn a_callee_that_rebinds_its_name_on_the_way_out_abandons_the_retry_before_the_move() {
+    // checked when the retry was asked for, and true then: the `finally` the
+    // exception runs on its way to the caller is what rebinds the name. so it
+    // is asked again at the move, and the caller is **not moved** — the line is
+    // not run again, and its `except` runs as the program would have
+    let fixture = Fixture::new("retry_swapped_late", CALLEES);
+    let (mut debuggee, _) = retried(&fixture, "swaps_late");
+
+    let stop = landed(&mut debuggee);
+    let (name, holds) = no_longer_calls(&stop);
+    assert_eq!(name, "swapping_late");
+    assert!(
+        matches!(holds, Holds::Function { qualname, .. } if qualname == "fallback"),
+        "{holds:?}"
+    );
+    let said = abandoned(&stop).0.to_string();
+    assert!(said.contains("**not** moved"), "{said}");
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('swapping_late', 2), ('swaps_late', 'caught')]"
+    );
+}
+
+#[test]
+fn a_callee_that_deletes_its_name_on_the_way_out_abandons_the_retry_rather_than_raising() {
+    // with exception breakpoints on, which is how this was found: the second
+    // pass raised `NameError`, and the stop for it said the retry had been
+    // taken off **midway through calling again** — of a call that could never
+    // be made
+    let fixture = Fixture::new("retry_deleted_late", CALLEES);
+    let (mut debuggee, _) = retried(&fixture, "deletes_late");
+
+    let stop = landed(&mut debuggee);
+    let (name, holds) = no_longer_calls(&stop);
+    assert_eq!(name, "deleting_late");
+    assert_eq!(*holds, Holds::Nothing);
+    assert!(stop.taken_off.is_none(), "{:?}", stop.taken_off);
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('deleting_late', 3), ('deletes_late', ('caught', 'ValueError'))]",
+        "the caller's `except` saw the exception the program raised, and no \
+         `NameError` bpd made"
+    );
+}
+
+#[test]
+fn a_call_that_no_longer_binds_when_it_runs_again_is_said_to_have_raised() {
+    // the same object, running the same code, so the move is made — and the
+    // `finally` took its defaults away, so the call no longer binds and raises
+    // `TypeError` in the caller with no frame begun. held there, as that, and
+    // before the exception breakpoint would have called it an ordinary raise
+    let fixture = Fixture::new("retry_lost_default", CALLEES);
+    let (mut debuggee, _) = retried(&fixture, "loses_its_default");
+
+    let stop = landed(&mut debuggee);
+    let (why, line) = abandoned(&stop);
+    let Abandoned::CallRaised { error } = why else {
+        panic!("expected the line to have raised, got {why:?}")
+    };
+    assert_eq!(error.kind, "TypeError", "{error}");
+    assert_eq!(line, line_of(CALLEES, "        got = defaulted()"));
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('defaulted', 4), ('loses_its_default', ('caught', 'TypeError'))]"
+    );
+}
+
+#[test]
+fn a_finaliser_running_the_retried_function_on_the_line_is_not_taken_for_the_call() {
+    // the store before the call drops the `Pending`, and its `__del__` **is**
+    // `pending_target`: a frame of the retried code, begun by the caller, on
+    // the caller's line. it is not the call — the caller is at the store, not
+    // the call instruction — and the retry lands in the call that comes after
+    // it. it used to land in the finaliser
+    let fixture = Fixture::new("retry_finalised_same", CALLEES);
+    let (mut debuggee, _) = retried(&fixture, "finalised_by_the_function");
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Restarted { function, .. } if function == "pending_target"),
+        "{:?}",
+        stop.reason
+    );
+    let frame = debuggee
+        .the_stack(Some(1))
+        .expect("the stack was answered")
+        .frames[0]
+        .id;
+    match debuggee
+        .evaluate(frame, "type(value).__name__", Detail::default())
+        .expect("the expression was evaluated")
+    {
+        Evaluated::Value { value } => assert!(
+            format!("{:?}", value.content).contains("int"),
+            "the frame it landed in was called with {:?}",
+            value.content
+        ),
+        Evaluated::Raised { error } => panic!("{error}"),
+    }
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('pending_target', 'int'), ('pending_target', 'Pending'), \
+         ('pending_target', 'int'), ('stores_first', 5)]"
+    );
+}
+
+#[test]
+fn a_finaliser_that_rebinds_the_name_on_the_line_ends_the_retry_where_the_other_call_begins() {
+    // after the move was checked, and on the line itself: nothing could have
+    // said so in advance. the call begins `fallback` at the call instruction,
+    // and the retry ends there saying what began
+    let fixture = Fixture::new("retry_finalised_fallback", CALLEES);
+    let (mut debuggee, _) = retried(&fixture, "finalised_into_fallback");
+
+    let stop = landed(&mut debuggee);
+    let (why, _) = abandoned(&stop);
+    assert_eq!(
+        *why,
+        Abandoned::CalledSomethingElse {
+            function: "fallback".to_string(),
+            directly: true,
+        }
+    );
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('pending_target', 'int'), ('fallback', 5), ('stores_first', 'fallback')]"
+    );
+}
+
+#[test]
+fn a_finaliser_that_rebinds_the_name_to_native_code_ends_the_retry_when_the_caller_goes_on() {
+    // `str(5)` begins no python frame, so there is no `PY_START` to see it by:
+    // what is seen is the caller reaching its next line with the call made and
+    // no frame built. the retry used to stay armed through it, and report a
+    // later call of the function as the restart
+    let fixture = Fixture::new("retry_finalised_str", CALLEES);
+    let (mut debuggee, _) = retried(&fixture, "finalised_into_str");
+
+    let stop = landed(&mut debuggee);
+    let (why, line) = abandoned(&stop);
+    assert_eq!(*why, Abandoned::NotCalledAgain);
+    assert_eq!(
+        line,
+        line_of(CALLEES, "    RAN.append((\"stores_first\", got))")
+    );
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('pending_target', 'int'), ('stores_first', '5')]"
     );
 }

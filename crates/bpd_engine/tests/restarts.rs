@@ -3885,3 +3885,128 @@ fn a_rewind_from_the_handler_a_with_was_entered_with_leaves_nothing_handled() {
         "the caller caught nothing, so it is handling nothing: {said}"
     );
 }
+
+/// callees that change what their caller's line calls: one before it is asked
+/// to be restarted, one by a finaliser its forced return sets off
+const REBOUND: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+
+
+def fallback(value):
+    RAN.append(("fallback", value))
+    return "fallback"
+
+
+def rebinds_itself(value):
+    global rebinds_itself
+    rebinds_itself = fallback
+    rebound = value
+    return rebound
+
+
+def calls_rebinds_itself():
+    got = rebinds_itself(5)
+    RAN.append(("calls_rebinds_itself", got))
+
+
+class Rebinder:
+    def __del__(self):
+        global finalised_callee
+        finalised_callee = fallback
+
+
+def finalised_callee(value):
+    guard = Rebinder()
+    finalised = value
+    return finalised
+
+
+def calls_finalised_callee():
+    got = finalised_callee(6)
+    RAN.append(("calls_finalised_callee", got))
+
+
+calls_rebinds_itself()
+calls_finalised_callee()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_rewind_whose_callers_line_would_call_something_else_is_refused_by_name() {
+    // `rebinds_itself` rebound its own name before the stop, so running the
+    // caller's line again calls `fallback` — and a frame it built would not be
+    // this call made again
+    let fixture = Fixture::new("rewind_rebound", REBOUND);
+    let mut debuggee = launch(&fixture);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(REBOUND, "    rebound = value"),
+    );
+    let frame = top(&mut debuggee);
+    let (said, why) = refused(debuggee.restart_frame(frame, Again::ThroughTheCaller));
+    let Unrestartable::CallsSomethingElse { name, holds, .. } = &why else {
+        panic!("expected the caller's line to be refused for what it calls, got {why:?}")
+    };
+    assert_eq!(&**name, "rebinds_itself");
+    assert!(
+        matches!(&**holds, bpd_core::Holds::Function { qualname, .. } if qualname == "fallback"),
+        "{holds:?}"
+    );
+    assert!(said.contains("`rebinds_itself` holds `fallback`"), "{said}");
+
+    to_exit(&mut debuggee);
+    let ran = recorded(&fixture);
+    assert!(
+        ran.starts_with("[('calls_rebinds_itself', 5)"),
+        "nothing ran again: {ran}"
+    );
+}
+
+#[test]
+fn a_rewind_a_finaliser_changes_the_callers_line_for_is_abandoned_before_the_move() {
+    // checked when the restart was asked for, and true then. the forced return
+    // drops `guard`, whose `__del__` rebinds the name, so it is asked again at
+    // the caller's line event — and the caller is not moved: the line is not
+    // run again and `fallback` is never called
+    let fixture = Fixture::new("rewind_finalised", REBOUND);
+    let mut debuggee = launch(&fixture);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(REBOUND, "    finalised = value"),
+    );
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart request was answered");
+    assert_eq!(arranged(&restarted).frame.function, "finalised_callee");
+
+    let stop = landed(&mut debuggee);
+    let StopReason::RestartAbandoned { why, .. } = &stop.reason else {
+        panic!(
+            "expected the restart to be abandoned, got {:?}",
+            stop.reason
+        )
+    };
+    let Abandoned::NoLongerRestartable {
+        reason: Unrestartable::CallsSomethingElse { name, holds, .. },
+    } = why
+    else {
+        panic!("expected the line to call something else now, got {why:?}")
+    };
+    assert_eq!(&**name, "finalised_callee");
+    assert!(
+        matches!(&**holds, bpd_core::Holds::Function { qualname, .. } if qualname == "fallback"),
+        "{holds:?}"
+    );
+
+    to_exit(&mut debuggee);
+    let ran = recorded(&fixture);
+    assert!(
+        !ran.contains("('fallback', 6)"),
+        "the line was run again and called what the name holds now: {ran}"
+    );
+}

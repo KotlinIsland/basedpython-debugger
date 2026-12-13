@@ -5280,10 +5280,9 @@ fn restarting(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
         } => (
             "pause",
             format!(
-                "the restart of `{function}` could not be finished: {why}. it \
-                 was forced to return and the call was **not** made again. the \
-                 caller is held at {file}:{line} and line {wanted} is where it \
-                 was going"
+                "the restart of `{function}` could not be finished: {why}. the \
+                 thread is held at {file}:{line}, and line {wanted} of the \
+                 caller is where the restart was going"
             ),
             Vec::new(),
         ),
