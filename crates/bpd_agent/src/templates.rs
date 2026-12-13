@@ -58,7 +58,7 @@ use std::sync::{Arc, RwLock};
 
 use bpd_core::{Binding, SourceBreakpoint, Unbound};
 use pyo3::prelude::*;
-use pyo3::types::PyWeakrefReference;
+use pyo3::types::{PyType, PyWeakrefReference};
 
 use crate::conditions::Plan;
 use crate::events;
@@ -83,6 +83,9 @@ struct Hooks {
     render: Py<PyAny>,
     /// `Template.__init__`, where a template becomes visible
     init: Py<PyAny>,
+    /// `Template` itself, which the census finds the parses made before an
+    /// attach by — see [`census`]
+    template: Py<PyAny>,
     /// the `Node.render_annotated` function itself
     ///
     /// what makes "does this node's class override it" answerable. `TextNode`
@@ -252,6 +255,7 @@ pub(crate) fn resolve_hooks(python: Python<'_>) -> PyResult<bool> {
     write().hooks = Some(Hooks {
         render: render.unbind(),
         init: init.unbind(),
+        template: template.unbind(),
         inherited: inherited.unbind(),
         parser: parser.unbind(),
         filter_expression: filter_expression.unbind(),
@@ -379,7 +383,34 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<BTreeSet<FileId>> {
         // runs, so this cannot happen for the code object the hook is on
         unreachable!("`Template.__init__` returned without `self` in its frame");
     };
+    seen(python, &template)
+}
 
+/// `Template`, when django's template machinery is loaded, for the census to
+/// find the parses the program made before bpd attached
+///
+/// `Template.__init__` is how bpd sees a parse, and one made before an attach
+/// is one that hook never saw: a warm server parsed its templates once and
+/// renders them from its cached loader, which never parses them again. so an
+/// attach looks for every live `Template` the way it looks for every live
+/// function, and walks each as if its `__init__` had just returned
+pub(crate) fn census(python: Python<'_>) -> PyResult<Option<Bound<'_, PyType>>> {
+    if !resolve_hooks(python)? {
+        return Ok(None);
+    }
+    let state = read();
+    let Some(hooks) = &state.hooks else {
+        unreachable!("the hooks were resolved by the call above, and are never unset");
+    };
+    Ok(Some(
+        hooks.template.bind(python).clone().cast_into::<PyType>()?,
+    ))
+}
+
+/// a template that has been built, walked and recorded the way
+/// [`registered`] records the one whose `__init__` just returned
+pub(crate) fn seen(python: Python<'_>, template: &Bound<'_, PyAny>) -> PyResult<BTreeSet<FileId>> {
+    let template = template.clone();
     let origin = template.getattr("origin")?;
     let name = origin.getattr("name")?;
     let Ok(name) = name.extract::<String>() else {

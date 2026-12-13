@@ -451,6 +451,9 @@ fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
 /// function reachable from none of those is held by nothing python can name —
 /// a C extension's static at most — and is not seen
 ///
+/// and every template django holds a parse of, when django is loaded — see
+/// [`crate::templates::census`]
+///
 /// and every file a loaded module came from, whether or not any of its code
 /// is still held: a module that defines no function has run all of its code by
 /// the time bpd arrives, and it was loaded all the same
@@ -498,6 +501,12 @@ pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
         objects = reachable(&gc, objects, &modules, &frames)?;
     }
 
+    // django's `Template` can be subclassed, so its instances are every
+    // object whose type has it in its mro. `is_subclass` against a class whose
+    // metaclass is `type` itself is `PyType_IsSubtype`, a walk of `tp_mro` in
+    // C, and asks the object nothing
+    let template = crate::templates::census(python)?;
+    let mut templates = Vec::new();
     let mut found = Vec::new();
     for object in &objects {
         let kind = object.get_type();
@@ -505,6 +514,11 @@ pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
             if kind.is(held) {
                 found.push(object.getattr(*attribute)?);
             }
+        }
+        if let Some(template) = &template
+            && kind.is_subclass(template)?
+        {
+            templates.push(object.clone());
         }
     }
     for frame in &frames {
@@ -534,6 +548,11 @@ pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
     }
 
     write().census.extend(files);
+    // no breakpoint is set yet, so a template's file has no breakpoint for it
+    // to change the answer of
+    for template in &templates {
+        crate::templates::seen(python, template)?;
+    }
     Ok(())
 }
 

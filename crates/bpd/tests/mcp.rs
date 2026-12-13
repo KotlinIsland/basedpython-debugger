@@ -2117,3 +2117,69 @@ fn a_function_loaded_without_columns_from_a_file_edited_since_is_still_changed()
     target.until("done", PATIENCE);
     assert!(target.ended().success());
 }
+
+/// a warm django: its template parsed and cached before bpd arrives, and
+/// rendered from the cache from then on, so django never parses it again
+#[cfg(unix)]
+fn warm_django() -> String {
+    format!(
+        r#"{}
+import os, time
+get_template("page.html")
+print("ready", flush=True)
+renders = 0
+while not os.path.exists("go"):
+    get_template("page.html").render({{"who": renders}})
+    renders += 1
+    time.sleep(0.005)
+print("done", flush=True)
+"#,
+        bpd_test::django::preamble(false)
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_template_django_parsed_before_attach_binds_and_stops() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let templates = directory.path().join("templates");
+    std::fs::create_dir(&templates).expect("a directory can be made");
+    let page = templates.join("page.html");
+    std::fs::write(&page, "hello\n{{ who }}\nbye\n").expect("the template can be written");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        &warm_django(),
+        &[],
+        |_| {},
+    );
+    let page = page.canonicalize().expect("the template exists");
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+
+    // the parse is the one django holds in its cached loader, made before bpd
+    // was there to see `Template.__init__` return
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({ "breakpoints": [ { "file": page, "line": 2 } ] }),
+    );
+    assert_eq!(set["breakpoints"][0]["bound"], true, "{set}");
+    let hit = client.call("wait", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(hit["outcome"], "stopped", "{hit}");
+    assert_eq!(hit["frames"][0]["line"], 2, "{hit}");
+
+    let detached = client.call("detach", &serde_json::json!({}));
+    assert_eq!(detached["detached"], true, "{detached}");
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    assert!(target.ended().success());
+}
