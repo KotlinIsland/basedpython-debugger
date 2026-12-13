@@ -820,6 +820,29 @@ and one thing cpython accepts that `bpd` refuses: a move in a frame that is
 stack that no longer matches where it is — a function jumped in this way returned
 a value it never computed. only the frame a thread is executing can move
 
+**restarts at an exception stop** — per
+[restarts at an exception stop](docs/development/restarts.md). cpython moves no
+frame while the thread is in a `RAISE` or a `PY_UNWIND`, and it asks that of the
+thread rather than the frame, so a stack held there used to offer restarts that
+then failed — at the entry stop and a step out's landing too. those stops now
+offer none, and refuse naming the event and cpython's sentence
+
+what an exception stop **can** do is **retry** a frame: the exception propagates
+as the program's own unwinding, each frame it leaves runs its cleanup once, and
+at the line event cpython delivers in the caller's handler, before the handler
+runs anything, the caller is moved back to the call. measured on 3.13, 3.14,
+3.14t and 3.15. it reaches the calls with a handler around them that reaches a
+line before running program code — about one call site in ten of the stdlib —
+and is refused elsewhere naming which part is missing. `restartFrame` and
+`restart_frame` reach it; nothing new was added to either protocol
+
+of the rest of a lisp debugger's restarts, **use a value** in place of the
+raising expression is impossible — the raising instruction never completes and
+nothing resumes it — and **return a value** from a frame was measured possible on
+the same narrow set of calls and is not built. stopping at an uncaught exception
+**before** its frames are gone means deciding at the raise that nothing will
+catch it, which code that has not run yet decides, and is not built either
+
 ### M10 — hot code replacement · done
 
 replace the code a live process is running with the code that is now on disk,
