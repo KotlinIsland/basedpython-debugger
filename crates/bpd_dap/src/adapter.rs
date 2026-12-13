@@ -451,6 +451,7 @@ impl Reporting for Unheard {
     fn blind_to(&mut self, _: bpd_core::Blindspot) {}
     fn attached(&mut self, _: SessionId) {}
     fn recomposed(&mut self, _: bpd_core::Recomposed) {}
+    fn missed(&mut self, _: bpd_core::Missed) {}
 }
 
 /// ask the debuggee to end, the way it can handle, if one was ever started
@@ -5157,7 +5158,7 @@ fn caught(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
                     "catchpoint {catchpoints:?} caught `{event}({})` at {}, before it \
                      happened",
                     arguments.join(", "),
-                    bpd_core::place(file, *line)
+                    bpd_core::caught_at(file.as_deref(), *line)
                 ),
                 Vec::new(),
             )
@@ -5176,7 +5177,7 @@ fn caught(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
                 "the {part} `{expression}` of catchpoint {catchpoint} raised {error} \
                  deciding `{event}` at {}. the program is held rather than resumed: \
                  an expression that raised has not said `false`",
-                bpd_core::place(file, *line)
+                bpd_core::caught_at(file.as_deref(), *line)
             ),
             Vec::new(),
         ),
@@ -5694,12 +5695,30 @@ impl<'a> Events<'a> {
 }
 
 impl Reporting for Events<'_> {
+    /// a logpoint's message, and a catchpoint's, on `stdout`
+    ///
+    /// with no `source` and no `line` for a catchpoint's on a thread with no
+    /// python frame, rather than ones that name somewhere it was not
     fn logged(&mut self, record: LogRecord) {
-        self.emit(&serde_json::json!({
+        let mut output = serde_json::json!({
             "category": "stdout",
             "output": format!("{}\n", record.message),
-            "source": source_of(&record.file),
-            "line": record.line,
+        });
+        if let (Some(file), Some(line)) = (&record.file, record.line) {
+            output["source"] = source_of(file);
+            output["line"] = line.into();
+        }
+        self.emit(&output);
+    }
+
+    /// a catchpoint named an event bpd did not stop for
+    ///
+    /// on `important`, as a blind spot is: it is the one message that says a
+    /// catchpoint's silence is not the event's absence
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        self.emit(&serde_json::json!({
+            "category": "important",
+            "output": format!("{missed}\n"),
         }));
     }
 

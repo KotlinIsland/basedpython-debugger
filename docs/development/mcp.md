@@ -482,19 +482,20 @@ asymmetry between the two front ends: this server writes nothing that is not an
 answer, so a fact that arrives while the program is running is **kept and handed
 over on the next answer**:
 
-| what the debugger says                            | where an agent finds it                                                                                       |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| a logpoint's record                               | the `logged` key of the next answer                                                                           |
-| a pause armed while the program ran               | `pause_armed_while_running` under `logged`                                                                    |
-| a child the program started                       | `spawned.started`                                                                                             |
-| a way of starting a child this interpreter hides  | `spawned.cannot_see`, beside the children rather than instead of them                                         |
-| a debugged fork joining                           | `attached.sessions`, and the `sessions` tool afterwards                                                       |
-| a trace record the ui runtime wrote while watched | `recompositions.records`, at most two hundred; `dropped` counts the rest and what the program's queue dropped |
-| a thread stopping                                 | `outcome: stopped`, with the frames                                                                           |
-| the program exiting                               | `outcome: exited`, with `exit_code` and `output_complete`                                                     |
-| the program ending with threads still held        | `outcome: finishing`, with `held`                                                                             |
-| the program being over with no exit bpd can read  | `outcome: ended`, deliberately with no `exit_code` field at all                                               |
-| a deadline passing with the program still running | `outcome: timed_out`, with `waited_ms`                                                                        |
+| what the debugger says                             | where an agent finds it                                                                                       |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| a logpoint's record                                | the `logged` key of the next answer                                                                           |
+| a pause armed while the program ran                | `pause_armed_while_running` under `logged`                                                                    |
+| a child the program started                        | `spawned.started`                                                                                             |
+| a way of starting a child this interpreter hides   | `spawned.cannot_see`, beside the children rather than instead of them                                         |
+| a debugged fork joining                            | `attached.sessions`, and the `sessions` tool afterwards                                                       |
+| a catch a catchpoint named and bpd did not stop at | `missed.catches`, with `silence_is_not_evidence`; at most fifty, and `dropped` counts the rest                |
+| a trace record the ui runtime wrote while watched  | `recompositions.records`, at most two hundred; `dropped` counts the rest and what the program's queue dropped |
+| a thread stopping                                  | `outcome: stopped`, with the frames                                                                           |
+| the program exiting                                | `outcome: exited`, with `exit_code` and `output_complete`                                                     |
+| the program ending with threads still held         | `outcome: finishing`, with `held`                                                                             |
+| the program being over with no exit bpd can read   | `outcome: ended`, deliberately with no `exit_code` field at all                                               |
+| a deadline passing with the program still running  | `outcome: timed_out`, with `waited_ms`                                                                        |
 
 `output_complete` is on **every** exit rather than only the one where something
 is wrong, and that is the point of it: a field that appeared only on failure

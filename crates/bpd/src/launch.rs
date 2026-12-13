@@ -213,6 +213,11 @@ impl bpd_core::Reporting for Watching {
              sent {recomposed:?}"
         )
     }
+
+    /// a catchpoint missed an event. `bpd launch` sets none
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        unreachable!("`bpd launch` sets no catchpoint, and the agent said: {missed}")
+    }
 }
 
 impl Watching {

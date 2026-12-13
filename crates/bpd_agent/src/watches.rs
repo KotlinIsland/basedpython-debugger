@@ -618,7 +618,7 @@ fn writing_frame(python: Python<'_>) -> Option<Bound<'_, PyAny>> {
 fn where_written(frame: &Bound<'_, PyAny>) -> PyResult<(String, u32, String)> {
     let code = frame.getattr("f_code")?;
     Ok((
-        code.getattr("co_filename")?.extract()?,
+        frames::filename(&code)?,
         frames::line_now(frame)?,
         code.getattr("co_qualname")?.extract()?,
     ))
@@ -748,8 +748,8 @@ pub(crate) fn reached(python: Python<'_>, thread: u64) -> PyResult<Option<StopRe
     let frame = landing.frame.bind(python);
     let (file, line) = frames::file_and_line(frame)?;
     let at = conditions::Location {
-        file: &file,
-        line,
+        file: Some(&file),
+        line: Some(line),
         thread,
     };
 

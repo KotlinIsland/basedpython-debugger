@@ -171,7 +171,7 @@ pub(crate) fn is_library(code: &Bound<'_, PyAny>) -> PyResult<bool> {
         return Ok(false);
     }
     prepare(code.py())?;
-    let file: String = code.getattr("co_filename")?.extract()?;
+    let file: String = crate::frames::filename(code)?;
     let mut state = state();
     if let Some(known) = state.known.get(&file) {
         return Ok(*known);

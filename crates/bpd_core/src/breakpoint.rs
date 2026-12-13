@@ -180,9 +180,12 @@ pub struct LogRecord {
     /// the breakpoint that produced it
     pub breakpoint: u32,
     /// the `co_filename` of the code object that was running
-    pub file: String,
-    /// the line it was produced on
-    pub line: u32,
+    ///
+    /// `None` only for a catchpoint's record, of an event raised on a thread
+    /// with no python frame: a breakpoint is always at a line
+    pub file: Option<String>,
+    /// the line it was produced on, `None` with `file`
+    pub line: Option<u32>,
     /// the interpreter's identity for the thread that produced it
     pub thread: u64,
     /// which qualifying hit of that breakpoint this was, counting from one

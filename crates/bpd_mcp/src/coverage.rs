@@ -288,6 +288,14 @@ pub const fn carriage_of(told: Told) -> Carried {
              on",
         ),
 
+        // its own key, and not beside the logs: a record says a catchpoint
+        // decided, and this says none could
+        Told::Missed => Carried::Pulled(
+            "the `missed` key of the next answer: each catch with its \
+             catchpoints, event and why bpd did not stop, the sentence beside \
+             it, and `silence_is_not_evidence` as the field to act on",
+        ),
+
         Told::Attached => Carried::Pulled(
             "`attached.sessions` on the next answer, and the `sessions` tool \
              afterwards. both, because MCP has no push and a **held** process \

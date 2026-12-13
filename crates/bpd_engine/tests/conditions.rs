@@ -949,14 +949,17 @@ fn a_logpoint_reports_what_the_frame_held_and_does_not_stop() {
             .map(|record| (record.hit, record.message.as_str(), record.line))
             .collect::<Vec<_>>(),
         [
-            (1, "value=1 doubled=2 literal={brace}", at_line),
-            (2, "value=2 doubled=4 literal={brace}", at_line),
-            (3, "value=3 doubled=6 literal={brace}", at_line),
+            (1, "value=1 doubled=2 literal={brace}", Some(at_line)),
+            (2, "value=2 doubled=4 literal={brace}", Some(at_line)),
+            (3, "value=3 doubled=6 literal={brace}", Some(at_line)),
         ]
     );
     for record in &logs.records {
         assert_eq!(record.breakpoint, 7);
-        assert_eq!(Path::new(&record.file), fixture.path());
+        assert_eq!(
+            record.file.as_deref().map(Path::new),
+            Some(fixture.path().as_path())
+        );
     }
 }
 
@@ -1132,6 +1135,10 @@ impl bpd_core::Reporting for Counted {
 
     fn recomposed(&mut self, recomposed: bpd_core::Recomposed) {
         panic!("this program has no ui runtime, and the agent sent {recomposed:?}")
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("this program sets no catchpoint, and the agent said: {missed}")
     }
 }
 

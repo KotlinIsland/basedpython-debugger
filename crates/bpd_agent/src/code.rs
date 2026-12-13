@@ -126,8 +126,11 @@ pub(crate) fn register(code: &Bound<'_, PyAny>) -> PyResult<Registered> {
     let attribute = code.getattr("co_filename")?;
     // borrowed, not copied: this runs once per code object in the program, and
     // the answer for a filename that is already known is a lookup and nothing
-    // else
-    let filename: Cow<'_, str> = attribute.extract()?;
+    // else. one that is not utf-8 is spelled as `frames::filename` spells it
+    let filename: Cow<'_, str> = match attribute.extract() {
+        Ok(filename) => filename,
+        Err(_) => Cow::Owned(crate::frames::filename(code)?),
+    };
     let address = code.as_ptr() as usize;
 
     // the second attribute this path reads, and it buys the invariant that
@@ -296,7 +299,7 @@ pub(crate) fn adopt(
     wanted: &FileId,
     module: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    let filename: String = module.getattr("co_filename")?.extract()?;
+    let filename: String = crate::frames::filename(module)?;
     debug_assert_eq!(
         module.getattr("co_qualname")?.extract::<String>()?,
         "<module>",
@@ -396,7 +399,7 @@ fn descend(
 
 /// read one code object's line table
 fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
-    let filename: String = code.getattr("co_filename")?.extract()?;
+    let filename: String = crate::frames::filename(code)?;
     let qualname: String = code.getattr("co_qualname")?.extract()?;
     let first_line: u32 = code.getattr("co_firstlineno")?.extract()?;
 
@@ -466,14 +469,14 @@ fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
 /// attribute read through it. the four kinds looked for cannot be subclassed,
 /// so an exact type check is every instance of them
 pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
-    let types = PyModule::import(python, "types")?;
+    let types = crate::stdlib::types(python)?;
     let held_by = [
         (types.getattr("FunctionType")?, "__code__"),
         (types.getattr("GeneratorType")?, "gi_code"),
         (types.getattr("CoroutineType")?, "cr_code"),
         (types.getattr("AsyncGeneratorType")?, "ag_code"),
     ];
-    let gc = PyModule::import(python, "gc")?;
+    let gc = crate::stdlib::gc(python)?;
     let modules = PyModule::import(python, "sys")?
         .getattr("modules")?
         .cast_into::<PyDict>()?;
@@ -530,7 +533,7 @@ pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
         if let Registered::First(id) | Registered::Again(id) = register(code)? {
             files.insert(id);
         }
-        let filename: String = code.getattr("co_filename")?.extract()?;
+        let filename: String = crate::frames::filename(code)?;
         if let Ok(id) = identity_of(&filename) {
             files.insert(id);
         }

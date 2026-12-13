@@ -38,6 +38,13 @@ three groups come out of it:
     about a *line* is a claim about
 - **attach** — where `bpd`'s fixed cost goes
 
+and one more that is the `session` group's `startup` rows, `bare` and `bpd`,
+again:
+
+- **start** — the same two rows where debugpy is not needed, since `session`
+    refuses to run without it. it is what a change to the way to a program's
+    first line is measured with, on any machine, rather than said
+
 nothing takes a debugger's word for anything. every workload's exit code is the
 answer it computed, and the benchmark asserts it is zero; the breakpoint rows
 assert the breakpoint bound, bound to the line asked for, and was hit exactly as
@@ -84,6 +91,18 @@ to reproduce:
 cargo build --release -p bpd_agent
 BPD_BENCH_DEBUGPY=/path/to/venv/bin/python cargo bench --bench overhead
 ```
+
+and the `start` group alone, with no debugpy anywhere, to compare two trees'
+way to the first line — each with its own release agent built first, since the
+benchmark stages whatever `target/release` holds and does not build it:
+
+```sh
+cargo build --release -p bpd_agent
+cargo bench --bench overhead -- start
+```
+
+the benchmark stops with debugpy's refusal at the `session` group after it,
+once the `start` figures are written
 
 ## the whole session, in milliseconds
 

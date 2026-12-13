@@ -1437,3 +1437,30 @@ fn a_breakpoint_binds_in_a_module_compiled_again_by_a_reload() {
         "done"
     );
 }
+
+#[test]
+fn code_whose_file_name_utf8_cannot_hold_runs_under_bpd_as_it_runs_without() {
+    // `compile` takes any `str` as a file name, and one decoded from a path
+    // that is not utf-8 holds a lone surrogate. bpd read it as utf-8 when the
+    // code started, and the failure was raised into the program's `exec`. a
+    // breakpoint on the program is what has bpd reading every code object
+    let source = r#"import sys
+
+code = compile("value = 1\nvalue += 1\n", "caf\udce9.py", "exec")
+try:
+    exec(code, {})
+except BaseException as error:
+    print("the program saw", type(error).__name__, error, file=sys.stderr)
+    sys.exit(7)
+"#;
+    let fixture = Fixture::new("surrogate", source);
+    let mut debuggee = launch(&fixture);
+    debuggee
+        .set_breakpoints(at(
+            &fixture.path(),
+            &[(1, line_of(source, "code = compile"))],
+        ))
+        .expect("the breakpoint was answered");
+    to_stop(&mut debuggee);
+    finish(debuggee);
+}

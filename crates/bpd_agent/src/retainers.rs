@@ -83,15 +83,13 @@ fn described(object: &Bound<'_, PyAny>) -> PyResult<String> {
 ///
 /// # errors
 ///
-/// when the interpreter refuses a call this makes — `gc` is imported by the
-/// agent rather than by the program, and importing it is safe because it is a
-/// builtin module that is always already there
+/// when the interpreter refuses a call this makes
 pub(crate) fn holding(
     python: Python<'_>,
     target: &Bound<'_, PyAny>,
     mode: bpd_core::Mode,
 ) -> PyResult<Retainers> {
-    let gc = python.import("gc")?;
+    let gc = crate::stdlib::gc(python)?;
     let referrers = gc.getattr("get_referrers")?.call1((target,))?;
 
     let mut holders: Vec<Bound<'_, PyAny>> = Vec::new();
@@ -162,8 +160,7 @@ fn owner_of<'py>(
     python: Python<'py>,
     table: &Bound<'py, PyDict>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let referrers = python
-        .import("gc")?
+    let referrers = crate::stdlib::gc(python)?
         .getattr("get_referrers")?
         .call1((table,))?;
 

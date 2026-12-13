@@ -130,9 +130,11 @@ dependencies = [
 name = "bpd_agent"
 version = "0.0.1-a7"
 dependencies = [
+ "aho-corasick",
  "bpd_core",
  "bpd_protocol",
  "bpd_test",
+ "libc",
  "pyo3",
  "pyo3-build-config",
  "rustix",

@@ -27,7 +27,8 @@
 //! is per version and would be one more thing hand-maintained against an
 //! interpreter that renumbers opcodes every release; `dis` is the interpreter's
 //! own answer about its own bytecode. it costs an import into the debuggee, on
-//! the request path and never on the event path
+//! the request path and never on the event path, and never the program's own
+//! — see [`crate::stdlib`]
 //!
 //! the request is usually a **stack**, not a restart. a stack says of every
 //! frame whether restart frame would take it up — so that a client offers the
@@ -620,7 +621,7 @@ fn read(code: &Bound<'_, PyAny>) -> PyResult<Arc<Read>> {
 /// the only thing that knows how to read its own bytecode, and it renumbers
 /// opcodes between releases. read through [`read`], which keeps the answer
 fn instructions(code: &Bound<'_, PyAny>) -> PyResult<Vec<Instruction>> {
-    let dis = code.py().import("dis")?;
+    let dis = crate::stdlib::dis(code.py())?;
     let mut read = Vec::new();
     for entry in dis.call_method1("get_instructions", (code,))?.try_iter()? {
         let entry = entry?;

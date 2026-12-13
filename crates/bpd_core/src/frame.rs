@@ -80,6 +80,15 @@ pub const NO_LINE: &str = "no line: the interpreter reports line 0, which no fil
                            source line is behind. `by run` gives code the transpiler wrote on its \
                            own — a runtime helper — line 0 of the `.by`";
 
+/// where a catch was made, as a reader is shown it: [`place`], or that the
+/// thread had no python frame — see `StopReason::Caught`
+pub fn caught_at(file: Option<&str>, line: Option<u32>) -> String {
+    match (file, line) {
+        (Some(file), Some(line)) => place(file, line),
+        _ => "no line: the thread had no python frame on it".to_string(),
+    }
+}
+
 /// a location as a reader is shown it: `file:line`, or the file and that the
 /// location is at no line of it — see [`NO_LINE`]
 pub fn place(file: &str, line: u32) -> String {

@@ -152,6 +152,19 @@ pub enum Refusal {
         held: Vec<u64>,
     },
 
+    /// a step was asked of a thread held with no python frame on it
+    ///
+    /// a catch on a thread started on a builtin, or in the print of an
+    /// uncaught exception. a step is a line of a frame reached from this one,
+    /// and there is no frame here for one to start from. the thread is still
+    /// held: a resume lets it go
+    NoFrameToStepFrom {
+        /// the stop that was asked to step
+        stop: u64,
+        /// the thread it holds
+        thread: u64,
+    },
+
     /// that thread is not one this agent is holding
     ///
     /// resuming a thread that is running is not a no-op to report quietly: the
@@ -401,6 +414,12 @@ impl std::fmt::Display for Refusal {
                  template frame, so it has no template context. a template frame \
                  appears in the stack above the `Node.render_annotated` frame \
                  that renders it — ask for the stack and pick one"
+            ),
+            Self::NoFrameToStepFrom { stop, thread } => write!(
+                formatter,
+                "stop {stop} holds thread {thread} with no python frame on it, so \
+                 there is no line for a step to start from. it is still held: a \
+                 resume lets it go"
             ),
             Self::NoSuchStop { stop, held } => write!(
                 formatter,

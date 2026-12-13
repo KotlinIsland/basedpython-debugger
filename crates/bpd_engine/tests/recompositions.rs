@@ -1240,6 +1240,10 @@ impl Reporting for Forking {
         self.dropped += recomposed.dropped_before;
         self.records.push(recomposed.record);
     }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        panic!("no catchpoint was set, and the agent said: {missed}")
+    }
 }
 
 /// a program that forks while watched, whose child records before and after a
