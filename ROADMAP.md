@@ -699,8 +699,9 @@ what it does that this will not is `:480`, "Will reattempt using pydevd", which
 shells out to gdb. so the contrast is not "PEP 768 versus injection", it is that
 `bpd` needs no python of its own to attach and never falls back
 
-**measured, and it moves this milestone**: on macOS PEP 768 needs privileges
-this project cannot assume. `sys.remote_exec` on 3.14 refuses with
+**measured twice, and the first reading went too far.** on macOS PEP 768 needs
+a task port, and a caller without an entitlement for one is refused.
+`sys.remote_exec` on 3.14 says
 
 ```text
 PermissionError: Cannot get task port for PID 69506 (kern_return_t: 5).
@@ -708,17 +709,21 @@ This typically requires running as root or having the
 'com.apple.system-task-ports' entitlement.
 ```
 
-and it refuses the same way when the caller is the target's **own parent**, so
-it is a blanket `task_for_pid` restriction rather than anything about process
-relationship. writing the protocol in rust does not change that: the restriction
-is the kernel's, and it applies to whoever reads the memory
+and says it the same way when the caller is the target's **own parent**. that
+was read as "macos needs root", and it does not. measured 2026-12-13 on macos
+26.5.2 with SIP on and developer mode off, as a normal user: a caller ad-hoc
+signed with `com.apple.security.cs.debugger` gets the task port with no prompt,
+and a copy of the interpreter signed that way ran `sys.remote_exec` through to
+the script running in the target, on 3.14, 3.14t and 3.15, against a process
+that was not its child
 
-so attach is a **linux-first** feature, and the honest consequence is that the
-one machine this project has been developed on cannot run it without `sudo`
-— which means nobody here can watch it work, which is the bar this page sets.
-what has to come with M8 is therefore a refusal naming the entitlement and the
-remedy, and a decision about whether an unverifiable-on-macOS milestone is
-started before the cross-platform work it depends on
+the entitlement is the caller's, and bpd is the caller, since it speaks the
+protocol itself. so what M8 needs on macos is a `bpd` signed with
+`com.apple.security.cs.debugger`, the one the macos wheels ship included, and a
+refusal naming the entitlement when the binary running does not carry it. two
+cases are not measured: a user outside the `_developer` group, and a target
+built with the hardened runtime and without `get-task-allow`, which the
+python.org framework build may be
 
 **one thing that was not waiting for any of it has been fixed.** `bpd doctor`
 read `RemoteDebug::Available` — a fact about the **interpreter** — and printed

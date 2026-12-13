@@ -345,13 +345,13 @@ signal handler trick, and there will not be. those techniques work until they
 corrupt a process, and a debugger that can corrupt the program it is measuring
 is not a debugger
 
-what holds it up is not the protocol. on macos PEP 768 needs a task port, which
-`sys.remote_exec` cannot get without root or the
-`com.apple.system-task-ports` entitlement — measured, and it refuses the same
-way for a target's own parent, so it is the kernel's restriction rather than
-anything about the caller. writing the protocol in rust does not change it.
-so attach is linux first, and the machine this was developed on cannot watch it
-work
+on macos PEP 768 needs a task port, and the kernel gives one only to a caller
+entitled to it: an unentitled `sys.remote_exec` is refused, even by the
+target's own parent, and a caller ad-hoc signed with
+`com.apple.security.cs.debugger` is not — measured as a normal user with SIP on,
+against a process that was not its child. so a `bpd` that attaches on macos
+carries that entitlement in its own signature, and one that does not refuses,
+naming it
 
 ## threads and free-threading
 
