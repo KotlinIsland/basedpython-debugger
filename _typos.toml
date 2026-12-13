@@ -1,2 +1,7 @@
 [files]
 extend-exclude = ["uv.lock", "Cargo.lock"]
+
+[default.extend-words]
+# `caf` is the first three letters of `caf\u{e9}` in a test of how a path
+# with a non-ascii character is spelled as a python literal
+caf = "caf"
