@@ -220,12 +220,17 @@ was taken off
     **before** its `PUSH_EXC_INFO`, and the move then pops the raw exception as
     though it were a saved one — so the exception being discarded becomes what
     `sys.exception()` answers for the rest of the run, outside every handler. the
-    value `sys.exception()` had when the exception left the frame is recorded then
-    and put back with `PyErr_SetHandledException` after the move. measured, and
-    pinned in a bare interpreter by
+    retry's move is put right the way every move out of a handler is, by
+    `crates/bpd_agent/src/handled.rs`: what the frame's stack holds is read
+    before the move, and what `sys.exception()` said is put back with
+    `PyErr_SetHandledException` when the deepest slot the move popped was the
+    exception a handler was entered with — see
+    [jumps](jumps.md#a-move-out-of-a-handler-and-the-exception-it-was-handling).
+    measured, and pinned in a bare interpreter by
     `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`
     — if cpython stops doing it, the put back is a no-op rather than the thing
-    holding the line
+    holding the line. the only exception in flight the retry's move pops is the
+    one it was asked to discard, and the agent asserts that rather than saying it
 - **the caller's unbound locals.** cpython binds every unbound local of a moved
     frame to `None` and warns about it into the program's stderr. the line runs
     again from its start and was checked against those names as the program left

@@ -2525,6 +2525,15 @@ fn a_frame_inside_a_finally_handling_an_exception_is_forced_out_cleanly() {
         .restart_frame(frame, Again::ThroughTheCaller)
         .expect("the restart was arranged");
     assert_eq!(arranged(&restarted).frame.function, "stranded");
+    // and the `ValueError` the `finally` is running for is in flight: forced
+    // out, the frame never re-raises it — the answer says so rather than
+    // leaving it to be noticed missing
+    let thrown: Vec<(&str, &str)> = arranged(&restarted)
+        .discarding
+        .iter()
+        .map(|error| (error.kind.as_str(), error.message.as_str()))
+        .collect();
+    assert_eq!(thrown, [("ValueError", "up")]);
 
     landed(&mut debuggee);
     to_exit(&mut debuggee);
@@ -3784,4 +3793,95 @@ fn an_error_answering_a_request_is_a_refusal_and_never_reaches_the_program() {
     // raised into it here would have ended it at `total = seed + 1`
     to_exit(&mut debuggee);
     assert_eq!(recorded(&fixture), "[('plain', 2)]");
+}
+
+/// a callee held in the handler its `with` was entered with, and a caller that
+/// records what `sys.exception()` says once the restarted call is done
+const HANDLED: &str = r#"import pathlib
+import sys
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+FAILS = [1]
+
+
+class Opened:
+    def __enter__(self):
+        RAN.append("enter")
+        return self
+
+    def __exit__(self, *unused):
+        RAN.append("exit")
+        return False
+
+
+def with_callee(value):
+    with Opened():
+        if FAILS[0]:
+            FAILS[0] -= 1
+            raise ValueError("in flight")
+    return value
+
+
+def calls_with_callee():
+    got = with_callee(23)
+    RAN.append(("calls_with_callee", got, repr(sys.exception())))
+
+
+calls_with_callee()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_rewind_from_the_handler_a_with_was_entered_with_leaves_nothing_handled() {
+    // the forced return is a move like a jump, and from a `with`'s handler line
+    // cpython's move made the exception it threw away `sys.exception()` — for
+    // the caller, which caught nothing, for the rest of its run. the rewind is
+    // what reaches the caller, so it is what said it there
+    let fixture = Fixture::new("rewind_from_with", HANDLED);
+    let mut debuggee = launch(&fixture);
+    let with = line_of(HANDLED, "    with Opened():");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), with)])
+        .expect("the breakpoint request was answered");
+    for _ in 0..2 {
+        match debuggee
+            .run(&mut bpd_test::reporting::Unreported)
+            .expect("the debuggee was resumed")
+        {
+            Running::Stopped { .. } => {}
+            other => panic!("expected a breakpoint stop, got {other:?}"),
+        }
+    }
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart request was answered");
+    let restarting = arranged(&restarted);
+    let thrown: Vec<(&str, &str)> = restarting
+        .discarding
+        .iter()
+        .map(|error| (error.kind.as_str(), error.message.as_str()))
+        .collect();
+    assert_eq!(thrown, [("ValueError", "in flight")], "{restarting:?}");
+    assert!(
+        restarting
+            .told()
+            .iter()
+            .any(|said| said.contains("exception in flight was thrown away")),
+        "{:?}",
+        restarting.told()
+    );
+
+    landed(&mut debuggee);
+    to_exit(&mut debuggee);
+    let said = recorded(&fixture);
+    assert!(
+        said.contains("('calls_with_callee', 23, 'None')"),
+        "the caller caught nothing, so it is handling nothing: {said}"
+    );
 }

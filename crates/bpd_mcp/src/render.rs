@@ -336,6 +336,7 @@ pub fn jumped(jump: &Jumped) -> serde_json::Value {
             from,
             bound_to_none,
             unannounced,
+            discarding,
         } => {
             notes.push(format!(
                 "the thread is still held, at {}. the lines between {from} and \
@@ -362,6 +363,7 @@ pub fn jumped(jump: &Jumped) -> serde_json::Value {
                      jump made"
                 ));
             }
+            notes.extend(bpd_core::discarding_told(discarding));
         }
         Jump::Refused { wanted, error } => notes.push(format!(
             "cpython refused the move to line {wanted} — `{error}` — and the \

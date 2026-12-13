@@ -143,6 +143,10 @@ pub struct Restarting {
     /// the answer is made and a client reading its locals then reads these
     pub bound_to_none: Vec<String>,
 
+    /// exceptions in flight in the forced-out frame, which the move out of it
+    /// threw away — see [`discarding_told`]
+    pub discarding: Vec<PythonError>,
+
     /// breakpoints this restart passes over, on either of the two lines it
     /// moves to
     ///
@@ -195,6 +199,9 @@ impl Restarting {
                 self.frame.function, self.frame.line,
             ));
         }
+        if let Some(discarded) = discarding_told(&self.discarding) {
+            told.push(discarded);
+        }
         if !self.finalising.is_empty() {
             told.push(format!(
                 "{} in `{}` are ones bpd can see run code when they are \
@@ -246,6 +253,42 @@ fn named(names: &[String]) -> String {
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// what a move out of a handler did with the exceptions in flight there
+///
+/// one sentence, in one place, for every answer that moves a frame — a jump, a
+/// reset, a rewind's forced return and an unwind's — because each of them can
+/// be made from inside a `finally` the exception is running, or at a `with`
+/// line before its `__exit__` has been called, and each then **throws the
+/// exception away**: cpython's move pops it off the frame's stack with
+/// everything else. the program would have re-raised it, or handed it to
+/// `__exit__`, and it will now do neither
+///
+/// an exception an `except` already caught is not one of these. the handler
+/// took it, and leaving the handler early is not discarding anything that was
+/// going anywhere
+///
+/// `None` when there was nothing in flight, which is almost always
+#[must_use]
+pub fn discarding_told(discarding: &[PythonError]) -> Option<String> {
+    if discarding.is_empty() {
+        return None;
+    }
+    let listed = discarding
+        .iter()
+        .map(|error| format!("`{error}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "**an exception in flight was thrown away:** {listed} had not been \
+         caught where the frame was — a `finally` that would re-raise it, an \
+         `except` that had not matched it yet, or a `with` line before \
+         `__exit__` saw it — and the move dropped it with the rest of the \
+         frame's stack. it will not be raised and no `__exit__` will see it. \
+         `sys.exception()` is put back to what was being handled outside that \
+         block",
+    ))
 }
 
 /// what retrying a frame from an exception stop arranged
@@ -491,6 +534,9 @@ pub enum Jump {
         /// execution of it. it is still set, and it fires the next time the line
         /// runs
         unannounced: Vec<u32>,
+        /// exceptions in flight where the frame was, which the move threw away
+        /// — see [`discarding_told`]
+        discarding: Vec<PythonError>,
     },
 
     /// cpython refused it, and the frame did not move
@@ -1225,6 +1271,10 @@ pub struct Reset {
     /// so these are emptied afterwards, and this is which ones. a name here is
     /// unbound now, which is **not** the same as bound to `None`
     pub emptied: Vec<String>,
+
+    /// exceptions in flight where the frame was, which sending it back to its
+    /// first line threw away — see [`discarding_told`]
+    pub discarding: Vec<PythonError>,
 }
 
 impl Reset {
@@ -1254,6 +1304,9 @@ impl Reset {
                  is still open and will be entered a second time"
                     .to_string(),
             );
+        }
+        if let Some(discarded) = discarding_told(&self.discarding) {
+            said.push(discarded);
         }
         if !self.emptied.is_empty() {
             said.push(format!(
@@ -1319,6 +1372,16 @@ pub struct Discarded {
     /// open is open for the rest of the run with nothing left that could close
     /// it. forcing a frame out is a jump, and a jump runs no block cleanup
     pub inside_a_block: bool,
+
+    /// exceptions in flight in it, which forcing it out throws away — see
+    /// [`discarding_told`]
+    ///
+    /// read where the frame is when the answer is made. every frame but the
+    /// innermost is forced out later, at its next line event, and what runs in
+    /// between is the tail of its call line — which
+    /// [`Unresettable::ATailWouldRun`] holds to loads and stores, none of which
+    /// takes an exception off the stack or puts one on
+    pub discarding: Vec<PythonError>,
 }
 
 impl Unwinding {
@@ -1373,6 +1436,14 @@ impl Unwinding {
                     "they are"
                 }
             ));
+        }
+        let discarding: Vec<PythonError> = self
+            .above
+            .iter()
+            .flat_map(|frame| frame.discarding.iter().cloned())
+            .collect();
+        if let Some(discarded) = discarding_told(&discarding) {
+            said.push(discarded);
         }
         said
     }
@@ -2539,6 +2610,7 @@ mod tests {
             finalising: Vec::new(),
             disturbed: vec!["got".to_string()],
             bound_to_none: vec!["later".to_string()],
+            discarding: Vec::new(),
             unannounced: vec![20],
             mode: Mode::NonStop,
         });
@@ -2692,6 +2764,7 @@ mod tests {
                 from: 3,
                 bound_to_none: vec!["later".to_string()],
                 unannounced: vec![7],
+                discarding: vec![bpd_core_error()],
             },
             mode: Mode::NonStop,
         };
@@ -2700,6 +2773,28 @@ mod tests {
         assert_eq!(json["outcome"]["jumped"], "moved");
         assert_eq!(json["outcome"]["bound_to_none"][0], "later");
         assert_eq!(json["outcome"]["unannounced"][0], 7);
+        // an object a client can read the type off, as a refusal's error is
+        assert_eq!(json["outcome"]["discarding"][0]["kind"], "ValueError");
+    }
+
+    #[test]
+    fn a_move_that_threw_nothing_away_says_nothing_about_it() {
+        assert_eq!(discarding_told(&[]), None);
+    }
+
+    #[test]
+    fn a_move_that_threw_an_exception_away_names_it_and_what_it_will_not_do() {
+        let told = discarding_told(&[bpd_core_error(), bpd_core_error()])
+            .expect("two exceptions were thrown away");
+        assert_eq!(
+            told.matches("`ValueError: can't jump into the body of a for loop`")
+                .count(),
+            2,
+            "each is named: {told}"
+        );
+        for said in ["will not be raised", "no `__exit__`", "`sys.exception()`"] {
+            assert!(told.contains(said), "{said:?} is not in {told}");
+        }
     }
 
     fn bpd_core_error() -> PythonError {

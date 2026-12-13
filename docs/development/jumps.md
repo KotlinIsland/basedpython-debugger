@@ -76,6 +76,47 @@ side of such a jump is a program with a context manager still open. `bpd` does
 not pretend otherwise and does not undo it. the lines a jump skips were not
 executed, and the effects they would have had did not happen
 
+## a move out of a handler, and the exception it was handling
+
+every way `bpd` moves a frame is an assignment to `f_lineno` — a jump, a reset,
+a forced return, the caller's move back to its call — and cpython's move pops the
+frame's stack down to where it lands. it reads the stack's kinds off
+`mark_stacks`, and a popped slot of the kind it calls an exception is written
+into `tstate->exc_info` as the exception being handled. that is right for the
+slot a handler's `PUSH_EXC_INFO` saved the previous exception in. it is wrong for
+the exception a handler is **entered** with, before that push has run, and a
+`with`'s handler carries the `with` line: cpython delivers its line event there,
+before `PUSH_EXC_INFO`. a move made at that event left the discarded exception as
+`sys.exception()` on every later line of the run, outside every handler —
+measured for a jump, a reset and a rewind on 3.13, 3.14, 3.14t and 3.15
+
+so `crates/bpd_agent/src/bytecode/stacks.rs` is `mark_stacks` again with its one
+exception kind split into three — the exception a handler was entered with, the
+slot `PUSH_EXC_INFO` saved the previous one in, and the one it pushed — and
+`crates/bpd_agent/src/handled.rs` is the one place every move goes through. it
+reads the kinds where the frame is before the move, and after it, when the
+deepest exception slot the move popped held the exception a handler was entered
+with, puts back what `sys.exception()` said before the move. what cpython does
+right is left alone. `scripts/stack_kinds.py` is the same walk in python, and
+swept over each interpreter's stdlib it finds the split consistent everywhere
+cpython's own asserts are
+
+the other half is what the move **threw away**. a frame inside a `finally` that
+an exception is running holds that exception on its stack, and the `finally`
+would re-raise it at its end; a frame at a `with`'s handler line holds the one
+`__exit__` has not seen yet. a move out pops it with the rest, and the program
+goes on as though nothing had been raised. so every answer that moves a frame
+names each exception in flight it popped — `discarding` on a jump's `moved`, on a
+reset, on an arranged rewind, and on each frame an unwind discards — with one
+sentence, `discarding_told`, said by both front ends. an exception an `except`
+already matched is not one of these: the handler caught it, and leaving the
+handler early is not throwing anything away that was going anywhere
+
+an unwind's frames above the target are forced out at their next line event, not
+when the answer is made, so theirs is a prediction from where each frame is then
+— and it holds, because all that runs in between is the tail of the frame's call
+line, which `ATailWouldRun` keeps to loads and stores
+
 ## which frame can move
 
 **only the frame the thread is executing.** every frame below it is suspended in

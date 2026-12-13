@@ -627,3 +627,253 @@ fn recorded(fixture: &Fixture) -> String {
     )
     .expect("the program wrote what it ran")
 }
+
+/// a frame held in a handler, which is reset from inside it
+///
+/// each raises the first time only, so the pass the reset starts runs clean and
+/// reaches the line that records what `sys.exception()` says
+const HANDLED: &str = r#"import pathlib
+import sys
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+FAILS = {"with": 1, "finally": 1}
+
+
+class Opened:
+    def __enter__(self):
+        RAN.append("enter")
+        return self
+
+    def __exit__(self, *unused):
+        RAN.append("exit")
+        return False
+
+
+def raises(case):
+    if FAILS[case]:
+        FAILS[case] -= 1
+        raise ValueError(f"in flight from the {case}")
+
+
+def from_a_with():
+    with Opened():
+        raises("with")
+    RAN.append(("after the with", repr(sys.exception())))
+
+
+def from_a_finally():
+    try:
+        raises("finally")
+    finally:
+        RAN.append("finally ran")
+    RAN.append(("after the finally", repr(sys.exception())))
+
+
+def unwound_from(case):
+    try:
+        raises(case)
+    finally:
+        seen = held_here()
+        RAN.append(("finally of", case, seen))
+
+
+def held_here():
+    stopper = 1
+    return stopper
+
+
+def above_an_unwind():
+    RAN.append("above an unwind")
+    got = unwound_from("unwound")
+    RAN.append(("after the unwind", repr(sys.exception())))
+    return got
+
+
+FAILS["unwound"] = 1
+for case in (from_a_with, from_a_finally, above_an_unwind):
+    try:
+        case()
+    except ValueError:
+        RAN.append((case.__name__, "raised"))
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+/// stop at the `hit`th time `line` runs, and take the breakpoint back off
+fn held_at_hit(debuggee: &mut Debuggee, file: &Path, line: u32, hit: usize) {
+    let resolved = debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, file, line)])
+        .expect("the breakpoint request was answered");
+    assert!(
+        matches!(resolved[0].binding, Binding::Bound { line: bound, .. } if bound == line),
+        "the fixture line has to be executable: {resolved:?}"
+    );
+    for _ in 0..hit {
+        match debuggee
+            .run(&mut bpd_test::reporting::Unreported)
+            .expect("the debuggee was resumed")
+        {
+            Running::Stopped { .. } => {}
+            other => panic!("expected a breakpoint stop, got {other:?}"),
+        }
+    }
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+}
+
+/// an exception's type and message, which is what these tests compare
+fn named(errors: &[bpd_core::PythonError]) -> Vec<(String, String)> {
+    errors
+        .iter()
+        .map(|error| (error.kind.clone(), error.message.clone()))
+        .collect()
+}
+
+/// reset the frame the thread is executing, and require that it was reset
+fn reset_here(debuggee: &mut Debuggee) -> bpd_core::Reset {
+    let frame = top(debuggee);
+    match debuggee
+        .restart_frame(frame, Again::InPlace)
+        .expect("the restart request was answered")
+    {
+        Restarted::Reset(reset) => reset,
+        other => panic!("expected the frame to be reset in place, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_reset_from_the_handler_a_with_was_entered_with_leaves_nothing_handled() {
+    // a reset is a jump to the frame's first line, and from a `with`'s
+    // handler line cpython's move made the exception it threw away
+    // `sys.exception()` — for the whole of the fresh pass, which handles
+    // nothing. see `jumps.rs`, which has the same shape for a plain jump
+    let fixture = Fixture::new("reset_from_with", HANDLED);
+    let mut debuggee = launch(&fixture);
+    held_at_hit(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(HANDLED, "    with Opened():"),
+        2,
+    );
+    let reset = reset_here(&mut debuggee);
+    assert_eq!(
+        named(&reset.discarding),
+        [(
+            "ValueError".to_string(),
+            "in flight from the with".to_string()
+        )],
+        "{reset:?}"
+    );
+    assert!(
+        reset
+            .told()
+            .iter()
+            .any(|said| said.contains("exception in flight was thrown away")),
+        "{:?}",
+        reset.told()
+    );
+
+    to_exit(&mut debuggee);
+    let ran = recorded(&fixture);
+    assert!(
+        ran.contains("('after the with', 'None')"),
+        "the fresh pass is handling nothing: {ran}"
+    );
+}
+
+#[test]
+fn a_reset_from_a_finally_an_exception_runs_says_the_exception_will_not_be_raised() {
+    let fixture = Fixture::new("reset_from_finally", HANDLED);
+    let mut debuggee = launch(&fixture);
+    held_at_hit(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(HANDLED, "        RAN.append(\"finally ran\")"),
+        1,
+    );
+    let reset = reset_here(&mut debuggee);
+    assert!(reset.inside_a_block, "{reset:?}");
+    assert_eq!(
+        named(&reset.discarding),
+        [(
+            "ValueError".to_string(),
+            "in flight from the finally".to_string()
+        )],
+        "the `finally` would have re-raised it, and the reset dropped it: \
+         {reset:?}"
+    );
+
+    to_exit(&mut debuggee);
+    let ran = recorded(&fixture);
+    assert_eq!(
+        ran.matches("'finally ran'").count(),
+        1,
+        "the first pass's `finally` was left before it ran, and the fresh pass \
+         ran its own: {ran}"
+    );
+    assert!(ran.contains("('after the finally', 'None')"), "{ran}");
+}
+
+#[test]
+fn an_unwind_names_the_exception_a_discarded_frame_was_running_a_finally_for() {
+    // `unwound_from` is suspended in a call made from its `finally`, which runs
+    // because of a `ValueError` — forced out, it never re-raises it. the
+    // prediction is made from where the frame stands when the unwind is asked
+    // for, and its forced return lands at stack depth zero
+    let fixture = Fixture::new("unwind_from_finally", HANDLED);
+    let mut debuggee = launch(&fixture);
+    held_at_hit(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(HANDLED, "    stopper = 1"),
+        1,
+    );
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(stack.frames[1].name(), "unwound_from");
+    assert_eq!(stack.frames[2].name(), "above_an_unwind");
+
+    let unwinding = match debuggee
+        .restart_frame(stack.frames[2].id, Again::InPlace)
+        .expect("the restart request was answered")
+    {
+        Restarted::Unwinding(unwinding) => unwinding,
+        other => panic!("expected an unwind to `above_an_unwind`, got {other:?}"),
+    };
+    let thrown: Vec<(&str, Vec<(String, String)>)> = unwinding
+        .above
+        .iter()
+        .map(|frame| (frame.at.function.as_str(), named(&frame.discarding)))
+        .collect();
+    assert_eq!(
+        thrown,
+        [
+            ("held_here", vec![]),
+            (
+                "unwound_from",
+                vec![(
+                    "ValueError".to_string(),
+                    "in flight from the unwound".to_string()
+                )]
+            ),
+        ]
+    );
+    assert!(
+        unwinding
+            .told()
+            .iter()
+            .any(|said| said.contains("in flight from the unwound")),
+        "{:?}",
+        unwinding.told()
+    );
+
+    let stop = landed(&mut debuggee);
+    assert!(matches!(&stop.reason, StopReason::FrameReset(_)));
+    to_exit(&mut debuggee);
+    let ran = recorded(&fixture);
+    assert_eq!(ran.matches("'above an unwind'").count(), 2, "{ran}");
+    assert!(
+        ran.contains("('after the unwind', 'None')"),
+        "the unwound frame's exception is gone, and nothing is handled: {ran}"
+    );
+}

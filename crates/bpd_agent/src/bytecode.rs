@@ -42,6 +42,8 @@ use bpd_core::{Access, Through, Unrestartable, Whose};
 use pyo3::prelude::*;
 use pyo3::types::PyWeakrefReference;
 
+pub(crate) mod stacks;
+
 /// instructions that may appear on a line a frame is forced out through
 ///
 /// the line has to **return and do nothing else**, so that moving there executes
@@ -472,6 +474,13 @@ struct Instruction {
     /// [`Instruction::names`] because the two are different questions: `COPY 1`
     /// has an argument and no name
     arg: Option<u32>,
+    /// where it jumps to, for one that jumps, as `dis` works it out
+    ///
+    /// `dis` rather than a formula over the argument, for the reason the
+    /// opcodes are read through it: the interpreter knows its own caches and
+    /// its own direction of travel. compared against the formula cpython's
+    /// `mark_stacks` uses on 3.13, 3.14 and 3.15 and the same on each
+    jump_target: Option<u32>,
 }
 
 /// what reading one code object's instructions found, kept for as long as the
@@ -499,6 +508,8 @@ struct Read {
     tails: OnceLock<Vec<u32>>,
     /// [`rebinds_a_parameter`], once it has been asked for
     rebinds: OnceLock<Option<String>>,
+    /// what `stacks::marked` works out, once it has been asked for
+    stacks: OnceLock<HashMap<u32, Vec<stacks::Kind>>>,
 }
 
 /// one code object's [`Read`], and the code object it is of
@@ -581,6 +592,7 @@ fn read(code: &Bound<'_, PyAny>) -> PyResult<Arc<Read>> {
         instructions: instructions(code)?,
         tails: OnceLock::new(),
         rebinds: OnceLock::new(),
+        stacks: OnceLock::new(),
     });
     // a code object that will not take a weak reference is answered without
     // being kept, rather than refused: keeping it is an economy, not a
@@ -618,6 +630,7 @@ fn instructions(code: &Bound<'_, PyAny>) -> PyResult<Vec<Instruction>> {
             opcode: entry.getattr("opcode")?.extract()?,
             names: names_of(&opname, &entry.getattr("argval")?)?,
             arg: entry.getattr("arg")?.extract()?,
+            jump_target: entry.getattr("jump_target")?.extract()?,
             opname,
         });
     }
@@ -730,7 +743,30 @@ pub(crate) fn inside_a_block(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<bo
 /// handler around it and there is at most one. read the way [`inside_a_block`]
 /// describes
 fn handler_covering(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<u32>> {
+    Ok(exception_table(code)?
+        .iter()
+        .find(|entry| lasti >= entry.start && lasti < entry.end)
+        .map(|entry| entry.target))
+}
+
+/// one entry of a code object's exception table, in byte offsets
+struct Handler {
+    /// the first offset it covers
+    start: u32,
+    /// the offset after the last one it covers
+    end: u32,
+    /// where an exception raised in that range goes
+    target: u32,
+    /// how many values of the stack the handler keeps
+    depth: u32,
+    /// whether the offset that raised is pushed for the handler too
+    lasti: bool,
+}
+
+/// a code object's exception table, read the way [`inside_a_block`] describes
+fn exception_table(code: &Bound<'_, PyAny>) -> PyResult<Vec<Handler>> {
     let table: Vec<u8> = code.getattr("co_exceptiontable")?.extract()?;
+    let mut entries = Vec::new();
     let mut at = 0;
     while at < table.len() {
         assert!(
@@ -751,12 +787,16 @@ fn handler_covering(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<u32>
         let start = read();
         let length = read();
         let target = read();
-        let _depth = read();
-        if lasti >= start * 2 && lasti < (start + length) * 2 {
-            return Ok(Some(target * 2));
-        }
+        let depth_and_lasti = read();
+        entries.push(Handler {
+            start: start * 2,
+            end: (start + length) * 2,
+            target: target * 2,
+            depth: depth_and_lasti >> 1,
+            lasti: depth_and_lasti & 1 == 1,
+        });
     }
-    Ok(None)
+    Ok(entries)
 }
 
 /// what an exception handler may run before cpython delivers its line event
@@ -1935,6 +1975,7 @@ mod tests {
             opcode: 0,
             names: names.iter().map(|name| (*name).to_string()).collect(),
             arg,
+            jump_target: None,
         };
 
         // a `LOAD_GLOBAL` pushing `NULL` leaves **two**, so the `COPY 3` after it

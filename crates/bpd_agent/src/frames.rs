@@ -54,8 +54,8 @@ use crate::conditions::{self, capture};
 use crate::facts::Prover;
 use crate::values::Reader;
 use crate::{
-    bytecode, events, held, inplace, interpframe, linetable, sources, storage, templates, unwinds,
-    world,
+    bytecode, events, handled, held, inplace, interpframe, linetable, sources, storage, templates,
+    unwinds, world,
 };
 
 /// `CO_OPTIMIZED` — the frame keeps its locals in slots the compiler assigned
@@ -1083,6 +1083,12 @@ impl<'py> Stopped<'py> {
         let unbound = place.unbound()?;
         let (was_inside_a_block, finalising) = what_dies_with_it(frame, code, &place)?;
         bind_the_unbound(self.python, &place, &unbound)?;
+        let Ok(leaving) = handled::leaving(frame)? else {
+            unreachable!(
+                "the rewind was decided after the frame was found to be called \
+                 directly, which reads it through the calibrated layout"
+            )
+        };
         let mut refused = None;
         let mut taken = None;
         for exit in &exits {
@@ -1123,6 +1129,7 @@ impl<'py> Stopped<'py> {
             }));
         };
         let exit_line = taken.line;
+        let discarding = handled::named(self.python, &leaving.moved(frame)?);
 
         Ok(Restart::Arranged {
             restarting: Restarting {
@@ -1130,6 +1137,7 @@ impl<'py> Stopped<'py> {
                 exit_line,
                 inside_a_block: was_inside_a_block,
                 finalising,
+                discarding,
                 caller: describe_where(&caller)?,
                 disturbed: call.disturbed,
                 bound_to_none: bound_to_none(frame, &unbound)?,
@@ -1268,12 +1276,19 @@ impl<'py> Stopped<'py> {
         // exit it was moved to
         let mut discarded = Vec::with_capacity(above.len());
         for frame in above {
+            let Ok(discarding) = handled::in_flight(frame)? else {
+                unreachable!(
+                    "the unwind was decided after the target was found resettable, \
+                     which reads it through the calibrated layout"
+                )
+            };
             discarded.push(bpd_core::Discarded {
                 at: describe_where(frame)?,
                 inside_a_block: bytecode::inside_a_block(
                     &frame.getattr("f_code")?,
                     frame.getattr("f_lasti")?.extract()?,
                 )?,
+                discarding,
             });
         }
         let unwinding = bpd_core::Unwinding {
@@ -1363,6 +1378,30 @@ impl<'py> Stopped<'py> {
         // change to the program's state that the debugger caused and that
         // nothing else would say
         let unbound = Place::of(&frame)?.unbound()?;
+        // what the frame's stack holds, for the move to be squared with — see
+        // [`handled`]. a frame with an exception in flight on a build whose
+        // layout cannot be read is not moved: the move would throw away an
+        // exception bpd could not name
+        let leaving = match handled::leaving(&frame)? {
+            Ok(leaving) => leaving,
+            Err(why) => {
+                return Ok(FromAgent::Refused {
+                    reason: Refusal::CouldNotAnswer {
+                        wanted: what.to_string(),
+                        error: capture(
+                            self.python,
+                            &pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "the frame has an exception in flight where it is, \
+                                 and a move would throw it away — but this \
+                                 interpreter's frame layout could not be read to \
+                                 say which exception ({why:?}), so the frame was \
+                                 not moved"
+                            )),
+                        ),
+                    },
+                });
+            }
+        };
 
         // the assignment runs the warnings machinery, which is the program's own
         // code — `showwarning` is replaceable and `linecache` reads the file. a
@@ -1372,6 +1411,11 @@ impl<'py> Stopped<'py> {
         let moved = {
             let _suppressed = conditions::suppress();
             frame.setattr("f_lineno", line)
+        };
+        // straight after the move, before anything reads `sys.exception()`
+        let discarding = match moved {
+            Ok(()) => handled::named(self.python, &leaving.moved(&frame)?),
+            Err(_) => Vec::new(),
         };
 
         // read off the frame rather than assumed from the line that was asked
@@ -1392,6 +1436,7 @@ impl<'py> Stopped<'py> {
                 // was asked for. they are the same line, and one of them is a
                 // reading and the other is an expectation
                 unannounced: crate::breakpoints::bound_at(code.as_ptr() as usize, landed),
+                discarding,
             },
             Err(error) => Jump::Refused {
                 // the line the client asked for, in the terms it asked in

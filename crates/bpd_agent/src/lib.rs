@@ -32,6 +32,7 @@ mod files;
 #[cfg(unix)]
 mod forks;
 mod frames;
+mod handled;
 mod held;
 mod inplace;
 mod interpframe;

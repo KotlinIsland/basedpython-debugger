@@ -114,62 +114,12 @@ struct Propagating {
 }
 
 /// whether a retry's exception has reached the caller
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arrival {
     /// it is still in the frames above
     NotYet,
     /// it left the frame being retried, into the caller
-    Arrived {
-        /// what `sys.exception()` was at that moment — `None` when nothing was
-        /// being handled
-        ///
-        /// the caller's handler can begin with `PUSH_EXC_INFO`, and a `with`'s
-        /// delivers its line event **before** it: the rewind then pops the raw
-        /// exception as though it were a saved one, and the exception being
-        /// discarded becomes the handled one for the rest of the run. measured
-        /// on 3.13, 3.14, 3.14t and 3.15, and restored exactly by putting this
-        /// back
-        handled: Option<Py<PyAny>>,
-    },
-}
-
-impl Arrival {
-    /// the exception's arrival, now
-    fn now(python: Python<'_>) -> Self {
-        Self::Arrived {
-            handled: handled_exception(python).map(Bound::unbind),
-        }
-    }
-}
-
-/// what `sys.exception()` answers, read without running anything of the program
-fn handled_exception(python: Python<'_>) -> Option<Bound<'_, PyAny>> {
-    // SAFETY: `PyErr_GetHandledException` is public api since 3.11 and returns
-    // a new reference or null, and this thread holds the interpreter
-    #[expect(
-        unsafe_code,
-        reason = "the handled exception has no python-level setter, and the \
-                  getter is read here so the two sides are the same api"
-    )]
-    unsafe {
-        Bound::from_owned_ptr_or_opt(python, pyo3::ffi::PyErr_GetHandledException())
-    }
-}
-
-/// make `handled` what `sys.exception()` answers again
-fn put_back_handled(handled: Option<&Bound<'_, PyAny>>) {
-    let pointer = handled.map_or(std::ptr::null_mut(), Bound::as_ptr);
-    // SAFETY: `PyErr_SetHandledException` is public api since 3.11, takes a
-    // borrowed reference or null for none, and this thread holds the
-    // interpreter
-    #[expect(
-        unsafe_code,
-        reason = "the handled exception has no python-level setter — see \
-                  `Arrival::Arrived`"
-    )]
-    unsafe {
-        pyo3::ffi::PyErr_SetHandledException(pointer);
-    }
+    Arrived,
 }
 
 thread_local! {
@@ -285,7 +235,7 @@ pub(crate) fn arm_retry(
             frame: frame.clone().unbind(),
             exception: exception.clone().unbind(),
             arrival: if leaving_now {
-                Arrival::now(python)
+                Arrival::Arrived
             } else {
                 Arrival::NotYet
             },
@@ -370,7 +320,7 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
 
     let moved = match &restart.phase {
         Phase::Propagating(propagating) => {
-            let Arrival::Arrived { handled } = &propagating.arrival else {
+            let Arrival::Arrived = propagating.arrival else {
                 unreachable!(
                     "the frame being retried was checked to be called by the \
                      caller directly, so the caller is suspended in that call \
@@ -380,45 +330,54 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
             };
             let reached: u32 = frame.getattr("f_lasti")?.extract()?;
             if reached != propagating.handler_offset {
-                let at = frames::describe_where(&frame)?;
-                let reason = StopReason::RestartAbandoned {
-                    function: restart.function.clone(),
-                    wanted: reported_line(&frame, restart.call_line)?,
-                    file: at.file,
-                    line: at.line,
-                    why: Abandoned::HandlerElsewhere {
+                return Ok(Rewind::Abandoned(abandon(
+                    python,
+                    &restart,
+                    &frame,
+                    Abandoned::HandlerElsewhere {
                         expected: propagating.handler_offset,
                         reached,
                     },
-                };
-                release(python, &restart)?;
-                return Ok(Rewind::Abandoned(reason));
+                )?));
             }
-            let handled = handled.as_ref().map(|handled| handled.bind(python).clone());
             let moved = move_the_caller(&frame, restart.call_line)?;
-            if moved.is_ok() {
-                put_back_handled(handled.as_ref());
+            if let Ok(thrown) = &moved {
+                let retried = propagating.exception.bind(python);
+                assert!(
+                    thrown.iter().all(|one| one.is(retried)),
+                    "a retry's move is made at the handler its own exception \
+                     arrived in, so that exception is the only one in flight \
+                     above the line it goes back to"
+                );
             }
             moved
         }
-        Phase::Rewinding => move_the_caller(&frame, restart.call_line)?,
+        Phase::Rewinding => {
+            let moved = move_the_caller(&frame, restart.call_line)?;
+            if let Ok(thrown) = &moved {
+                assert!(
+                    thrown.is_empty(),
+                    "a rewind's move goes back to the start of the line the \
+                     caller is past, and cpython refuses a move to a stack that \
+                     keeps a slot the frame is not holding — so it pops only \
+                     what the line itself pushed, which is never an exception"
+                );
+            }
+            moved
+        }
         Phase::Entering | Phase::Landing { .. } => {
             unreachable!("only the two phases that wait on a caller's line reach here")
         }
     };
     if let Err(error) = moved {
-        let at = frames::describe_where(&frame)?;
-        let reason = StopReason::RestartAbandoned {
-            function: restart.function.clone(),
-            wanted: reported_line(&frame, restart.call_line)?,
-            file: at.file,
-            line: at.line,
-            why: Abandoned::Refused {
+        return Ok(Rewind::Abandoned(abandon(
+            python,
+            &restart,
+            &frame,
+            Abandoned::Refused {
                 error: capture(python, &error),
             },
-        };
-        release(python, &restart)?;
-        return Ok(Rewind::Abandoned(reason));
+        )?));
     }
 
     // **verified, not assumed** — and no test reaches this, deliberately said
@@ -440,19 +399,15 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
     // to prevent
     let landed: u32 = frame.getattr("f_lasti")?.extract()?;
     if landed != restart.from {
-        let at = frames::describe_where(&frame)?;
-        let reason = StopReason::RestartAbandoned {
-            function: restart.function.clone(),
-            wanted: reported_line(&frame, restart.call_line)?,
-            file: at.file,
-            line: at.line,
-            why: Abandoned::LandedElsewhere {
+        return Ok(Rewind::Abandoned(abandon(
+            python,
+            &restart,
+            &frame,
+            Abandoned::LandedElsewhere {
                 expected: restart.from,
                 landed,
             },
-        };
-        release(python, &restart)?;
-        return Ok(Rewind::Abandoned(reason));
+        )?));
     }
 
     // the fresh frame is caught by `PY_START` for the whole program: a frame
@@ -464,6 +419,29 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
     RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
     session::refresh_events(python)?;
     Ok(Rewind::Rewound)
+}
+
+/// the stop a restart that cannot be finished is held with, and the restart
+/// taken off
+///
+/// `at` is where the thread is held, which is the caller for every reason but
+/// the ones met in another frame
+fn abandon(
+    python: Python<'_>,
+    restart: &Restart,
+    at: &Bound<'_, PyAny>,
+    why: Abandoned,
+) -> PyResult<StopReason> {
+    let place = frames::describe_where(at)?;
+    let reason = StopReason::RestartAbandoned {
+        function: restart.function.clone(),
+        wanted: reported_line(restart.caller.bind(python), restart.call_line)?,
+        file: place.file,
+        line: place.line,
+        why,
+    };
+    release(python, restart)?;
+    Ok(reason)
 }
 
 /// move a caller back to the line of its call, for a rewind or a retry
@@ -480,14 +458,23 @@ pub(crate) fn rewinding(python: Python<'_>) -> PyResult<Rewind> {
 ///   raising `UnboundLocalError`, and the program was warned about a move it
 ///   never made
 /// - from a `with`'s handler a retry's move leaves the discarded exception as
-///   the handled one — see [`Arrival::Arrived`]. that is put back by the retry,
-///   after this: a rewind has nothing to put back, being made at a line with
-///   nothing in flight
+///   the handled one, which is put back the way every move out of a handler
+///   is — see [`crate::handled`]
 ///
 /// the outer result is bpd failing; the inner one is cpython's answer to the
-/// move
-fn move_the_caller(caller: &Bound<'_, PyAny>, call_line: u32) -> PyResult<PyResult<()>> {
+/// move, and what the move threw away when it was taken
+fn move_the_caller<'py>(
+    caller: &Bound<'py, PyAny>,
+    call_line: u32,
+) -> PyResult<PyResult<Vec<Bound<'py, PyAny>>>> {
     let python = caller.py();
+    let Ok(leaving) = crate::handled::leaving(caller)? else {
+        unreachable!(
+            "a rewind or a retry is decided only after the caller's data was \
+             read through the calibrated layout — that is how it was found to \
+             be called directly"
+        )
+    };
     let place = frames::Place::of(caller)?;
     let unbound: Vec<String> = place
         .unbound()?
@@ -506,6 +493,10 @@ fn move_the_caller(caller: &Bound<'_, PyAny>, call_line: u32) -> PyResult<PyResu
     let moved = {
         let _suppressed = crate::conditions::suppress();
         caller.setattr("f_lineno", call_line)
+    };
+    let moved = match moved {
+        Ok(()) => Ok(leaving.moved(caller)?),
+        Err(error) => Err(error),
     };
 
     // emptied again whether the move was taken or not: a refused move moved
@@ -601,7 +592,7 @@ pub(crate) fn left_frame(
         && leaving.is(propagating.frame.bind(python))
     {
         if unwinding.is(propagating.exception.bind(python)) {
-            propagating.arrival = Arrival::now(python);
+            propagating.arrival = Arrival::Arrived;
             RESTART.with(|cell| *cell.borrow_mut() = Some(restart));
             return Ok(None);
         }
