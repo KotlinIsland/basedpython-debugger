@@ -720,6 +720,33 @@ fn a_child_the_program_started_reaches_the_client_as_the_debuggers_own_words() {
 }
 
 #[test]
+fn a_restart_a_stop_took_off_is_said_before_that_stop_is_announced() {
+    // the client was told the restart was arranged, and the stop that took it
+    // off is the only place it can learn otherwise. said on the console before
+    // the `stopped` event, so a client that reads the stack on that event has
+    // already been told
+    let client = drive(&Asked::default());
+    let sentence = format!("stop 2: {}", taken_off());
+    let said_at = client.messages.iter().position(|message| {
+        message["event"] == "output"
+            && message["body"]["category"] == "console"
+            && message["body"]["output"]
+                .as_str()
+                .is_some_and(|text| text.contains(&sentence))
+    });
+    let stopped_at = client
+        .messages
+        .iter()
+        .position(|message| message["event"] == "stopped" && message["body"]["reason"] == "step");
+    let said_at = said_at.expect("the restart taken off never reached the console");
+    let stopped_at = stopped_at.expect("the stop that took it off was never announced");
+    assert!(
+        said_at < stopped_at,
+        "the console said it after the stop it is about was announced"
+    );
+}
+
+#[test]
 fn the_thread_model_reaches_the_client_on_every_stop() {
     let client = drive(&Asked::default());
     let stopped = client.events("stopped");
@@ -1700,14 +1727,20 @@ impl Fake {
         Started::Stopped(Box::new(FakeSession {
             asked: Arc::clone(&self.asked),
             held: vec![stop_at(1, StopReason::Entry)],
-            remaining: vec![stop_at(
-                2,
-                StopReason::Stepped {
-                    kind: bpd_core::StepKind::Over,
-                    file: "/tmp/fake.py".to_string(),
-                    line: 4,
-                },
-            )],
+            // a stop that took off a restart stop 1 arranged, so that the
+            // conversation carries the one fact a stop says about something
+            // other than itself
+            remaining: vec![Stop {
+                taken_off: Some(Box::new(taken_off())),
+                ..stop_at(
+                    2,
+                    StopReason::Stepped {
+                        kind: bpd_core::StepKind::Over,
+                        file: "/tmp/fake.py".to_string(),
+                        line: 4,
+                    },
+                )
+            }],
             // a deadline that passes and a program that runs out with threads
             // still held are both things a real one does before it ends, and
             // neither ends it — so both come before whichever ending this
@@ -1772,12 +1805,22 @@ impl Launcher for Fake {
     }
 }
 
+/// the restart the fake's second stop took off
+fn taken_off() -> bpd_core::TakenOff {
+    bpd_core::TakenOff {
+        arranged_at: 1,
+        function: "flaky".to_string(),
+        midway: bpd_core::Midway::Propagating,
+    }
+}
+
 fn stop_at(number: u64, reason: StopReason) -> Stop {
     Reported {
         stop: number,
         thread: THREAD,
         reason,
         holding: Vec::new(),
+        taken_off: None,
     }
     .in_session(session())
 }

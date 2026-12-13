@@ -117,6 +117,7 @@ impl Launcher for Fake {
                     thread: THREAD,
                     reason: StopReason::Entry,
                     holding: Vec::new(),
+                    taken_off: None,
                 }
                 .in_session(session()),
             ],

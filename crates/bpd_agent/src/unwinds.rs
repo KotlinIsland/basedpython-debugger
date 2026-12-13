@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 
-use bpd_core::{Abandoned, StopReason};
+use bpd_core::{Abandoned, Midway, StopReason, TakenOff};
 use pyo3::prelude::*;
 
 use crate::armed::{self, Interest};
@@ -61,6 +61,8 @@ struct Unwind {
     above: Vec<Py<PyAny>>,
     /// `co_qualname` of what is being reset, for the stop that says so
     function: String,
+    /// the stop that arranged it, for the stop that takes it off
+    arranged_at: u64,
     /// the code objects it has armed, so they can be put back as they were
     watching: Vec<Py<PyAny>>,
 }
@@ -96,6 +98,7 @@ pub(crate) enum Reached {
 pub(crate) fn arm(
     python: Python<'_>,
     thread: u64,
+    arranged_at: u64,
     target: &Bound<'_, PyAny>,
     above: &[Bound<'_, PyAny>],
     function: String,
@@ -109,6 +112,7 @@ pub(crate) fn arm(
         target: target.clone().unbind(),
         above: above.iter().map(|frame| frame.clone().unbind()).collect(),
         function,
+        arranged_at,
         watching: Vec::new(),
     };
     armed::hold(thread, Interest::default());
@@ -128,18 +132,23 @@ pub(crate) fn arm(
     session::refresh_events(python)
 }
 
-/// take this thread's unwind off, wherever it got to
+/// take this thread's unwind off, wherever it got to, and say what was
 ///
-/// a no-op when there is none, so a path that decided to hold the thread for
+/// nothing when there is none, so a path that decided to hold the thread for
 /// some other reason can call it unconditionally — one left armed keeps
 /// `armed_anywhere()` true and stops the interpreter forgetting a single
-/// location for the rest of the run
-pub(crate) fn cancel(python: Python<'_>) -> PyResult<()> {
-    let taken = UNWIND.with(|cell| cell.borrow_mut().take());
-    match taken {
-        Some(unwind) => release(python, &unwind),
-        None => Ok(()),
-    }
+/// location for the rest of the run. what it answers goes on the stop, for the
+/// reason [`crate::restarts::cancel`]'s does
+pub(crate) fn cancel(python: Python<'_>) -> PyResult<Option<TakenOff>> {
+    let Some(unwind) = UNWIND.with(|cell| cell.borrow_mut().take()) else {
+        return Ok(None);
+    };
+    release(python, &unwind)?;
+    Ok(Some(TakenOff {
+        arranged_at: unwind.arranged_at,
+        function: unwind.function,
+        midway: Midway::Unwinding,
+    }))
 }
 
 /// a line is about to run, and an unwind may want it instead

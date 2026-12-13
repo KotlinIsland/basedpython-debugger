@@ -166,7 +166,12 @@ impl Ticket {
 ///
 /// the registration comes first so that a request naming this stop cannot
 /// arrive before there is anything to route it to
-pub(crate) fn enter(thread: u64, reason: StopReason, holding: Vec<Holding>) -> Ticket {
+pub(crate) fn enter(
+    thread: u64,
+    reason: StopReason,
+    holding: Vec<Holding>,
+    taken_off: Option<bpd_core::TakenOff>,
+) -> Ticket {
     let mailbox = Arc::new(Mailbox::default());
     // minted outside the table's lock, which changes nothing about uniqueness:
     // the counter is what makes a number unique, and the table is only where
@@ -185,6 +190,7 @@ pub(crate) fn enter(thread: u64, reason: StopReason, holding: Vec<Holding>) -> T
             thread,
             reason,
             holding,
+            taken_off: taken_off.map(Box::new),
         },
     });
     Ticket { stop, mailbox }

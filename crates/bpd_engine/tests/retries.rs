@@ -14,8 +14,9 @@ use std::ffi::OsString;
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Abandoned, Again, Binding, Blocked, ExceptionClass, HeldIn, Refusal, Restarted, Retrying,
-    Running, SourceBreakpoint, Stack, StepKind, Stop, StopReason, Unrestartable,
+    Abandoned, Again, Binding, Blocked, ExceptionClass, HeldIn, Midway, Refusal, Restarted,
+    Retrying, Running, SourceBreakpoint, Stack, StepKind, Stop, StopReason, TakenOff,
+    Unrestartable,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -780,5 +781,176 @@ fn the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_
         "ValueError('discarded')",
         "the exception the jump discarded is still the handled one at the top \
          level, outside every handler"
+    );
+}
+
+#[test]
+fn a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so() {
+    // the frames an exception leaves run their own cleanup, which is program
+    // code, and a breakpoint in a `finally` is an ordinary thing to have. the
+    // client was told the retry was arranged; the breakpoint holds the thread
+    // before the exception has reached the caller, the retry cannot outlive
+    // that, and the stop is the one place left to say so. it used to say
+    // nothing, and the client waited for a `restarted` stop that never came
+    let fixture = Fixture::new("retry_taken_off", PROGRAM);
+    let (mut debuggee, raised) = raised_in(&fixture, "in_except");
+    let cleanup = line_of(PROGRAM, "            RAN.append(\"callee finally\")");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), cleanup)])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    retrying(
+        debuggee
+            .restart_frame(stack.frames[0].id, Again::Either)
+            .expect("the retry was arranged"),
+    );
+
+    let stop = landed(&mut debuggee);
+    let StopReason::Breakpoint { line, .. } = &stop.reason else {
+        panic!("expected the `finally`'s breakpoint, got {:?}", stop.reason)
+    };
+    assert_eq!(*line, cleanup);
+    let taken_off = stop
+        .taken_off
+        .as_deref()
+        .expect("the stop that took the retry off says so");
+    assert_eq!(
+        *taken_off,
+        TakenOff {
+            arranged_at: raised.stop,
+            function: "flaky".to_string(),
+            midway: Midway::Propagating,
+        }
+    );
+    let said = taken_off.to_string();
+    assert!(said.contains(&format!("stop {}", raised.stop)), "{said}");
+    assert!(said.contains("is not run again"), "{said}");
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('flaky', 3), ('enter', 'callee'), 'callee finally', ('exit', 'callee'), \
+         ('in_except', 'caught')]",
+        "nothing was retried: the exception went on to the caller's `except`, \
+         which is what the stop said would happen"
+    );
+}
+
+/// a retry whose exception runs a `finally` that waits for the main thread
+///
+/// the wait is a loop of python lines rather than a sleep, so that a thread
+/// stopping the world parks it there rather than finding it in a C call
+const PARKED: &str = r#"import pathlib
+import threading
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+FAILS = [1]
+IN_CLEANUP = threading.Event()
+GO = threading.Event()
+
+
+def waits(value):
+    RAN.append(("waits", value))
+    try:
+        if FAILS[0]:
+            FAILS[0] -= 1
+            raise ValueError("first time")
+    finally:
+        if not GO.is_set():
+            IN_CLEANUP.set()
+            spins = 0
+            while not GO.is_set():
+                spins += 1
+    return value * 10
+
+
+def worker():
+    try:
+        got = waits(1)
+    except ValueError:
+        got = "caught"
+    RAN.append(("worker", got))
+
+
+ready = 1
+thread = threading.Thread(target=worker)
+thread.start()
+IN_CLEANUP.wait()
+held = 1
+GO.set()
+thread.join()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes() {
+    // parking is not a stop of the parked thread's: nothing is asked of it, and
+    // it goes on from the same line when the world is let go. so a retry it was
+    // carrying out is still true of it — and it used to be taken off there,
+    // with no stop of that thread's to say so on
+    let fixture = Fixture::new("retry_parked", PARKED);
+    let mut debuggee = launch(&fixture, "parked");
+    let ready = line_of(PARKED, "ready = 1");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), ready)])
+        .expect("the breakpoint request was answered");
+    next(&mut debuggee);
+    debuggee
+        .set_exception_rules(true, false, Vec::new())
+        .expect("the exception breakpoints were set");
+    let raised = next(&mut debuggee);
+    assert!(
+        matches!(raised.reason, StopReason::Raised { .. }),
+        "{raised:?}"
+    );
+    let worker = raised.thread;
+
+    let held = line_of(PARKED, "held = 1");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), held)])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    retrying(
+        debuggee
+            .restart_frame(stack.frames[0].id, Again::Either)
+            .expect("the retry was arranged"),
+    );
+
+    // the worker is in its `finally`'s loop by the time the main thread gets
+    // past `IN_CLEANUP.wait()`
+    let main = landed(&mut debuggee);
+    assert_ne!(main.thread, worker);
+    assert_eq!(main.taken_off, None, "{main:?}");
+    let stopped = debuggee
+        .stop_the_world(main.stop, std::time::Duration::from_secs(10))
+        .expect("the world was stopped");
+    assert!(
+        stopped.held.contains(&worker),
+        "the worker was running python lines and had to be parked: {stopped:?}"
+    );
+
+    // nothing else may stop it: the next stop has to be the retry's, and the
+    // program's own last line raises inside `pathlib` on its way to a string
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    debuggee
+        .set_exception_breakpoints(false, false)
+        .expect("the exception breakpoints were cleared");
+    let restarted = next(&mut debuggee);
+    assert_eq!(restarted.thread, worker, "{restarted:?}");
+    let StopReason::Restarted { function, .. } = &restarted.reason else {
+        panic!("expected the retry to land, got {:?}", restarted.reason)
+    };
+    assert_eq!(function, "waits");
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('waits', 1), ('waits', 1), ('worker', 10)]"
     );
 }

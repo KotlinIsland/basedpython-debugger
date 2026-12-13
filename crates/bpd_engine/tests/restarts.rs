@@ -17,8 +17,8 @@ use std::path::Path;
 use bpd_core::Access;
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Abandoned, Again, Binding, Blocked, FrameId, FrameKind, Refusal, Restarted, Restarting,
-    Running, SourceBreakpoint, Stop, StopReason, Unrestartable, Whose,
+    Abandoned, Again, Binding, Blocked, FrameId, FrameKind, Midway, Refusal, Restarted, Restarting,
+    Running, SourceBreakpoint, Stop, StopReason, TakenOff, Unrestartable, Whose,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -1390,6 +1390,246 @@ fn every_shape_that_would_re_run_something_on_the_callers_line_is_refused_by_nam
 
         to_exit(&mut debuggee);
     }
+}
+
+/// restarts during which a `__del__` runs, which is program code a breakpoint
+/// can hold the thread in before the restart is done
+///
+/// `grows` writes over its parameter, so a reset refuses it and the rewind is
+/// what `calls` is asked about; its forced return frees `held`. `shed` is
+/// above `target`, which is reset in place once `shed` has been forced out, and
+/// the store of what `shed` returned frees the `Noisy` that `got` held. not
+/// one of `shed`'s own locals: the unwind holds the frames above the target,
+/// so a frame it forces out keeps its locals until the unwind lets go of it
+const FINALISED: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+
+
+class Noisy:
+    def __del__(self):
+        RAN.append("noisy gone")
+
+
+def grows(value):
+    RAN.append(("grows", value))
+    value = value + 100
+    held = Noisy()
+    total = value + 1
+    return total
+
+
+def calls():
+    got = grows(1)
+    RAN.append(("calls", got))
+
+
+def shed():
+    inner = 1
+    return inner
+
+
+def target():
+    got = Noisy()
+    got = shed()
+    RAN.append(("target", got))
+
+
+calls()
+target()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+/// arrange a restart, with a breakpoint in `Noisy.__del__` that the forced
+/// return will run, and the stop that breakpoint makes
+fn taken_off_by_the_finaliser(
+    debuggee: &mut Debuggee,
+    fixture: &Fixture,
+    held: &str,
+    depth: usize,
+    again: Again,
+) -> (u64, Restarted, Stop) {
+    let at = held_at(debuggee, &fixture.path(), line_of(FINALISED, held));
+    let gone = line_of(FINALISED, "        RAN.append(\"noisy gone\")");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), gone)])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let restarted = debuggee
+        .restart_frame(stack.frames[depth].id, again)
+        .expect("the restart was arranged");
+    let stop = landed(debuggee);
+    let StopReason::Breakpoint { line, .. } = &stop.reason else {
+        panic!("expected the finaliser's breakpoint, got {:?}", stop.reason)
+    };
+    assert_eq!(*line, gone);
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    (at.stop, restarted, stop)
+}
+
+#[test]
+fn a_rewind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so() {
+    // the client was told the restart was arranged. a breakpoint in the
+    // `__del__` the forced return runs holds the thread before the caller is
+    // rewound, the restart cannot outlive that, and the stop is the one place
+    // left to say it will not happen — it used to say nothing, and the client
+    // went on waiting for a `restarted` stop that was never coming
+    let fixture = Fixture::new("rewind_taken_off", FINALISED);
+    let mut debuggee = launch(&fixture);
+    let (arranged_at, restarted, stop) = taken_off_by_the_finaliser(
+        &mut debuggee,
+        &fixture,
+        "    total = value + 1",
+        0,
+        Again::ThroughTheCaller,
+    );
+    arranged(&restarted);
+
+    let taken_off = stop
+        .taken_off
+        .as_deref()
+        .expect("the stop that took the restart off says so");
+    assert_eq!(
+        *taken_off,
+        TakenOff {
+            arranged_at,
+            function: "grows".to_string(),
+            midway: Midway::Returned {
+                caller: "calls".to_string(),
+            },
+        }
+    );
+    let said = taken_off.to_string();
+    assert!(said.contains(&format!("stop {arranged_at}")), "{said}");
+    assert!(said.contains("not made again"), "{said}");
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('grows', 1), 'noisy gone', ('calls', None), 'noisy gone', ('target', 1)]",
+        "the call was not made again, and the caller went on with what the \
+         forced return loaded — which is what the stop said would happen"
+    );
+}
+
+#[test]
+fn an_unwind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so() {
+    let fixture = Fixture::new("unwind_taken_off", FINALISED);
+    let mut debuggee = launch(&fixture);
+    let (arranged_at, restarted, stop) =
+        taken_off_by_the_finaliser(&mut debuggee, &fixture, "    inner = 1", 1, Again::InPlace);
+    assert!(
+        matches!(restarted, Restarted::Unwinding(_)),
+        "expected an unwind to `target`, got {restarted:?}"
+    );
+    assert_eq!(
+        stop.taken_off.as_deref(),
+        Some(&TakenOff {
+            arranged_at,
+            function: "target".to_string(),
+            midway: Midway::Unwinding,
+        })
+    );
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[('grows', 1), 'noisy gone', ('calls', 102), 'noisy gone', ('target', None)]",
+        "`target` was not reset, and went on with what the forced return of \
+         `shed` loaded"
+    );
+}
+
+#[test]
+fn a_stop_that_took_nothing_off_says_nothing_about_a_restart() {
+    // the field is about the stop that took a restart off, not about every stop
+    // after one. the restart that lands is its own answer
+    let fixture = Fixture::new("nothing_taken_off", FINALISED);
+    let mut debuggee = launch(&fixture);
+    let first = held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(FINALISED, "    inner = 1"),
+    );
+    assert_eq!(first.taken_off, None);
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::InPlace)
+        .expect("the reset was answered");
+    assert!(matches!(restarted, Restarted::Reset(_)), "{restarted:?}");
+    to_exit(&mut debuggee);
+}
+
+/// a caller with a local that is still unbound when its call is made
+///
+/// `late` is assigned after the call, so when the rewind moves `calls_late`
+/// back to the call it has nothing in it — and cpython binds every unbound
+/// local of a frame it moves to `None`
+const LATE: &str = r#"import pathlib
+import warnings
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+warnings.simplefilter("always")
+warnings.showwarning = lambda message, *unused: RAN.append(("warned", str(message)))
+
+
+def grows(value):
+    RAN.append(("grows", value))
+    value = value + 100
+    total = value + 1
+    return total
+
+
+def calls_late():
+    got = grows(1)
+    try:
+        late
+    except UnboundLocalError:
+        RAN.append("late unbound")
+    else:
+        RAN.append(("late bound to", late))
+    late = 2
+    RAN.append(("calls_late", got, late))
+
+
+calls_late()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_rewind_leaves_the_callers_unbound_locals_unbound() {
+    let fixture = Fixture::new("late_local", LATE);
+    let mut debuggee = launch(&fixture);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(LATE, "    total = value + 1"),
+    );
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart was arranged");
+    arranged(&restarted);
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(stop.reason, StopReason::Restarted { .. }),
+        "{stop:?}"
+    );
+    to_exit(&mut debuggee);
+    // the program's own `showwarning` is what would have seen cpython's
+    // `RuntimeWarning` about the move, so its absence is the program's word
+    // and not bpd's
+    assert_eq!(
+        recorded(&fixture),
+        "[('grows', 1), ('grows', 1), 'late unbound', ('calls_late', 102, 2)]",
+        "the caller's `late` was unbound when the call was made, has to be \
+         unbound again when the line after it runs, and the move must not have \
+         warned the program about it"
+    );
 }
 
 /// a frame a native function calls, and nothing else

@@ -55,7 +55,7 @@ pub fn sessions(joined: &[bpd_core::Joined]) -> Vec<serde_json::Value> {
 
 /// one held thread, as the answer to a control tool
 pub fn stop(stopped: &Stop) -> serde_json::Value {
-    serde_json::json!({
+    let mut rendered = serde_json::json!({
         // which debugged process this stop is of. two agents both count their
         // stops from one, so the number alone does not name a stop once a
         // program has forked into a debugged child
@@ -70,7 +70,20 @@ pub fn stop(stopped: &Stop) -> serde_json::Value {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<String>>(),
-    })
+    });
+    // present only on the stop that took a restart off. the agent was told
+    // that restart was arranged, and this is where it learns it will not
+    // happen — so it is a sentence it reads rather than a flag it has to know
+    // to look for
+    if let Some(taken_off) = &stopped.taken_off {
+        rendered["taken_off"] = serde_json::json!({
+            "arranged_at": taken_off.arranged_at,
+            "function": taken_off.function,
+            "midway": taken_off.midway,
+            "note": taken_off.to_string(),
+        });
+    }
+    rendered
 }
 
 /// where one frame is, and **what kind of frame it is**
@@ -390,12 +403,11 @@ pub fn restarted(restarted: &Restarted) -> serde_json::Value {
                     .to_string(),
             );
             notes.push(
-                "and a **third** thing can happen, which is a known gap rather \
-                 than an outcome: if a breakpoint, an exception, a pause or a \
-                 stopped world holds this thread before the fresh frame is \
-                 entered, the restart is taken off and **neither** stop arrives. \
-                 you are told about the stop you got and nothing says the restart \
-                 ended — so do not wait indefinitely for one of the two above"
+                "and a **third** thing can happen: if a breakpoint, an \
+                 exception or a pause holds this thread before the restart is \
+                 done, the restart is taken off, and that stop carries \
+                 `taken_off` saying so and what the program does instead. a \
+                 stopped world does not take it off"
                     .to_string(),
             );
         }
@@ -1057,6 +1069,41 @@ mod tests {
                 restartable: true,
             },
         }
+    }
+
+    #[test]
+    fn a_stop_that_took_a_restart_off_says_which_and_what_happens_instead() {
+        let held = |taken_off| {
+            stop(
+                &bpd_core::Reported {
+                    stop: 5,
+                    thread: 1,
+                    reason: bpd_core::StopReason::Paused {
+                        file: "/tmp/app.py".to_string(),
+                        line: 4,
+                    },
+                    holding: Vec::new(),
+                    taken_off,
+                }
+                .in_session(bpd_core::SessionId::new(
+                    std::num::NonZeroU64::new(1).expect("1 is not zero"),
+                )),
+            )
+        };
+        let taken_off = bpd_core::TakenOff {
+            arranged_at: 3,
+            function: "flaky".to_string(),
+            midway: bpd_core::Midway::Propagating,
+        };
+        let rendered = held(Some(Box::new(taken_off.clone())));
+        assert_eq!(rendered["taken_off"]["arranged_at"], 3);
+        assert_eq!(rendered["taken_off"]["function"], "flaky");
+        assert_eq!(rendered["taken_off"]["midway"]["midway"], "propagating");
+        assert_eq!(rendered["taken_off"]["note"], taken_off.to_string());
+
+        // absent rather than null on every other stop, which is how this file
+        // renders a field that is about something that did not happen
+        assert!(held(None).get("taken_off").is_none(), "{}", held(None));
     }
 
     #[test]

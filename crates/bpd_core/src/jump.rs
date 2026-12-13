@@ -381,12 +381,11 @@ pub enum Restarted {
     /// which of [`crate::Abandoned`]'s reasons it was, a list that is
     /// `non_exhaustive` and is not enumerated here for that reason
     ///
-    /// **those two are not exhaustive, and that is a known gap.** anything else
-    /// that holds this thread first — a breakpoint, an exception, a pause, a
-    /// stopped world — takes the restart off, and then neither arrives. closing
-    /// it needs a report the debugger makes without being asked, which is a
-    /// [`crate::Told`] and a `carriage_of` arm in both front ends; until then
-    /// the sentence says so rather than reading as a disjunction it is not
+    /// or a third: anything else that holds this thread first — a breakpoint,
+    /// an exception, a pause — takes the restart off, and the stop it makes
+    /// says so in [`crate::Stop::taken_off`]. a stopped world does not take it
+    /// off: a parked thread is asked nothing, and carries on with it when the
+    /// world goes
     Arranged(Restarting),
 
     /// the frame was run again where it stood, and the thread is still in it
@@ -411,9 +410,10 @@ pub enum Restarted {
     /// **the thread has been let go**, as for [`Restarted::Arranged`], and the
     /// same two stops can follow: [`crate::StopReason::Restarted`] at the first
     /// line of the fresh frame, or [`crate::StopReason::RestartAbandoned`]
-    /// saying why the retry was not made. the known gap is the same one too —
-    /// a breakpoint, an exception stop, a pause or a stopped world holding the
-    /// thread first takes the retry off, and neither arrives. see [`Retrying`]
+    /// saying why the retry was not made — or a stop of something else that
+    /// held the thread first, a breakpoint in a `finally` on the way being the
+    /// ordinary one, which took the retry off and says so in
+    /// [`crate::Stop::taken_off`]. see [`Retrying`]
     Retrying(Retrying),
 
     /// cpython refused to move the frame to an exit on any of its lines

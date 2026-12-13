@@ -1312,6 +1312,7 @@ fn stop_at(number: u64, reason: StopReason) -> Stop {
         thread: THREAD,
         reason,
         holding: Vec::new(),
+        taken_off: None,
     }
     .in_session(session())
 }

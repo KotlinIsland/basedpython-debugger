@@ -162,8 +162,16 @@ pub(crate) fn arm(
     // a restart in flight on this thread is taken off first. both want the same
     // registry entry, and a thread asked to step while one was armed used to
     // replace it silently — which de-instrumented the caller and left the
-    // restart unable to land
-    crate::restarts::cancel(python)?;
+    // restart unable to land. a step is armed only when a stop ends, and
+    // the hold that made the stop took the restart off and said so on it, so
+    // there is nothing here to take off — and one found would be taken off
+    // with nobody told, after the stop that should have said so was sent
+    let taken = crate::restarts::cancel(python)?;
+    assert!(
+        taken.is_none(),
+        "a step is armed at the end of a stop, and every hold takes a restart \
+         off and reports it on the stop it makes, so none is armed here: {taken:?}"
+    );
 
     let frame = events::current_frame(python)?;
     let mut step = Step {

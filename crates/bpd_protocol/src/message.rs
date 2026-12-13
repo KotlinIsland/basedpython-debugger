@@ -970,6 +970,7 @@ mod tests {
                 thread: 8_482_561_408,
                 reason: StopReason::Entry,
                 holding: Vec::new(),
+                taken_off: None,
             },
         };
 
@@ -1017,6 +1018,7 @@ mod tests {
                 holding: vec![Holding::ImportSystem {
                     module: Some("package.module".to_string()),
                 }],
+                taken_off: None,
             },
         };
 
@@ -1088,6 +1090,7 @@ mod tests {
                 stop: 1,
                 thread: 8_482_561_408,
                 holding: Vec::new(),
+                taken_off: None,
                 reason: StopReason::EvaluationFailed {
                     breakpoint: 3,
                     part: Part::Condition,

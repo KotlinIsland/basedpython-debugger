@@ -88,7 +88,9 @@ pub use session::{
 };
 pub use source_map::{Located, MapError, MappedFile, Mapping, Run, SourceMap, Unmapped};
 pub use spawn::{Blindspot, Spawn, Verdict};
-pub use stop::{Abandoned, Holding, Mode, Part, Reported, StepKind, Stop, StopReason};
+pub use stop::{
+    Abandoned, Holding, Midway, Mode, Part, Reported, StepKind, Stop, StopReason, TakenOff,
+};
 pub use thread::{Progress, ThreadState, Where, Which};
 pub use value::{Content, Detail, Entry, Evaluated, Omitted, Pair, Repr, Selection, Value};
 

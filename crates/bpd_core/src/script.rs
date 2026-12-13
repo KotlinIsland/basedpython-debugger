@@ -1032,6 +1032,7 @@ mod tests {
             thread: 7,
             reason,
             holding: Vec::new(),
+            taken_off: None,
         }
         .in_session(crate::SessionId::new(
             NonZeroU64::new(1).expect("1 is not zero"),
