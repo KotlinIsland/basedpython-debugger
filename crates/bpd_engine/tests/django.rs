@@ -1062,3 +1062,372 @@ fn a_node_a_tags_own_code_built_has_no_line_and_breaks_nothing() {
         "the hand-built node and the parsed one both rendered `who`"
     );
 }
+
+// ---- template partials ---------------------------------------------------
+
+/// a page built from partials, the shape an htmx project has
+///
+/// `row` is defined and not rendered where it is defined: the `{% for %}`
+/// renders it through `{% partial row %}`, and a view answering an htmx request
+/// renders it alone, by loading `page.html#row`. `banner` is `inline`, so it
+/// renders where it is defined as well
+const PAGE: &str = r"<ul>
+{% partialdef row %}
+  <li>{{ item }}</li>
+{% endpartialdef %}
+{% for item in items %}
+  {% partial row %}
+{% endfor %}
+</ul>
+{% partialdef banner inline %}
+  <p>{{ banner }}</p>
+{% endpartialdef %}
+";
+
+/// a page that extends, with its partial defined outside every block
+///
+/// django renders nothing of an extending template outside its blocks, and the
+/// `{% partialdef %}` node is no exception. its **body** is still rendered, by
+/// `{% partial card %}` inside the block and by anything that loads
+/// `child.html#card`, because the partial django stores is that body
+const CHILD: &str = r#"{% extends "base.html" %}
+{% partialdef card %}
+  {{ title }}
+{% endpartialdef %}
+{% block content %}
+  {% partial card %}
+{% endblock %}
+"#;
+
+/// the program that renders a template by name, and keeps what came out
+///
+/// `{name}` is what it asks the loader for and `{context}` what it renders
+/// with. once the render is over it asserts the two facts of django's that
+/// the binding of a partial rests on, inside the debuggee where django is:
+/// that what the loader hands out for `file#name` is a `PartialTemplate`, and
+/// that its nodelist is the very one the enclosing template's parse stored in
+/// `extra_data["partials"]`. the second is an identity because the engine's
+/// default loaders cache, so both lookups reach the one parse
+fn rendering(name: &str, context: &str) -> String {
+    let (file, partial) = name.split_once('#').unwrap_or((name, ""));
+    format!(
+        r#"
+
+def main():
+    template = get_template({name:?})
+    MARKS.write_text("before")
+    rendered = template.render({context})
+    MARKS.write_text("after")
+    (HERE / "rendered").write_text(rendered)
+
+    partial = {partial:?}
+    if partial:
+        from django.template import PartialTemplate, engines
+
+        engine = engines["django"].engine
+        loaded = engine.get_template({name:?})
+        assert type(loaded) is PartialTemplate, type(loaded)
+        enclosing = engine.get_template({file:?})
+        assert enclosing.extra_data["partials"][partial].nodelist is loaded.nodelist
+
+
+main()
+"#
+    )
+}
+
+/// a fixture of the partial templates beside a program that renders `name`
+fn partials(name: &str, context: &str) -> Fixture {
+    let fixture = Fixture::new(
+        "app",
+        &format!(
+            "{}{}",
+            bpd_test::django::preamble(true),
+            rendering(name, context)
+        ),
+    );
+    fixture.beside("templates/base.html", BASE);
+    fixture.beside("templates/page.html", PAGE);
+    fixture.beside("templates/child.html", CHILD);
+    fixture
+}
+
+/// what the program rendered, once it has finished
+fn rendered(fixture: &Fixture) -> String {
+    std::fs::read_to_string(fixture.directory().join("rendered"))
+        .expect("the program wrote what it rendered")
+}
+
+/// the value of a template expression in the frame at the top of the stack
+fn evaluated_at_top(debuggee: &mut Debuggee, expression: &str) -> String {
+    let top = debuggee
+        .the_stack(None)
+        .expect("the stack was answered")
+        .frames[0]
+        .id;
+    match debuggee
+        .evaluate(top, expression, Detail::default())
+        .expect("the evaluation was answered")
+    {
+        Evaluated::Value { value } => text_of(&value).to_string(),
+        Evaluated::Raised { error } => panic!("`{expression}` raised {error}"),
+    }
+}
+
+#[test]
+fn a_breakpoint_in_an_inline_partial_stops_where_the_partial_is_defined() {
+    let fixture = partials("page.html", r#"{"items": [], "banner": "hello"}"#);
+    let page = template(&fixture, "page.html");
+    let at = line_of(PAGE, "{{ banner }}");
+    let mut debuggee = launch(&fixture);
+
+    set(&mut debuggee, vec![SourceBreakpoint::at(1, &page, at)]);
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(1, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+    stopped_at(&reason, 1, &page, at);
+    assert_eq!(marks(&fixture), "before");
+
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(
+        template_frames(&stack.frames),
+        [
+            ("page.html".to_string(), at, "VariableNode".to_string()),
+            (
+                "page.html".to_string(),
+                line_of(PAGE, "{% partialdef banner inline %}"),
+                "PartialDefNode".to_string()
+            ),
+        ],
+        "an inline partial is rendered by its own `{{% partialdef %}}` node"
+    );
+    assert_eq!(evaluated_at_top(&mut debuggee, "banner"), "hello");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}
+
+#[test]
+fn a_breakpoint_in_a_partial_stops_each_time_a_partial_tag_renders_it() {
+    let fixture = partials(
+        "page.html",
+        r#"{"items": ["one", "two"], "banner": "hello"}"#,
+    );
+    let page = template(&fixture, "page.html");
+    let at = line_of(PAGE, "{{ item }}");
+    let definition = line_of(PAGE, "{% partialdef row %}");
+    let mut debuggee = launch(&fixture);
+
+    set(
+        &mut debuggee,
+        vec![
+            SourceBreakpoint::at(1, &page, at),
+            SourceBreakpoint::at(2, &page, definition),
+        ],
+    );
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [
+            (1, (at, ["VariableNode".to_string()].as_slice())),
+            (2, (definition, ["PartialDefNode".to_string()].as_slice())),
+        ]
+    );
+
+    // the definition is a node of the page, and django renders it where it
+    // sits — to nothing, because the partial is not `inline`. so a breakpoint
+    // on the `{% partialdef %}` line stops there, before the loop, and not
+    // where the partial's body is rendered
+    stopped_at(&reason, 2, &page, definition);
+    assert_eq!(
+        template_frames(
+            &debuggee
+                .the_stack(None)
+                .expect("the stack was answered")
+                .frames
+        ),
+        [(
+            "page.html".to_string(),
+            definition,
+            "PartialDefNode".to_string()
+        )]
+    );
+
+    let (reason, _) = run_to_stop(&mut debuggee);
+    stopped_at(&reason, 1, &page, at);
+    assert_eq!(marks(&fixture), "before");
+
+    // the partial's body is rendered by the `{% partial %}` tag, inside the
+    // loop, and not by its definition — that is the chain django really has
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(
+        template_frames(&stack.frames),
+        [
+            ("page.html".to_string(), at, "VariableNode".to_string()),
+            (
+                "page.html".to_string(),
+                line_of(PAGE, "{% partial row %}"),
+                "PartialNode".to_string()
+            ),
+            (
+                "page.html".to_string(),
+                line_of(PAGE, "{% for item in items %}"),
+                "ForNode".to_string()
+            ),
+        ]
+    );
+    assert_eq!(evaluated_at_top(&mut debuggee, "item"), "one");
+
+    // and again for the second row, which is the same nodes rendered again
+    let (reason, _) = run_to_stop(&mut debuggee);
+    stopped_at(&reason, 1, &page, at);
+    assert_eq!(evaluated_at_top(&mut debuggee, "item"), "two");
+    assert_eq!(marks(&fixture), "before");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}
+
+#[test]
+fn a_breakpoint_in_a_partial_the_loader_hands_out_alone_stops_in_a_fresh_process() {
+    // the htmx route: a view renders `page.html#row` and nothing else, in a
+    // process that has never rendered `page.html`. django parses the whole of
+    // `page.html` to find the partial, and that parse is the one bpd sees
+    let fixture = partials("page.html#row", r#"{"item": "solo"}"#);
+    let page = template(&fixture, "page.html");
+    let at = line_of(PAGE, "{{ item }}");
+    let mut debuggee = launch(&fixture);
+
+    set(&mut debuggee, vec![SourceBreakpoint::at(1, &page, at)]);
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(1, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+    stopped_at(&reason, 1, &page, at);
+    assert_eq!(marks(&fixture), "before");
+
+    // the partial is the whole render, so its line is the only template frame
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(
+        template_frames(&stack.frames),
+        [("page.html".to_string(), at, "VariableNode".to_string())]
+    );
+    assert_eq!(stack.frames[1].name(), "Node.render_annotated");
+    assert_eq!(evaluated_at_top(&mut debuggee, "item"), "solo");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+    assert_eq!(rendered(&fixture), "\n  <li>solo</li>\n");
+}
+
+#[test]
+fn a_partial_defined_outside_every_block_of_an_extending_template_is_rendered() {
+    // `{% extends %}` puts the `{% partialdef card %}` node out of reach, as it
+    // does everything outside a block. the partial's body is not: it is what
+    // `{% partial card %}` renders from inside the block. reporting the body
+    // unrenderable moved the breakpoint onto the `{% partial %}` tag, a line
+    // the user did not ask for and one that is not inside the partial
+    let fixture = partials("child.html", r#"{"title": "titled"}"#);
+    let child = template(&fixture, "child.html");
+    let definition = line_of(CHILD, "{% partialdef card %}");
+    let at = line_of(CHILD, "{{ title }}");
+    let mut debuggee = launch(&fixture);
+
+    set(
+        &mut debuggee,
+        vec![
+            SourceBreakpoint::at(1, &child, definition),
+            SourceBreakpoint::at(2, &child, at),
+        ],
+    );
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+
+    // the definition is never rendered, so a breakpoint on it moves into the
+    // body, which is
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [
+            (1, (at, ["VariableNode".to_string()].as_slice())),
+            (2, (at, ["VariableNode".to_string()].as_slice())),
+        ]
+    );
+    match &reason {
+        StopReason::Breakpoint {
+            breakpoints,
+            file,
+            line,
+        } => {
+            assert_eq!(breakpoints, &[1, 2]);
+            assert_eq!(Path::new(file), child);
+            assert_eq!(*line, at);
+        }
+        other => panic!("expected a breakpoint stop, got {other:?}"),
+    }
+    assert_eq!(marks(&fixture), "before");
+
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(
+        template_frames(&stack.frames),
+        [
+            ("child.html".to_string(), at, "VariableNode".to_string()),
+            (
+                "child.html".to_string(),
+                line_of(CHILD, "{% partial card %}"),
+                "PartialNode".to_string()
+            ),
+            ("base.html".to_string(), 2, "BlockNode".to_string()),
+            ("child.html".to_string(), 1, "ExtendsNode".to_string()),
+        ]
+    );
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+}
+
+#[test]
+fn a_partial_of_an_extending_template_the_loader_hands_out_alone_stops() {
+    let fixture = partials("child.html#card", r#"{"title": "titled"}"#);
+    let child = template(&fixture, "child.html");
+    let at = line_of(CHILD, "{{ title }}");
+    let mut debuggee = launch(&fixture);
+
+    set(&mut debuggee, vec![SourceBreakpoint::at(1, &child, at)]);
+    let (reason, rebound) = run_to_stop(&mut debuggee);
+    assert_eq!(
+        rebound
+            .iter()
+            .map(|(id, binding)| (*id, in_template(binding)))
+            .collect::<Vec<_>>(),
+        [(1, (at, ["VariableNode".to_string()].as_slice()))]
+    );
+    stopped_at(&reason, 1, &child, at);
+    assert_eq!(marks(&fixture), "before");
+
+    // nothing of `base.html` is rendered: the loader handed out the partial,
+    // and the partial does not extend anything
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(
+        template_frames(&stack.frames),
+        [("child.html".to_string(), at, "VariableNode".to_string())]
+    );
+    assert_eq!(evaluated_at_top(&mut debuggee, "title"), "titled");
+
+    to_exit(&mut debuggee);
+    assert_eq!(marks(&fixture), "after");
+    assert_eq!(rendered(&fixture), "\n  titled\n");
+}

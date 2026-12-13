@@ -39,6 +39,10 @@
 //! never rendered at all. binding to one of those lines would be reporting a
 //! breakpoint that can never fire — see [`Region`]
 //!
+//! the one exception is the body of a `{% partialdef %}`, which django renders
+//! from the partial rather than from the tree it was parsed into, so it is
+//! rendered wherever it is defined — see [`entries`]
+//!
 //! ## the one place a frame is materialised to decide
 //!
 //! everywhere else in this crate an event is answered from a code object's
@@ -355,19 +359,62 @@ pub(crate) fn registered(python: Python<'_>) -> PyResult<Option<FileId>> {
         block: block.bind(python),
     };
 
+    // every nodelist django renders this template from is walked once, from
+    // its own entry and as rendered: the template's own, and the body of each
+    // partial it defines. a nodelist that is an entry is not walked again from
+    // wherever its definition sits, because where the definition sits is not
+    // what decides whether django renders it
+    let entries = entries(&template)?;
+    let starts: BTreeSet<usize> = entries
+        .iter()
+        .map(|nodelist| nodelist.as_ptr() as usize)
+        .collect();
     let mut parsed = Parsed::default();
-    walk(
-        &template.getattr("nodelist")?,
-        &classes,
-        &name,
-        Region::Rendered,
-        &mut parsed,
-    )?;
+    for nodelist in &entries {
+        walk(
+            nodelist,
+            &classes,
+            &name,
+            Region::Rendered,
+            &starts,
+            &mut parsed,
+        )?;
+    }
 
     let mut state = write();
     state.by_name.insert(name, identity.clone());
     state.parsed.insert(identity.clone(), parsed);
     Ok(Some(identity))
+}
+
+/// every nodelist django renders a template from
+///
+/// `Template.render` renders the template's own nodelist, and that is not the
+/// only way in. `{% partialdef name %}` stores its body in the parse's
+/// `extra_data["partials"]` as a `PartialTemplate`, and both
+/// `{% partial name %}` and the loader asked for `"file.html#name"` render
+/// **that body**, directly, wherever the definition sits. so a body defined
+/// under an `{% extends %}` and outside every block is rendered, though its
+/// `{% partialdef %}` node never is — the region is decided by the entry a
+/// nodelist is rendered from, not by the tree it was parsed into
+///
+/// read exactly as `Engine.get_template` reads it, `getattr(template,
+/// "extra_data", {})` and then the `"partials"` key, so a template that defines
+/// no partial — or a django from before partials, whose `Template` has no
+/// `extra_data` at all — has its own nodelist and nothing else. that is what
+/// django would render it from, rather than a guess at it
+fn entries<'py>(template: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut entries = vec![template.getattr("nodelist")?];
+    let Ok(extra) = template.getattr("extra_data") else {
+        return Ok(entries);
+    };
+    let Ok(partials) = extra.get_item("partials") else {
+        return Ok(entries);
+    };
+    for partial in partials.call_method0("values")?.try_iter()? {
+        entries.push(partial?.getattr("nodelist")?);
+    }
+    Ok(entries)
 }
 
 /// the django classes a walk is decided against, already bound
@@ -393,6 +440,12 @@ struct Classes<'py, 'a> {
 /// outside any block, an `{% if %}` outside any block, and a
 /// `{% block %}` tag renders none of the three, while a `{% block %}` *nested
 /// inside* a rendered block body renders normally
+///
+/// a region belongs to the entry a nodelist is rendered from, and a partial's
+/// body is an entry of its own — see [`entries`]. measured against django 6.1:
+/// a `{% partialdef %}` outside every block of an extending template is not
+/// rendered, and its body is, by a `{% partial %}` inside a block and by the
+/// loader asked for `"child.html#name"`
 ///
 /// this is what separates a template breakpoint that binds from one that would
 /// be reported bound and never fire
@@ -460,11 +513,15 @@ pub(crate) fn placed_in_template(node: &Bound<'_, PyAny>) -> PyResult<Option<(St
 /// `{% extends %}` node's children are the *including* template's, and binding
 /// one of them to the wrong file is exactly the quiet wrongness this project
 /// refuses
+///
+/// `entries` are the addresses of the nodelists django renders the template
+/// from, which are each walked from their own entry and never again from here
 fn walk(
     nodelist: &Bound<'_, PyAny>,
     classes: &Classes<'_, '_>,
     file: &str,
     region: Region,
+    entries: &BTreeSet<usize>,
     parsed: &mut Parsed,
 ) -> PyResult<()> {
     for node in nodelist.try_iter()? {
@@ -501,10 +558,13 @@ fn walk(
 
         for name in node.getattr("child_nodelists")?.try_iter()? {
             let name = name?;
+            // a partial's body is a nodelist of its own `{% partialdef %}`
+            // node, and it is walked from its entry rather than from here
             if let Ok(child) = node.getattr(name.extract::<String>()?.as_str())
                 && !child.is_none()
+                && !entries.contains(&(child.as_ptr() as usize))
             {
-                walk(&child, classes, file, below, parsed)?;
+                walk(&child, classes, file, below, entries, parsed)?;
             }
         }
     }
