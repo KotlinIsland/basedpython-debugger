@@ -246,6 +246,17 @@ pub trait Launcher: Sync {
     /// debuggee holds. an id that resolved to the nearest session would be a
     /// connection driving a program nobody named
     fn attach(&self, session: u64) -> Result<Started, Failed>;
+
+    /// attach to a python process that is already running, through PEP 768
+    ///
+    /// what an `attach` naming `processId` asks for. the program was started
+    /// by somebody else and is **running**: nothing is held, and the session
+    /// handed back is given back rather than ended when the client is done
+    ///
+    /// # errors
+    ///
+    /// every refusal `bpd_engine::attach` makes, in its words
+    fn attach_to_process(&self, pid: u32) -> Result<Box<dyn Session>, Failed>;
 }
 
 /// what came of a launch

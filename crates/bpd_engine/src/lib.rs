@@ -13,6 +13,7 @@
 //! *connect*; none can join the session
 
 pub mod agent;
+pub mod attach;
 pub mod cache;
 pub mod ending;
 pub mod launch;
@@ -56,6 +57,10 @@ pub enum Error {
     /// without knowing an engine exists
     #[error(transparent)]
     Session(#[from] bpd_core::Error),
+
+    /// bpd will not, or could not, attach to a running process
+    #[error(transparent)]
+    Attach(#[from] attach::Refused),
 
     /// the agent build could not be found
     #[error("{reason}")]
@@ -324,6 +329,17 @@ pub enum Error {
         request: &'static str,
     },
 
+    /// a detach let the program go and could not take everything back
+    #[error(
+        "the program was let go, and giving it back failed: {failed}. nothing \
+         of bpd's holds a thread of it, and what failed is still armed in it, \
+         which costs it a callback and nothing else"
+    )]
+    NotGivenBack {
+        /// what the agent said went wrong
+        failed: String,
+    },
+
     /// the agent said something the engine was not waiting for
     ///
     /// reachable only from an agent newer than this engine, which the handshake
@@ -486,6 +502,22 @@ impl Listener {
             Err(source) => return Err(Error::Listen { source }),
         };
         Ok(Session::attach(stream, &[self.token, self.child], HANDSHAKE_PATIENCE).ok())
+    }
+
+    /// a connection presenting the **session** token, if one has arrived
+    ///
+    /// what an attach polls while it watches the target for the other things
+    /// that can happen instead: the script refusing, the process ending, the
+    /// main thread never getting there. the child token is not accepted for
+    /// the reason it is not in [`Self::accept`], and a peer that cannot
+    /// present the token is dropped for the reason it is in [`Self::arrived`]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn arrived_with_session_token(&self) -> Result<Option<Session>> {
+        match self.socket.accept() {
+            Ok((stream, _)) => Ok(Session::attach(stream, &[self.token], HANDSHAKE_PATIENCE).ok()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(source) => Err(Error::Listen { source }),
+        }
     }
 
     /// wait for the agent, giving up if the debuggee dies or takes too long

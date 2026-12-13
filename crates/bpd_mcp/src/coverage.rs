@@ -47,6 +47,7 @@ pub const fn reach_of(request: &Request) -> Reach {
         Request::Step { .. } => Reach::Direct("step_over, step_in and step_out"),
         Request::StepInTargets { .. } => Reach::Direct("step_in_targets"),
         Request::Pause => Reach::Direct("pause"),
+        Request::Detach => Reach::Direct("detach"),
         Request::Threads { .. } => Reach::Direct("threads"),
         Request::StopTheWorld { .. } => Reach::Direct("stop_the_world"),
 
@@ -190,6 +191,7 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         Facet::ScopeSelection => Reach::Direct("`names` and `objects` on the `variables` tool"),
 
         Facet::GracefulEnd => Reach::Direct("`graceful` on the `terminate` tool"),
+        Facet::AttachToRunning => Reach::Direct("the `attach` tool, and `detach`"),
 
         Facet::ValueBounds => Reach::Direct(
             "the `detail` object of `variables`, `evaluate`, `set_variable` and \

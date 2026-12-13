@@ -49,7 +49,7 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
 #[cfg(unix)]
 use rustix::event::PollFlags;
@@ -57,7 +57,7 @@ use rustix::event::PollFlags;
 use bpd_protocol::message::{FromAgent, FromEngine};
 use bpd_protocol::{TOKEN_LEN, frame, message};
 
-use crate::cells::ForkCell;
+use crate::cells::{ForkCell, Replaceable};
 use crate::own_thread::{self, OwnThread};
 use crate::stops;
 
@@ -196,10 +196,13 @@ const fn no_reader() -> Reader {
 /// has to go through the environment — which is why this is the only channel a
 /// child needs and why the parity guarantee is untouched by it
 ///
-/// a [`OnceLock`] rather than anything larger because of where it is read: in a
-/// fork handler, where taking a lock a thread the fork did not keep was holding
-/// would wait for ever. reading one is an atomic load
-static ENGINE: OnceLock<Engine> = OnceLock::new();
+/// an atomic pointer to a box that is never freed rather than anything larger
+/// because of where it is read: in a fork handler, where taking a lock a
+/// thread the fork did not keep was holding would wait for ever. reading one
+/// is an atomic load. it is replaced — the old box leaked, a few dozen bytes —
+/// only when a program bpd attached to is attached to again, which is a new
+/// session with a new endpoint
+static ENGINE: Replaceable<Engine> = Replaceable::new();
 
 /// the endpoint and token [`attach`] was given
 struct Engine {
@@ -207,16 +210,95 @@ struct Engine {
     token: [u8; TOKEN_LEN],
 }
 
+/// the engine this process's session is with, if it has had one
+fn engine() -> Option<&'static Engine> {
+    ENGINE.get()
+}
+
 /// connect to the engine, complete the handshake, and start reading
 pub(crate) fn attach(endpoint: &str, token_hex: &str) -> io::Result<()> {
     let token = decode_token(token_hex)?;
-    ENGINE
-        .set(Engine {
-            endpoint: endpoint.to_string(),
-            token,
-        })
-        .unwrap_or_else(|_| unreachable!("the agent's entry point attaches once"));
+    let before = ENGINE.replace(Engine {
+        endpoint: endpoint.to_string(),
+        token,
+    });
+    assert!(
+        !before || adopted(),
+        "a session is opened once per process, except in a program bpd attached \
+         to, which can be attached to again after a detach"
+    );
+    FINISHED.store(false, Ordering::SeqCst);
+    DETACHED.store(false, Ordering::SeqCst);
     connect(endpoint, &token)
+}
+
+/// whether this process's session is one bpd attached to rather than started
+///
+/// what decides what losing the engine means. a launched program is bpd's and
+/// ends with it; an attached one is not, and is given back
+static ADOPTED: AtomicBool = AtomicBool::new(false);
+
+/// mark this process as one bpd attached to, before its session is opened
+#[cfg(unix)]
+pub(crate) fn adopt() {
+    ADOPTED.store(true, Ordering::SeqCst);
+}
+
+/// whether this process is one bpd attached to rather than started
+pub(crate) fn adopted() -> bool {
+    ADOPTED.load(Ordering::SeqCst)
+}
+
+/// say something on the program's own stderr, when nobody else is listening
+#[expect(
+    clippy::print_stderr,
+    reason = "the session is over or the engine is gone, and the program's \
+              stderr is the only place left that anybody reads"
+)]
+pub(crate) fn tell(reason: &str) {
+    eprintln!("bpd: {reason}");
+}
+
+/// whether this process has a session open now
+pub(crate) fn in_session() -> bool {
+    engine().is_some() && !detached()
+}
+
+/// end the session of a program bpd attached to, leaving the program running
+///
+/// the end of the stream follows everything already written, so the engine
+/// reads the detach's answer and then the end. the reader sees the end too and
+/// returns, because the session is marked finished first; it is joined here,
+/// so a second attach starts with no reader of the old connection left
+pub(crate) fn hang_up_detached() {
+    mark_finished();
+    DETACHED.store(true, Ordering::SeqCst);
+    if let Some(stream) = writer().take() {
+        // the reader is woken by this whatever it returns: a connection that
+        // is already closed has nothing left to say either way
+        if let Err(error) = stream.shutdown(std::net::Shutdown::Both)
+            && error.kind() != io::ErrorKind::NotConnected
+        {
+            tell(&format!("closing the control connection failed: {error}"));
+        }
+    }
+    let running = reader().running.take();
+    if let Some(running) = running {
+        // a reader that panicked has nothing to hand back, and the connection
+        // it held is closed above
+        if running.join().is_err() {
+            tell("the control connection's reader ended by panicking");
+        }
+    }
+    let mut reader = reader();
+    reader.idle = None;
+    #[cfg(unix)]
+    {
+        reader.waker = None;
+        for descriptor in &DESCRIPTORS {
+            descriptor.store(-1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// open a control connection of this process's own, and start reading it
@@ -418,7 +500,7 @@ pub(crate) fn resume_reading() {
 /// the one call that opens a session, so there is nothing to keep in step
 #[cfg(unix)]
 pub(crate) fn attached() -> bool {
-    ENGINE.get().is_some()
+    engine().is_some()
 }
 
 /// the program has ended, so a connection that closes now is not a loss
@@ -667,8 +749,7 @@ pub(crate) fn clone_connection() -> io::Result<TcpStream> {
 /// does not exist until the last line
 #[cfg(unix)]
 pub(crate) fn reattach() -> io::Result<()> {
-    let engine = ENGINE
-        .get()
+    let engine = engine()
         .unwrap_or_else(|| unreachable!("a forked child inherits the endpoint `attach` stored"));
     DETACHED.store(false, Ordering::SeqCst);
     match connect(&engine.endpoint, &engine.token) {
@@ -686,9 +767,7 @@ pub(crate) fn reattach() -> io::Result<()> {
 /// where the engine listens, for a message about not having reached it
 #[cfg(unix)]
 pub(crate) fn endpoint() -> &'static str {
-    ENGINE
-        .get()
-        .map_or("the engine", |engine| engine.endpoint.as_str())
+    engine().map_or("the engine", |engine| engine.endpoint.as_str())
 }
 
 /// tell the engine something
@@ -723,6 +802,11 @@ pub(crate) fn send(message: &FromAgent) {
     };
     if let Err(error) = message::write(stream, message) {
         drop(writer);
+        #[cfg(unix)]
+        if adopted() {
+            crate::running::engine_gone();
+            return;
+        }
         lost(&format!("the control connection failed: {error}"));
     }
 }
@@ -846,10 +930,20 @@ fn read_requests(mut reading: Reading) -> Reading {
                 if FINISHED.load(Ordering::Relaxed) {
                     return reading;
                 }
+                #[cfg(unix)]
+                if adopted() {
+                    crate::running::engine_gone();
+                    return reading;
+                }
                 lost("the debugger closed the control connection while the program was running");
             }
             Err(error) => {
                 if FINISHED.load(Ordering::Relaxed) {
+                    return reading;
+                }
+                #[cfg(unix)]
+                if adopted() {
+                    crate::running::engine_gone();
                     return reading;
                 }
                 lost(&format!("the control connection failed: {error}"));

@@ -384,6 +384,12 @@ fn restarting(
 /// on return, the interpreter's instrumentation matches whatever breakpoint set
 /// the engine left behind
 pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyResult<()> {
+    // a session being given back holds nothing: the thread that was on its way
+    // here when the detach began goes on as though nothing had stopped it
+    #[cfg(unix)]
+    if crate::running::detaching() {
+        return Ok(());
+    }
     // a record the ui runtime wrote before this stop reaches the engine before
     // the stop does: the stream's writer is waited for, with the GIL released,
     // so the rest of the program runs meanwhile. this thread is about to wait

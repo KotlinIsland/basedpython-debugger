@@ -12,6 +12,7 @@
 
 pub mod env;
 pub mod frame;
+pub mod handoff;
 pub mod message;
 
 pub use frame::{Error, MAX_FRAME_LEN, PROTOCOL_VERSION, Result, TOKEN_LEN};

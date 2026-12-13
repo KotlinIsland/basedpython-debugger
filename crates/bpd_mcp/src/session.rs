@@ -156,6 +156,10 @@ pub trait Launcher {
         configuration: &Configuration,
         output: Arc<dyn ProgramOutput>,
     ) -> Result<Started, Failed>;
+
+    /// attach to a python process that is already running, through PEP 768,
+    /// and return its session **running**, with nothing held
+    fn attach(&mut self, pid: u32) -> Result<Box<dyn Session>, Failed>;
 }
 
 /// what came of a launch

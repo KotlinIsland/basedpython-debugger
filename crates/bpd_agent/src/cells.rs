@@ -214,3 +214,41 @@ mod tests {
         assert!(guard.is_empty());
     }
 }
+
+/// a value set once per session, read from anywhere, a fork handler included
+///
+/// a `OnceLock` is what a value set once per **process** is, and a program bpd
+/// attached to has one session after another. replacing the value leaks the
+/// one before — a few dozen bytes per attach — which is what makes reading it
+/// an atomic load and nothing else: a reference handed out is never freed, so
+/// no reader can be holding one that a replacement frees
+pub(crate) struct Replaceable<T: Send + Sync + 'static> {
+    live: AtomicPtr<T>,
+}
+
+impl<T: Send + Sync + 'static> Replaceable<T> {
+    /// nothing set yet
+    pub(crate) const fn new() -> Self {
+        Self {
+            live: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// the value, if one has been set
+    pub(crate) fn get(&self) -> Option<&'static T> {
+        let live = self.live.load(Ordering::Acquire);
+        // SAFETY: every pointer stored in `live` came from `Box::into_raw` in
+        // `replace` and is never freed, so it is valid for the rest of the
+        // process and nothing mutates through it
+        #[expect(unsafe_code, reason = "see the safety comment")]
+        (!live.is_null()).then(|| unsafe { &*live })
+    }
+
+    /// set the value, and say whether there was one before
+    pub(crate) fn replace(&self, value: T) -> bool {
+        let before = self
+            .live
+            .swap(Box::into_raw(Box::new(value)), Ordering::AcqRel);
+        !before.is_null()
+    }
+}

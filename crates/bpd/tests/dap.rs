@@ -133,6 +133,114 @@ mod ending {
     );
 }
 
+/// a program bpd did not start, calling a function of a module it imported
+/// before anything attached
+#[cfg(unix)]
+const RUNNING: &str = r#"import os, time
+import work
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n = work.step(n)
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// the module, whose body ran at import
+#[cfg(unix)]
+const WORK: &str = "def step(n):\n    doubled = n * 2\n    return doubled // 2 + 1\n";
+
+/// over stdio only: what is under test is the attach and the give back, and
+/// the transports are the launch's tests' business
+#[cfg(unix)]
+#[test]
+fn an_editor_attaches_to_a_running_program_stops_in_it_and_disconnecting_gives_it_back() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        RUNNING,
+        &[("work.py", WORK)],
+        |_| {},
+    );
+    let work = directory
+        .path()
+        .canonicalize()
+        .expect("the directory exists")
+        .join("work.py");
+
+    for attempt in 1..=2 {
+        let mut client = Client::spawned_from(&bpd);
+        client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+        let attached = client.request("attach", &serde_json::json!({ "processId": target.pid() }));
+        assert_eq!(attached["success"], true, "attach {attempt}: {attached}");
+        client.event("initialized");
+
+        let line = line_of(WORK, "doubled = n * 2");
+        let set = client.request(
+            "setBreakpoints",
+            &serde_json::json!({
+                "source": { "path": work },
+                "breakpoints": [ { "line": line } ],
+            }),
+        );
+        assert_eq!(
+            set["body"]["breakpoints"][0]["verified"], true,
+            "attach {attempt}: {set}"
+        );
+        // the program calls `step` every 5ms and nothing holds it, so the
+        // breakpoint is hit long before the client says it has finished
+        // configuring. a stop made then is a thread held all the same, and an
+        // editor never told of it would show a program running that is not
+        std::thread::sleep(Duration::from_millis(500));
+        client.request("configurationDone", &serde_json::json!({}));
+
+        let stopped = client.event("stopped");
+        assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+        let thread = stopped["body"]["threadId"].clone();
+        let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+        let frames = stack["body"]["stackFrames"]
+            .as_array()
+            .expect("a stack is an array");
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| &frame["name"])
+                .collect::<Vec<_>>(),
+            vec!["step", "<module>"],
+            "attach {attempt}: no frame of bpd's own, the attach script's \
+             included: {stack}"
+        );
+        assert_eq!(frames[0]["line"], line);
+
+        // the default for a session that began with `attach`: given back,
+        // with the thread held at the breakpoint let go
+        let disconnected = client.request("disconnect", &serde_json::json!({}));
+        assert_eq!(
+            disconnected["success"], true,
+            "attach {attempt}: {disconnected}"
+        );
+        client.event("terminated");
+        client.finish();
+        assert!(
+            target.running(),
+            "attach {attempt}: the disconnect ended the program"
+        );
+    }
+
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    let status = target.ended();
+    assert!(
+        status.success(),
+        "the program bpd gave back exited with {status}"
+    );
+}
+
 /// a program with a local worth writing to, and a marker after the breakpoint
 ///
 /// `total` is printed *after* the line the breakpoint is on, so a write the
@@ -4597,7 +4705,13 @@ impl Client {
 
     /// the adapter as an editor starts one: spawned, speaking on its pipes
     fn spawned() -> Self {
-        let mut adapter = Command::new(BPD)
+        Self::spawned_from(BPD.as_ref())
+    }
+
+    /// the same, from a `bpd` other than the one cargo built — the signed copy
+    /// an attach needs on macos
+    fn spawned_from(bpd: &Path) -> Self {
+        let mut adapter = Command::new(bpd)
             .arg("dap")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

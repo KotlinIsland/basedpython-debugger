@@ -142,6 +142,12 @@ struct Attached {
     /// place that would otherwise assume a child says what it does instead
     child: Option<Arc<Started>>,
     session: Session,
+    /// whether bpd attached to this program through PEP 768
+    ///
+    /// such a program was running before bpd and is somebody else's: ending
+    /// the session gives it back rather than ending it — see
+    /// [`Debuggee::detach`]
+    adopted: bool,
     /// the stops held now, in the order the agent reported them
     held: Vec<Stop>,
     /// the breakpoint set the client last asked for
@@ -624,6 +630,14 @@ impl Debuggee {
             Request::Pause => Ok(Response::Pausing {
                 running: self.attached[at].arm_pause(reporting)?,
             }),
+            Request::Detach => {
+                self.attached[at].give_back(reporting)?;
+                // the session is over and the program is somebody else's
+                // again. it is not an ended session either: nothing ended, and
+                // keeping it would answer the next request with an exit
+                self.attached.remove(at);
+                Ok(Response::Detached)
+            }
             Request::Threads { settle } => Ok(Response::Threads(
                 self.attached[at].census(settle, reporting)?,
             )),
@@ -1291,6 +1305,21 @@ impl Debuggee {
         }
     }
 
+    /// give the only session's program back, if bpd attached to it — see
+    /// [`Request::Detach`]
+    ///
+    /// # errors
+    ///
+    /// when bpd started the program rather than attaching to it, when there is
+    /// more than one session, or when the program could not all be given back
+    pub fn detach(&mut self, reporting: &mut dyn Reporting) -> Result<()> {
+        let id = bpd_core::only_session(&self.sessions(), None, Request::Detach.name())?;
+        match self.dispatch(Addressed::to(id, Request::Detach), reporting)? {
+            Response::Detached => Ok(()),
+            other => unreachable!("a detach was answered with {other:?}"),
+        }
+    }
+
     /// hold every thread that can be held, until `stop` is resumed
     ///
     /// the explicit mode. the answer names the threads it could not hold, which
@@ -1532,6 +1561,7 @@ impl Attached {
         Self {
             child: None,
             session,
+            adopted: false,
             held: Vec::new(),
             armed: Vec::new(),
             pending_logs: Vec::new(),
@@ -1764,6 +1794,77 @@ impl Attached {
         match self.ask(&FromEngine::StepInTargets { frame }, EXPECTED, reporting)? {
             FromAgent::StepInTargets { targets } => Ok(targets),
             other => Err(unexpected(&other, EXPECTED)),
+        }
+    }
+
+    /// give a program bpd attached to back
+    ///
+    /// the agent lets every held thread go itself — the engine's own resume
+    /// would race a thread reaching a breakpoint in between — and says which,
+    /// then that it is done, then hangs up. what arrives in between is what a
+    /// running program says, and is kept for the client the way it is for any
+    /// other request
+    fn give_back(&mut self, reporting: &mut dyn Reporting) -> Result<()> {
+        const EXPECTED: &str = "the program to be given back";
+
+        if !self.adopted {
+            return Err(bpd_core::Error::NotAttached {
+                session: self.session.id(),
+            }
+            .into());
+        }
+        // the session is about to go, and with it everything kept for the
+        // client to collect later: it is told now instead
+        for record in self.pending_logs.drain(..) {
+            reporting.logged(record);
+        }
+        for child in self.pending_spawns.drain(..) {
+            reporting.spawned(child);
+        }
+        for blindspot in self.pending_blind.drain(..) {
+            reporting.blind_to(blindspot);
+        }
+        for recomposed in self.pending_recomposed.drain(..) {
+            reporting.recomposed(recomposed);
+        }
+        self.session.send(&FromEngine::Detach)?;
+        loop {
+            match self.session.next_event()? {
+                Some(FromAgent::Resumed { threads }) => {
+                    self.held.retain(|stop| !threads.contains(&stop.thread));
+                }
+                Some(FromAgent::Stopped { stop }) => {
+                    self.held.push(stop.in_session(self.session.id()));
+                }
+                // what changed about the breakpoints is moot: the detach takes
+                // every one of them off
+                Some(FromAgent::BreakpointsResolved { .. }) => {}
+                Some(FromAgent::Logged { record }) => reporting.logged(record),
+                Some(FromAgent::Spawned { child }) => reporting.spawned(child),
+                Some(FromAgent::BlindTo { blindspot }) => reporting.blind_to(blindspot),
+                Some(FromAgent::Recomposed {
+                    record,
+                    dropped_before,
+                }) => reporting.recomposed(Recomposed {
+                    record,
+                    dropped_before,
+                }),
+                Some(FromAgent::Pausing { running }) => reporting.pausing(running),
+                Some(FromAgent::Detached { failed }) => {
+                    assert!(
+                        self.held.is_empty(),
+                        "the agent lets every held thread go before it says it \
+                         detached, and said so for each of {:?}",
+                        self.held
+                    );
+                    return match failed {
+                        None => Ok(()),
+                        Some(failed) => Err(Error::NotGivenBack { failed }),
+                    };
+                }
+                Some(other) => return Err(unexpected(&other, EXPECTED)),
+                None => return Err(Error::AgentGone { expected: EXPECTED }),
+            }
         }
     }
 
@@ -3030,6 +3131,21 @@ fn spawned_here(
 /// is slow, and what is left is the deadline — which is why the refusal names
 /// the terminal rather than the agent. the process bpd cannot see is the
 /// process whose output the person can
+/// a debuggee of one program bpd attached to, running and with nothing held
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn attached_to(listener: Listener, session: Session) -> Debuggee {
+    Debuggee {
+        listener,
+        map: None,
+        attached: vec![Attached {
+            adopted: true,
+            ..Attached::connected(session)
+        }],
+        // the program's output goes wherever it went before bpd arrived
+        forwarders: None,
+    }
+}
+
 fn attached_in_terminal(listener: Listener, map: Option<bpd_core::SourceMap>) -> Result<Launched> {
     let mut session = listener.accept(|| Ok(None)).map_err(|error| match error {
         Error::AttachTimeout { timeout } => Error::NoAgentFromTerminal { timeout },

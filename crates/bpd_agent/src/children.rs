@@ -85,13 +85,14 @@
 //! first two ignore `PYTHONPATH` and the third does not import `site` — and a
 //! child of one runs exactly as it would have
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use bpd_core::StopReason;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyModule};
 
+use crate::cells::Replaceable;
 use crate::{attach, events, forks, frames, run, session, spawns};
 
 /// how `PYTHONPATH` is spelled on this platform
@@ -115,7 +116,7 @@ struct Channel {
     site: String,
 }
 
-static CHANNEL: OnceLock<Channel> = OnceLock::new();
+static CHANNEL: Replaceable<Channel> = Replaceable::new();
 
 /// whether the environment currently carries the channel
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -145,14 +146,17 @@ pub(crate) fn remember(
     token: &str,
     site: &str,
 ) -> PyResult<()> {
-    CHANNEL
-        .set(Channel {
-            endpoint: endpoint.to_owned(),
-            token: token.to_owned(),
-            agent: staged_agent(python)?,
-            site: site.to_owned(),
-        })
-        .unwrap_or_else(|_| unreachable!("the agent's entry point runs once"));
+    let before = CHANNEL.replace(Channel {
+        endpoint: endpoint.to_owned(),
+        token: token.to_owned(),
+        agent: staged_agent(python)?,
+        site: site.to_owned(),
+    });
+    assert!(
+        !before || attach::adopted(),
+        "the channel is remembered once per session, and only a program bpd \
+         attached to has a second"
+    );
     Ok(())
 }
 

@@ -75,6 +75,8 @@ struct Recorder {
     details: Vec<Detail>,
     /// whether each launch said its program was a launcher
     launchers: Vec<bool>,
+    /// the pid each attach named
+    attached: Vec<u32>,
     /// whether each evaluation asked for statements
     statements: Vec<bool>,
     /// the call each step named, if it named one
@@ -185,6 +187,13 @@ fn the_launcher_and_statements_reach_the_session_as_they_were_asked() {
         recorded.asked_to_end,
         "`{}` never reached the session",
         Facet::GracefulEnd.name()
+    );
+
+    assert_eq!(
+        recorded.attached,
+        [ATTACHED_PID],
+        "`{}` never reached the launcher",
+        Facet::AttachToRunning.name()
     );
 
     // statements, read off what the evaluation really asked
@@ -510,7 +519,11 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
         let asked = Arc::clone(asked);
         move || {
             bpd_mcp::serve(
-                &mut Fake { asked, ending },
+                &mut Fake {
+                    asked,
+                    ending,
+                    output: None,
+                },
                 Box::new(to_server),
                 Box::new(from_server),
             )
@@ -746,6 +759,9 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
     client.under(&serde_json::json!(9_001), "completion/complete");
     client.call("terminate", &serde_json::json!({ "graceful": true }));
     client.call("terminate", &serde_json::json!({}));
+    // with the launched program gone, one already running, and given back
+    client.call("attach", &serde_json::json!({ "pid": ATTACHED_PID }));
+    client.call("detach", &serde_json::json!({}));
 
     let Client { writes, reads, .. } = client;
     drop(writes);
@@ -1189,9 +1205,13 @@ fn the_ring_and_its_edge_reach_an_agent_and_a_watched_record_rides_the_next_answ
 
 #[test]
 fn the_conversation_calls_every_tool_this_server_offers() {
-    // a tool nobody calls is a tool nothing checks. `terminate` is called last
-    // and is not in the ordered list, because the extra calls come before it
-    let called: BTreeSet<&str> = tool_order().into_iter().chain(["terminate"]).collect();
+    // a tool nobody calls is a tool nothing checks. `terminate` is called last,
+    // with `attach` and `detach` after it, and none of them is in the ordered
+    // list, because the extra calls come before them
+    let called: BTreeSet<&str> = tool_order()
+        .into_iter()
+        .chain(["terminate", "attach", "detach"])
+        .collect();
     let offered: BTreeSet<&str> = tools().iter().map(|tool| tool.name).collect();
     assert_eq!(
         offered.difference(&called).collect::<Vec<_>>(),
@@ -1243,6 +1263,9 @@ struct Fake {
     asked: Asked,
     /// which of the two ways a program can end this one ends
     ending: Told,
+    /// where the launched program's output went, which a program attached to
+    /// afterwards is given too
+    output: Option<Arc<dyn ProgramOutput>>,
 }
 
 struct FakeSession {
@@ -1261,6 +1284,24 @@ struct FakeSession {
 }
 
 impl Launcher for Fake {
+    /// the same session, as a program attached to rather than launched
+    ///
+    /// what is under test is the route: that the tool reaches the launcher
+    /// with the pid it was given, and a detach the session. that a real
+    /// interpreter is attached to and given back is `crates/bpd/tests/mcp.rs`
+    fn attach(&mut self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        self.asked
+            .lock()
+            .expect("the recorder is not poisoned")
+            .attached
+            .push(pid);
+        let output = self
+            .output
+            .clone()
+            .expect("the conversation attaches after it has launched");
+        Ok(self.session(output))
+    }
+
     fn launch(
         &mut self,
         configuration: &Configuration,
@@ -1271,7 +1312,14 @@ impl Launcher for Fake {
             .expect("the recorder is not poisoned")
             .launchers
             .push(configuration.launcher);
-        Ok(Started::Stopped(Box::new(FakeSession {
+        self.output = Some(Arc::clone(&output));
+        Ok(Started::Stopped(self.session(output)))
+    }
+}
+
+impl Fake {
+    fn session(&self, output: Arc<dyn ProgramOutput>) -> Box<dyn Session> {
+        Box::new(FakeSession {
             asked: Arc::clone(&self.asked),
             held: vec![stop_at(1, StopReason::Entry)],
             // a deadline that passes and a program that runs out with threads
@@ -1302,9 +1350,12 @@ impl Launcher for Fake {
                 stepped(2, bpd_core::StepKind::Over, 4),
             ],
             output,
-        })))
+        })
     }
 }
+
+/// the pid the conversation attaches to
+const ATTACHED_PID: u32 = 4243;
 
 fn stop_at(number: u64, reason: StopReason) -> Stop {
     Reported {
@@ -1544,6 +1595,7 @@ impl Session for FakeSession {
             Request::Pause => Response::Pausing {
                 running: vec![THREAD],
             },
+            Request::Detach => Response::Detached,
             Request::Threads { settle } => Response::Threads(Threads {
                 threads: vec![bpd_core::ThreadState {
                     thread: THREAD,

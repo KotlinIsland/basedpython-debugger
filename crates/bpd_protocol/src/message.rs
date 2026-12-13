@@ -406,6 +406,27 @@ pub enum FromAgent {
         dropped_before: u64,
     },
 
+    /// the agent is in a program bpd attached to, armed and listening, and
+    /// the program is running
+    ///
+    /// the first thing an agent that arrived through PEP 768 says. a launched
+    /// agent's first word is the stop at the program's entry; this one's
+    /// program was already running and goes on running, so there is no stop to
+    /// say instead
+    AttachedRunning,
+
+    /// the agent has given the program back, and the next thing on the
+    /// connection is its end
+    ///
+    /// with `failed` empty, nothing of bpd's is armed in the program, nothing
+    /// is held and the tool id is free. otherwise it says what could not be
+    /// taken back — the program is still let go, and nothing of bpd's holds a
+    /// thread in it, but what failed is still armed and costs it a callback
+    Detached {
+        /// what went wrong giving the program back, if anything did
+        failed: Option<String>,
+    },
+
     /// the agent will not answer the request, and this is why
     Refused {
         /// what stood in the way
@@ -495,6 +516,14 @@ pub enum FromEngine {
     /// is why the acknowledgement says which threads were running python, and
     /// therefore whether a stop is going to arrive at all
     Pause,
+
+    /// give the program back and end the session, leaving it running
+    ///
+    /// for a program bpd attached to rather than started. every setting goes
+    /// back to what a fresh session has, every held thread is let go, and
+    /// `sys.monitoring` is handed back — answered with
+    /// [`FromAgent::Detached`] and then the end of the connection
+    Detach,
 
     /// stop when an exception is raised, or when one is about to leave the
     /// program
@@ -867,6 +896,7 @@ impl FromEngine {
             Self::Resume { .. }
             | Self::Step { .. }
             | Self::Pause
+            | Self::Detach
             | Self::StopTheWorld { .. }
             | Self::Stack { .. }
             | Self::Variables { .. }
@@ -895,6 +925,7 @@ impl FromEngine {
             Self::Resume { .. } => "the resume",
             Self::Step { .. } => "the step",
             Self::Pause => "the pause",
+            Self::Detach => "the detach",
             Self::SetExceptionBreakpoints { .. } => "the exception breakpoints",
             Self::DebugChildren { .. } => "the child debugging setting",
             Self::SetBreakpoints { .. } => "the breakpoints to resolve",

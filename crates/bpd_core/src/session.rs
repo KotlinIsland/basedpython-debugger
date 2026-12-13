@@ -288,6 +288,14 @@ pub enum Request {
     /// the only request that is made to a program with **nothing held**
     Pause,
 
+    /// give a program bpd attached to back, and end its session
+    ///
+    /// the program goes on running with nothing of bpd's armed in it and the
+    /// debugger tool id free, so it can be attached to again. only for a
+    /// program bpd **attached** to: one bpd started is ended with its session,
+    /// and is refused this — see [`crate::Error::NotAttached`]
+    Detach,
+
     /// what every thread of the debuggee is doing
     ///
     /// the only request that is about threads `bpd` is **not** holding, and
@@ -745,7 +753,7 @@ impl Request {
     /// four variants, and every parity assertion that iterates it — the
     /// comparison between the two front ends, the `JUSTIFIED` check, the
     /// "says what stands in the way" check — silently skipped those four
-    pub const KINDS: usize = 29;
+    pub const KINDS: usize = 30;
 
     /// where this variant sits in the enumeration
     ///
@@ -784,6 +792,7 @@ impl Request {
             Self::WatchRecompositions { .. } => 26,
             Self::JustMyCode { .. } => 27,
             Self::StepInTargets { .. } => 28,
+            Self::Detach => 29,
         }
     }
 
@@ -824,6 +833,7 @@ impl Request {
             Self::WatchRecompositions { .. } => "watching the ui recompose",
             Self::JustMyCode { .. } => "stopping and stepping only in the program's own code",
             Self::StepInTargets { .. } => "the calls a step in can choose between",
+            Self::Detach => "detaching from the program",
         }
     }
 
@@ -852,6 +862,7 @@ impl Request {
             | Self::Wait { .. }
             | Self::Resume { .. }
             | Self::Pause
+            | Self::Detach
             | Self::Threads { .. }
             // about the process rather than about one held thread. it is
             // answered on a held thread, like everything the agent answers, and
@@ -989,6 +1000,9 @@ pub enum Response {
         /// the threads that are running again
         threads: Vec<u64>,
     },
+
+    /// the program was given back, and its session is over
+    Detached,
 
     /// a pause is armed, and these threads were running python when it was
     ///

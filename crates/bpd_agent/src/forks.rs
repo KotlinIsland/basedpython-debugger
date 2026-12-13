@@ -153,6 +153,10 @@ pub(crate) fn debug_children(on: bool) {
     DEBUGGING_CHILDREN.store(on, Ordering::SeqCst);
 }
 
+/// whether the fork handlers are registered, which they are for the rest of
+/// the process once they are
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
 /// arrange for a fork to change nothing the program can see, and for a forked
 /// child to stop being a debuggee
 ///
@@ -165,6 +169,12 @@ pub(crate) fn debug_children(on: bool) {
 /// reverse registration order, which puts this one **last**, nearest the fork,
 /// and the two `after` ones run in registration order, which puts them first
 pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
+    // a program bpd attached to again already has them: `os.register_at_fork`
+    // has no way to take one off, and a second set would give the session up
+    // twice in every child
+    if REGISTERED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
     let arguments = PyDict::new(python);
     arguments.set_item("before", wrap_pyfunction!(going_to_fork, python)?)?;
     arguments.set_item("after_in_parent", wrap_pyfunction!(forked, python)?)?;

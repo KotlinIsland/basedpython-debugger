@@ -1,0 +1,490 @@
+//! `bpd attach` driven as a real process, against real programs bpd did not
+//! start
+//!
+//! every target here is started by the test, not by bpd, and runs before bpd
+//! arrives: what is under test is PEP 768 against a process that was already
+//! there. on macos the `bpd` that attaches is a copy signed with the debugger
+//! entitlement — see `bpd_test::attach` — and the one cargo built is the one
+//! macos refuses, which is tested too
+//!
+//! attaching is built on linux and macos. on windows the one thing to test is
+//! that it says so
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use bpd_core::python::{Capabilities, MINIMUM_ATTACH, RemoteDebug};
+#[cfg(unix)]
+use bpd_test::attach::{Target, attachable, bpd_that_can_attach};
+
+/// the binary this test run built, not whatever `bpd` is on PATH
+const BPD: &str = env!("CARGO_BIN_EXE_bpd");
+
+/// a main thread looping in its module, and a second thread looping in a
+/// function it will never call again
+#[cfg(unix)]
+const LOOPING: &str = r#"import os, threading, time
+
+def worker():
+    while not os.path.exists("go"):
+        time.sleep(0.005)
+
+threading.Thread(target=worker, name="worker").start()
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n += 1
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+fn attach(bpd: &Path, pid: u32) -> Output {
+    Command::new(bpd)
+        .args(["attach", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary was built by the same cargo invocation as this test")
+}
+
+fn said(output: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// attach and require a refusal, returning what it said
+#[cfg(unix)]
+fn refused(bpd: &Path, pid: u32) -> String {
+    let output = attach(bpd, pid);
+    let (stdout, stderr) = said(&output);
+    assert!(
+        !output.status.success(),
+        "attaching to pid {pid} was expected to be refused, and it said\n{stdout}{stderr}"
+    );
+    assert!(
+        !stdout.contains("attached to pid"),
+        "a refusal said it attached:\n{stdout}"
+    );
+    stderr
+}
+
+/// one way of starting a program with remote debugging off
+#[cfg(unix)]
+type Switch = fn(&mut Command);
+
+#[cfg(unix)]
+fn go(directory: &Path) {
+    std::fs::write(directory.join("go"), "").expect("the marker can be written");
+}
+
+#[cfg(unix)]
+fn interpreter() -> &'static Capabilities {
+    bpd_test::agent::matching_interpreter()
+}
+
+#[cfg(unix)]
+#[test]
+fn bpd_attach_says_where_every_thread_is_and_gives_the_program_back_twice() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        LOOPING,
+        &[],
+        |_| {},
+    );
+
+    for attempt in 1..=2 {
+        let output = attach(&bpd, target.pid());
+        let (stdout, stderr) = said(&output);
+        assert!(
+            output.status.success(),
+            "attach {attempt} failed:\n{stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("attached to pid {}", target.pid())),
+            "attach {attempt}:\n{stdout}"
+        );
+        // both threads, each where it really is: the main thread's loop in the
+        // module and the worker's in its function
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains("target.py") && line.contains("in <module>")),
+            "attach {attempt} did not find the main thread in its loop:\n{stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains("target.py") && line.contains("in worker")),
+            "attach {attempt} did not find the worker thread:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("detached, and pid {} is running", target.pid())),
+            "attach {attempt}:\n{stdout}"
+        );
+        assert!(target.running(), "attach {attempt} ended the program");
+    }
+
+    // the program carried on as it was, and ends on its own terms
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    let status = target.ended();
+    assert!(status.success(), "the program exited with {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interpreter_older_than_3_14_is_refused_naming_its_version_and_the_minimum() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    for capabilities in bpd_test::discovered().all() {
+        if capabilities.version >= MINIMUM_ATTACH {
+            continue;
+        }
+        let directory = tempfile::tempdir().expect("a temporary directory can be made");
+        let target = Target::start(
+            &capabilities.executable,
+            directory.path(),
+            LOOPING,
+            &[],
+            |_| {},
+        );
+        let stderr = refused(&bpd, target.pid());
+        let version = capabilities.version.to_string();
+        // 3.13 carries the debug offsets and says which version it is; an
+        // older one has none, and is not recognisable as an interpreter bpd
+        // could attach to at all
+        let minimum = format!("{}.{}", MINIMUM_ATTACH.major, MINIMUM_ATTACH.minor);
+        let named = stderr.contains(&format!("runs python {version}"))
+            && stderr.contains(&format!("needs {minimum} or newer"));
+        let unrecognised = stderr.contains("is not a python process")
+            && stderr.contains(&format!("needs python {minimum} or newer"));
+        assert!(
+            named || unrecognised,
+            "python {version} was refused without its version and the minimum:\n{stderr}"
+        );
+        go(directory.path());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_debugging_switched_off_is_refused_naming_both_switches() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let switches: [(&str, Switch); 2] = [
+        ("PYTHON_DISABLE_REMOTE_DEBUG", |command| {
+            command.env("PYTHON_DISABLE_REMOTE_DEBUG", "1");
+        }),
+        ("-X disable-remote-debug", |command| {
+            command.args(["-X", "disable-remote-debug"]);
+        }),
+    ];
+    for (switch, configure) in switches {
+        let directory = tempfile::tempdir().expect("a temporary directory can be made");
+        let target = Target::start(
+            &interpreter.executable,
+            directory.path(),
+            LOOPING,
+            &[],
+            configure,
+        );
+        let stderr = refused(&bpd, target.pid());
+        assert!(
+            stderr.contains("has remote debugging switched off")
+                && stderr.contains("`PYTHON_DISABLE_REMOTE_DEBUG`")
+                && stderr.contains("disable-remote-debug"),
+            "{switch}:\n{stderr}"
+        );
+        go(directory.path());
+    }
+
+    // the refusal says the underscore spelling does nothing, and it does not:
+    // cpython reads the option with hyphens only
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        LOOPING,
+        &[],
+        |command| {
+            command.args(["-X", "disable_remote_debug"]);
+        },
+    );
+    let output = attach(&bpd, target.pid());
+    let (stdout, stderr) = said(&output);
+    assert!(
+        output.status.success(),
+        "`-X disable_remote_debug` switched remote debugging off after all:\n{stdout}{stderr}"
+    );
+    go(directory.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_that_is_not_python_is_refused_naming_what_was_looked_in() {
+    // bpd itself: a process that is certainly not python, built here, and so
+    // not one macos protects the way it does its own binaries
+    let mut waiting = Command::new(BPD)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("the binary was built by the same cargo invocation as this test");
+    let stderr = refused(&bpd_that_can_attach(BPD.as_ref()), waiting.id());
+    drop(waiting.stdin.take());
+    drop(waiting.wait());
+    assert!(
+        stderr.contains(&format!("pid {} is not a python process", waiting.id()))
+            && stderr.contains("named like a python interpreter or `libpython`"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pid_with_no_process_is_refused() {
+    let mut ended = Command::new(&interpreter().executable)
+        .args(["-c", "pass"])
+        .spawn()
+        .expect("the interpreter starts");
+    let pid = ended.id();
+    let status = ended
+        .wait()
+        .expect("the interpreter is a child of this test");
+    assert!(status.success());
+    let stderr = refused(&bpd_that_can_attach(BPD.as_ref()), pid);
+    assert!(
+        stderr.contains(&format!("there is no process with pid {pid}")),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_whose_debugger_tool_id_is_held_is_refused_naming_the_holder_and_left_running() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let script =
+        format!("import sys\nsys.monitoring.use_tool_id(0, \"another debugger\")\n{LOOPING}");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        &script,
+        &[],
+        |_| {},
+    );
+    let stderr = refused(&bpd, target.pid());
+    assert!(
+        stderr.contains("bpd's agent could not start in pid")
+            && stderr.contains("tool id 0 is already held by `another debugger`"),
+        "{stderr}"
+    );
+    assert!(target.running(), "the refusal ended the program");
+    go(directory.path());
+    assert!(target.ended().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn every_interpreter_bpd_carries_no_agent_for_is_refused_naming_the_build_it_needs() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let carried = interpreter().tag();
+    for capabilities in bpd_test::discovered().supported() {
+        if capabilities.version < MINIMUM_ATTACH
+            || capabilities.remote_debug != RemoteDebug::Available
+        {
+            continue;
+        }
+        let directory = tempfile::tempdir().expect("a temporary directory can be made");
+        let target = Target::start(
+            &capabilities.executable,
+            directory.path(),
+            LOOPING,
+            &[],
+            |_| {},
+        );
+        let output = attach(&bpd, target.pid());
+        let (stdout, stderr) = said(&output);
+        // the one build a test run carries is the development one, built for
+        // the interpreter `matching_interpreter` found. a launch hands that
+        // build to any interpreter and lets its import refuse a mismatch; an
+        // attach loads only a build stamped with the target's own tag
+        if capabilities.tag() == carried {
+            assert!(
+                output.status.success(),
+                "python {} has an agent and was refused:\n{stdout}{stderr}",
+                capabilities.tag()
+            );
+        } else {
+            assert!(
+                !output.status.success()
+                    && stderr.contains("bpd carries no agent for python")
+                    && stderr.contains(&format!("tagged `{}`", capabilities.tag()))
+                    && stderr.contains("cargo build -p bpd_agent"),
+                "python {} (this bpd carries {carried}):\n{stdout}{stderr}",
+                capabilities.tag()
+            );
+        }
+        go(directory.path());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_a_bpd_without_the_debugger_entitlement_is_refused_naming_it_and_the_remedy() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter().executable,
+        directory.path(),
+        LOOPING,
+        &[],
+        |_| {},
+    );
+    // the binary cargo linked, which is signed ad hoc with nothing
+    let stderr = refused(BPD.as_ref(), target.pid());
+    assert!(
+        stderr.contains(&format!(
+            "macos refused bpd a task port for pid {}",
+            target.pid()
+        )) && stderr.contains("is not signed with `com.apple.security.cs.debugger`")
+            && stderr.contains(&format!(
+                "codesign --force --sign - --entitlements crates/bpd/debugger.entitlements {BPD}"
+            )),
+        "{stderr}"
+    );
+    assert!(target.running());
+    go(directory.path());
+    assert!(target.ended().success());
+}
+
+/// a copy of the interpreter signed with the hardened runtime and without
+/// `get-task-allow`, which is how the python.org installer's is signed
+///
+/// `disable-library-validation` as well, because the hardened runtime
+/// otherwise refuses to load an extension signed by anyone but the
+/// interpreter's own team — and nothing here gets far enough to load one
+#[cfg(target_os = "macos")]
+fn hardened_copy(original: &Path, directory: &Path) -> std::path::PathBuf {
+    let copy = directory.join("python-hardened");
+    std::fs::copy(original, &copy).expect("the interpreter can be copied");
+    let entitlements = directory.join("library-validation.plist");
+    std::fs::write(
+        &entitlements,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \
+         \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict><key>com.apple.security.cs.disable-library-validation\
+         </key><true/></dict></plist>\n",
+    )
+    .expect("the entitlements can be written");
+    let signed = Command::new("codesign")
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            "--options",
+            "runtime",
+            "--entitlements",
+        ])
+        .arg(&entitlements)
+        .arg(&copy)
+        .output()
+        .expect("`codesign` runs");
+    assert!(
+        signed.status.success(),
+        "`codesign` could not sign the copy: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    copy
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_a_hardened_interpreter_without_get_task_allow_is_refused_naming_the_signature() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let capabilities = interpreter();
+    let copy = hardened_copy(&capabilities.executable, directory.path());
+    let prefix = bpd_test::eval(capabilities, "import sys; print(sys.prefix)");
+    let mut target = Target::start(&copy, directory.path(), LOOPING, &[], |command| {
+        // the copy is not where its standard library is
+        command.env("PYTHONHOME", &prefix);
+    });
+    let stderr = refused(&bpd_that_can_attach(BPD.as_ref()), target.pid());
+    assert!(
+        stderr.contains(
+            "signed with the hardened runtime and without \
+                         `com.apple.security.get-task-allow`"
+        ) && stderr.contains("launching it under bpd"),
+        "{stderr}"
+    );
+    assert!(target.running());
+    go(directory.path());
+    assert!(target.ended().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_a_program_yama_keeps_bpd_out_of_is_refused_naming_the_scope_and_the_remedy() {
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|text| text.trim().parse::<u8>().ok());
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    // started without the opt in every other target here makes, so that what
+    // decides is the kernel's rule and nothing the program said
+    let target =
+        Target::start_without_opting_in(&interpreter.executable, directory.path(), LOOPING, &[]);
+    let output = attach(&bpd, target.pid());
+    let (stdout, stderr) = said(&output);
+    let privileged = bpd_test::eval(interpreter, "import os; print(os.geteuid() == 0)") == "True";
+    match scope {
+        // a process that is not bpd's descendant is kept out by scope 1 unless
+        // bpd may ptrace anything, which root may
+        Some(1) if !privileged => assert!(
+            !output.status.success()
+                && stderr.contains("linux refused bpd access to pid")
+                && stderr.contains("yama's `ptrace_scope` is 1 here")
+                && stderr.contains("PR_SET_PTRACER")
+                && stderr.contains("CAP_SYS_PTRACE"),
+            "{stdout}{stderr}"
+        ),
+        Some(0 | 1) | None => assert!(
+            output.status.success(),
+            "yama's scope {scope:?} lets a process of the same user in:\n{stdout}{stderr}"
+        ),
+        Some(scope) => assert!(
+            !output.status.success() && stderr.contains(&format!("`ptrace_scope` is {scope}")),
+            "{stdout}{stderr}"
+        ),
+    }
+    go(directory.path());
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_attaching_is_refused_as_not_built_naming_the_platforms_it_is() {
+    let output = attach(BPD.as_ref(), std::process::id());
+    let (stdout, stderr) = said(&output);
+    assert!(
+        !output.status.success()
+            && stderr.contains("built and verified on linux and macos only")
+            && stderr.contains("this is windows"),
+        "{stdout}{stderr}"
+    );
+}

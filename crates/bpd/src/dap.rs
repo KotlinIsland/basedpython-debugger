@@ -331,6 +331,17 @@ impl Launcher for Engine {
             session: named,
         })))
     }
+
+    fn attach_to_process(&self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        let debuggee = bpd_engine::attach::attach(pid)?;
+        let session = only_session_of(&debuggee)?;
+        let held = Arc::new(Turns::new(debuggee));
+        *self.debuggee.lock().expect(HOLDING) = Some(Arc::clone(&held));
+        Ok(Box::new(Attached {
+            debuggee: held,
+            session,
+        }))
+    }
 }
 
 /// the program's own arguments, as the engine takes them
@@ -501,9 +512,13 @@ impl bpd_dap::Interrupt for Reaching {
 /// what the configuration asks to run, and whether it is the program or what
 /// starts it
 fn program_of(configuration: &Configuration) -> Program {
+    let program = configuration
+        .program
+        .clone()
+        .expect("the adapter refuses a launch that names no program before it reaches here");
     if configuration.launcher {
-        Program::Launcher(configuration.program.clone())
+        Program::Launcher(program)
     } else {
-        Program::Script(configuration.program.clone())
+        Program::Script(program)
     }
 }

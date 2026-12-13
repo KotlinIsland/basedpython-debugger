@@ -78,6 +78,12 @@ pub const fn reach_of(request: &Request) -> Reach {
         Request::Step { .. } => Reach::Direct("next, stepIn and stepOut"),
         Request::StepInTargets { .. } => Reach::Direct("stepInTargets"),
         Request::Pause => Reach::Direct("pause"),
+        // DAP ends a session with `disconnect`, and for a program bpd attached
+        // to that is what giving it back is: the spec's default for an
+        // attached debuggee is to leave it running
+        Request::Detach => {
+            Reach::Direct("disconnect, of a session started by an `attach` naming `processId`")
+        }
         Request::Threads { .. } => Reach::Direct("threads"),
 
         Request::StopTheWorld { .. } => Reach::OnItsOwn(
@@ -312,6 +318,9 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         // the spec's own `terminate`, and it is unix's: windows has no signal
         // to ask with, and `supportsTerminateRequest` is not advertised there
         Facet::GracefulEnd => Reach::Direct("the `terminate` request"),
+        Facet::AttachToRunning => {
+            Reach::Direct("`attach` naming `processId`, and `disconnect` to give the program back")
+        }
 
         // DAP has nowhere on a request to carry them, so they come from the
         // launch configuration instead — one setting for the session rather

@@ -94,7 +94,7 @@ use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bpd_core::{Blindspot, Spawn, Verdict};
 use bpd_protocol::message::FromAgent;
@@ -110,6 +110,10 @@ use crate::cells::ForkCell;
 /// beside them — [`bpd_core::audit::watched`] — because one hook sees every
 /// audit event and one comparison is what it costs
 static WATCHED: OnceLock<Vec<&'static CStr>> = OnceLock::new();
+
+/// whether the audit hook is on the interpreter, which it is for the rest of
+/// the process once it is
+static HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// the process the agent attached to
 ///
@@ -214,6 +218,11 @@ include!(concat!(env!("OUT_DIR"), "/audit_hook.rs"));
 /// up — the hook reports through it and there would be nowhere to send to
 /// before that
 pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
+    // a program bpd attached to again already has the hook: cpython cannot
+    // take one off, and a second would report every child twice
+    if HOOKED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
     let sys = PyModule::import(python, "sys")?;
     let executable: String = sys.getattr("executable")?.extract()?;
     INTERPRETER

@@ -16,7 +16,11 @@ struct Run {
 }
 
 fn doctor(interpreter: &str) -> Run {
-    let output = Command::new(BPD)
+    doctor_with(BPD.as_ref(), interpreter)
+}
+
+fn doctor_with(bpd: &std::path::Path, interpreter: &str) -> Run {
+    let output = Command::new(bpd)
         .args(["doctor", interpreter])
         .output()
         .expect("the binary was built by the same cargo invocation as this test");
@@ -180,23 +184,55 @@ fn doctor_never_names_a_command_the_binary_does_not_have() {
 }
 
 #[test]
-fn doctor_offers_attaching_only_when_the_binary_can_attach() {
+fn doctor_offers_attaching_exactly_when_the_interpreter_and_this_bpd_can_attach() {
     // the interpreter having PEP 768 and bpd being able to use it are two
-    // different facts, and the report is read as the second one. reporting the
-    // first in the second's words is the debugger claiming a capability on the
-    // strength of somebody else having it
-    let can_attach = is_a_subcommand("attach");
+    // different facts, and the report is read as the second one. so it is
+    // offered for every interpreter that has the api — and only from a bpd
+    // that can attach here, which on macos is a signed one
+    assert!(
+        is_a_subcommand("attach"),
+        "this binary has no `attach` subcommand"
+    );
+    let entitled = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
 
-    for capabilities in bpd_test::discovered().all() {
-        let run = doctor(&capabilities.executable.display().to_string());
+    for capabilities in bpd_test::discovered().supported() {
+        let run = doctor_with(&entitled, &capabilities.executable.display().to_string());
         let offered = run
             .stdout
-            .contains("attaching to an already running process is available");
+            .contains("attaching to an already running process is available: `bpd attach <pid>`");
+        // windows is the platform attaching is not built on, and doctor says
+        // so rather than offering it
+        let has_it =
+            capabilities.remote_debug == bpd_core::python::RemoteDebug::Available && cfg!(unix);
 
+        assert_eq!(
+            offered, has_it,
+            "`bpd doctor` on python {} (PEP 768 {}) offered attaching: {offered}\n{}",
+            capabilities.version, capabilities.remote_debug, run.stdout
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_on_macos_says_a_bpd_without_the_debugger_entitlement_cannot_attach_and_how_to_sign_it() {
+    // cargo signs what it links ad hoc with no entitlements, so the binary this
+    // run built is one macos refuses a task port — and doctor says so rather
+    // than offering what `bpd attach` would then refuse
+    for capabilities in bpd_test::discovered().supported() {
+        if capabilities.remote_debug != bpd_core::python::RemoteDebug::Available {
+            continue;
+        }
+        let run = doctor(&capabilities.executable.display().to_string());
         assert!(
-            !offered || can_attach,
-            "`bpd doctor` says attaching is available and this binary has no \
-             `attach` subcommand:\n{}",
+            run.stdout
+                .contains("attaching to an already running process is not possible from this bpd")
+                && run.stdout.contains("com.apple.security.cs.debugger")
+                && run
+                    .stdout
+                    .contains("codesign --force --sign - --entitlements"),
+            "`bpd doctor` from an unsigned bpd on python {}:\n{}",
+            capabilities.version,
             run.stdout
         );
     }

@@ -169,6 +169,7 @@ pub(crate) fn serve_writing(
     let output: Output = Arc::new(Mutex::new(output));
     let interrupt: Held = Arc::new(Mutex::new(None));
     let stopping = Arc::new(AtomicBool::new(false));
+    let adopted = Arc::new(AtomicBool::new(false));
     let (queue, commands) = channel();
 
     let reader = std::thread::Builder::new()
@@ -177,11 +178,23 @@ pub(crate) fn serve_writing(
             let output = Arc::clone(&output);
             let interrupt = Arc::clone(&interrupt);
             let stopping = Arc::clone(&stopping);
-            move || read_client(Reader::new(input), &output, &interrupt, &queue, &stopping)
+            let adopted = Arc::clone(&adopted);
+            move || {
+                read_client(
+                    Reader::new(input),
+                    &output,
+                    &interrupt,
+                    &queue,
+                    &Leaving {
+                        stopping: &stopping,
+                        adopted: &adopted,
+                    },
+                )
+            }
         })
         .map_err(|source| crate::wire::Error::Connection { source })?;
 
-    let mut adapter = Adapter::new(output, interrupt, stopping, transport.clone());
+    let mut adapter = Adapter::new(output, interrupt, stopping, adopted, transport.clone());
     let served = adapter.run(launcher, &commands);
 
     // whatever the client sent and has not been answered, before the connection
@@ -230,14 +243,46 @@ pub(crate) fn serve_writing(
     }
 }
 
+/// the configuration fields that say how to **start** a program, which an
+/// `attach` naming `processId` refuses, each with what it would have done
+const STARTING_FIELDS: [(&str, &str); 8] = [
+    ("program", "names a script to run"),
+    ("args", "are the arguments a program is started with"),
+    ("launcher", "says the script started is a launcher"),
+    ("python", "names the interpreter to start it under"),
+    ("console", "says where a started program's streams go"),
+    (
+        "inheritStdin",
+        "hands a started program this adapter's stdin",
+    ),
+    (
+        "noDebug",
+        "asks for a program to be started without a debugger",
+    ),
+    (
+        "stopOnEntry",
+        "holds a program before its first statement, and this one ran its first \
+         statement before bpd arrived. set a breakpoint, or pause it",
+    ),
+];
+
+/// what the reader shares with the session about how this connection ends
+struct Leaving<'a> {
+    /// set when the session is stopping and takes no more messages
+    stopping: &'a AtomicBool,
+    /// set when the program is one bpd attached to rather than started
+    adopted: &'a AtomicBool,
+}
+
 /// read the client, answering the two things a running program can be asked
 fn read_client(
     mut reader: Reader<Box<dyn Read + Send>>,
     output: &Output,
     interrupt: &Held,
     queue: &Sender<Incoming>,
-    stopping: &AtomicBool,
+    leaving: &Leaving<'_>,
 ) -> Result<(), crate::wire::Error> {
+    let stopping = leaving.stopping;
     // whether a `terminate` has asked the program to end and its grace is
     // running, which a `disconnect` after it must not cut short
     let mut terminating = false;
@@ -343,10 +388,15 @@ fn read_client(
             // the session lets the program go and waits for it to end — so it
             // goes to the session, and this thread reads no further: the
             // client going after this is not a reason to end the program
+            //
+            // a program bpd **attached** to is given back unless the client
+            // asks for it to be ended, which is the spec's default for a
+            // session that began with `attach` — and the session is what
+            // detaches it
             Some("disconnect")
                 if !message.arguments["terminateDebuggee"]
                     .as_bool()
-                    .unwrap_or(!terminating) =>
+                    .unwrap_or(!terminating && !leaving.adopted.load(Ordering::Relaxed)) =>
             {
                 // a session that has stopped taking messages has ended
                 // already, and there is nothing left to let go
@@ -466,6 +516,12 @@ const TERMINAL_PATIENCE: Duration = Duration::from_secs(30);
 /// the adapter fills in
 const SESSION_FIELD: &str = "bpdSession";
 
+/// the field an `attach` names a running process in
+///
+/// the name debugpy and the VS Code python extension use for the same thing,
+/// so a configuration written for one reads the same here
+const PROCESS_FIELD: &str = "processId";
+
 const WRITING: &str =
     "nothing panics holding the client's output: every path through it is a write";
 const REACHING: &str =
@@ -481,6 +537,9 @@ struct Adapter {
     output: Output,
     interrupt: Held,
     stopping: Arc<AtomicBool>,
+    /// whether the program is one bpd attached to, shared with the reader so
+    /// that a `disconnect` gives it back rather than ending it
+    adopted: Arc<AtomicBool>,
     /// where a second session of this debuggee could reach this adapter
     ///
     /// read once, when a launch asks for the program's forked children to be
@@ -584,6 +643,11 @@ enum Arrival {
     /// client where it is held, whatever `stopOnEntry` the parent's
     /// configuration carried, rather than in letting it go
     TakenUp,
+    /// it attached to a program that was already running, through PEP 768
+    ///
+    /// such a program arrives **running**, with nothing held, and it is
+    /// somebody else's: ending the session gives it back rather than ending it
+    Adopted,
 }
 
 impl Adapter {
@@ -591,12 +655,14 @@ impl Adapter {
         output: Output,
         interrupt: Held,
         stopping: Arc<AtomicBool>,
+        adopted: Arc<AtomicBool>,
         transport: Transport,
     ) -> Self {
         Self {
             output,
             interrupt,
             stopping,
+            adopted,
             transport,
             client: ClientCan::default(),
             deferred: Vec::new(),
@@ -1053,17 +1119,88 @@ impl Adapter {
     /// anything — and the two are told apart by the `bpdSession` the reverse
     /// request put in the configuration it handed the client
     fn attach(&mut self, launcher: &dyn Launcher, message: &Incoming) -> Answered {
-        let Some(named) = message.arguments[SESSION_FIELD].as_u64() else {
-            return Err(Aborted::Refuse(
-                "bpd cannot attach to a running process. attaching is PEP 768, which \
-                 needs cpython 3.14, and bpd refuses rather than injecting by another \
-                 route — use a `launch` configuration.\n\nan `attach` that names \
-                 `bpdSession` is a different thing: it takes up a session this adapter \
-                 already holds, which is what the `startDebugging` reverse request asks \
-                 a client to start"
-                    .to_string(),
-            ));
-        };
+        let process = &message.arguments[PROCESS_FIELD];
+        let named = &message.arguments[SESSION_FIELD];
+        match (process.is_null(), named.as_u64()) {
+            (false, Some(_)) => Err(Aborted::Refuse(format!(
+                "this `attach` names both `{PROCESS_FIELD}` and `{SESSION_FIELD}`, and they are \
+                 two different things: `{PROCESS_FIELD}` attaches to a python process that is \
+                 already running, and `{SESSION_FIELD}` takes up a session this adapter already \
+                 holds. name one"
+            ))),
+            (false, None) => {
+                let pid = process
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .ok_or_else(|| {
+                        Aborted::Refuse(format!(
+                            "`{PROCESS_FIELD}` is {process}, and a process id is a whole number"
+                        ))
+                    })?;
+                self.attach_to_process(launcher, message, pid)
+            }
+            (true, Some(named)) => self.take_up(launcher, message, named),
+            (true, None) => Err(Aborted::Refuse(format!(
+                "this `attach` names neither `{PROCESS_FIELD}` nor `{SESSION_FIELD}`. \
+                 `{PROCESS_FIELD}` is the pid of a running python 3.14 or newer to attach to, \
+                 through PEP 768; `{SESSION_FIELD}` takes up a session this adapter already \
+                 holds, which is what the `startDebugging` reverse request asks a client to \
+                 start"
+            ))),
+        }
+    }
+
+    /// attach to a running program through PEP 768
+    ///
+    /// it arrives running and nothing is held, so there is no entry stop to
+    /// announce or let go: the session begins as the program already is. a
+    /// `stopOnEntry` would be asking for a stop at whatever instruction the
+    /// main thread happened to be on, and is refused rather than ignored, with
+    /// every other field that says how a program is started
+    fn attach_to_process(
+        &mut self,
+        launcher: &dyn Launcher,
+        message: &Incoming,
+        pid: u32,
+    ) -> Answered {
+        if self.session.is_some() {
+            return Err("this connection already has a program".into());
+        }
+        // each of these says how to start the program, and this one started
+        // long ago. taking one and doing nothing with it would be a setting a
+        // user wrote and never got
+        for (field, why) in STARTING_FIELDS {
+            if message.arguments.get(field).is_some() {
+                return Err(Aborted::Refuse(format!(
+                    "this `attach` names `{PROCESS_FIELD}`, a program that is already \
+                     running, and `{field}`, which {why}. a program bpd attaches to was \
+                     started without it: remove `{field}`, or `launch` the program \
+                     instead"
+                )));
+            }
+        }
+        let configuration: Configuration = serde_json::from_value(message.arguments.clone())
+            .map_err(|error| {
+                Aborted::Refuse(format!("the attach configuration is not usable: {error}"))
+            })?;
+        let session = launcher
+            .attach_to_process(pid)
+            .map_err(|error| failed(&error))?;
+        // nothing to signal: the program is not bpd's child, and ending the
+        // session gives it back. the interrupt is still how a pause reaches it
+        let reaching = session.interrupt().map_err(|error| failed(&error))?;
+        *self.interrupt.lock().expect(REACHING) = Some(reaching);
+        self.session = Some(session);
+        self.hear_the_configuration(&configuration);
+        self.configuration = Some(configuration);
+        self.arrival = Arrival::Adopted;
+        self.adopted.store(true, Ordering::Relaxed);
+        self.respond(message, None)?;
+        self.take_up_the_program()
+    }
+
+    /// take up a session this adapter's debuggee already holds
+    fn take_up(&mut self, launcher: &dyn Launcher, message: &Incoming, named: u64) -> Answered {
         if self.session.is_some() {
             return Err("this connection already has a program".into());
         }
@@ -1144,6 +1281,14 @@ impl Adapter {
             .map_err(|error| {
                 Aborted::Refuse(format!("the launch configuration is not usable: {error}"))
             })?;
+        if configuration.program.is_none() {
+            return Err(Aborted::Refuse(
+                "the launch configuration names no `program`, and a launch is \
+                 the running of one. to debug a program that is already running, \
+                 send `attach` naming its `processId`"
+                    .to_string(),
+            ));
+        }
 
         if configuration.debug_children {
             self.can_debug_children()?;
@@ -1262,7 +1407,14 @@ impl Adapter {
         }
 
         let output = Arc::clone(&self.output);
-        let title = format!("bpd: {}", configuration.program.display());
+        let title = format!(
+            "bpd: {}",
+            configuration
+                .program
+                .as_ref()
+                .expect("a launch that names no program is refused before it starts")
+                .display()
+        );
         // set aside rather than dropped or answered out of turn: a client is
         // entitled to send whatever it likes while it is being asked something
         let mut deferred = Vec::new();
@@ -1585,10 +1737,17 @@ impl Adapter {
         // and the stop was announced after it — and a request asked of the child
         // first, `debugChildren` from the parent's own configuration among them,
         // was enough time for the stop to arrive and be let go unannounced
-        if self.configuration().stop_on_entry || self.arrival == Arrival::TakenUp {
-            self.announce()?;
-        } else {
-            self.resume(Which::All)?;
+        match self.arrival {
+            // a child taken up is held where it forked. a program bpd attached
+            // to is running and begun as it is, which is not the same as
+            // nothing held: it ran while the client configured it, so a
+            // breakpoint set then can already have been hit, and that stop can
+            // have been read on the way to the answer that set it, when nothing
+            // is announced. the waits from here report only what is new, so it
+            // is announced now or never
+            Arrival::Adopted | Arrival::TakenUp => self.announce()?,
+            Arrival::Launched if self.configuration().stop_on_entry => self.announce()?,
+            Arrival::Launched => self.resume(Which::All)?,
         }
         Ok(())
     }
@@ -3161,6 +3320,20 @@ impl Adapter {
     /// waits for the program to end — bpd is its parent, and leaving it would
     /// be leaving it with nobody to reap it or say how it ended
     fn release(&mut self, message: &Incoming) -> Answered {
+        // a program bpd attached to is given back, whole, and goes on running:
+        // there is nothing to wait for, because nothing is ending
+        if self.arrival == Arrival::Adopted && self.session.is_some() && !self.exited {
+            let detached = self.ask(Request::Detach).map(|answer| match answer {
+                Response::Detached => (),
+                other => unreachable!("a detach was answered with {other:?}"),
+            });
+            // the program is not this connection's any more, and nothing is
+            // left to wait out
+            self.session = None;
+            self.finish(detached).map_err(Aborted::Wire)?;
+            self.respond(message, None)?;
+            return self.event("terminated", &serde_json::json!({}));
+        }
         let cleared = if self.session.is_some() && !self.exited {
             self.ask(Request::SetBreakpoints {
                 breakpoints: Vec::new(),

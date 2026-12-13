@@ -371,6 +371,45 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "attach",
+            title: "attach to a python process that is already running",
+            description: "attach bpd to a running python program through PEP \
+                768, which needs cpython 3.14 or newer in the target — no \
+                ptrace, no signal, nothing but what cpython offers a debugger. \
+                the program is **not** stopped: it was running before bpd \
+                arrived and goes on running, so set breakpoints on it and \
+                `wait`, or `pause` it. a breakpoint in a function it already \
+                loaded binds; one on a line only a module body or a class body \
+                holds is refused, because that code ran before bpd attached. \
+                every refusal says what stood in the way — remote debugging \
+                switched off, a macos signature, linux's ptrace scope, an \
+                interpreter too old. `detach` gives the program back."
+                .to_string(),
+            schema: object(
+                serde_json::json!({
+                    "pid": { "type": "integer", "description":
+                        "the process to attach to" },
+                }),
+                &["pid"],
+            ),
+        },
+        Tool {
+            name: "detach",
+            title: "give a program bpd attached to back",
+            description: "end the session of a program bpd **attached** to and \
+                leave it running: every breakpoint and setting comes off, every \
+                held thread is let go, and the debugger tool id is freed, so it \
+                can be attached to again. refused for a program bpd launched, \
+                which `terminate` ends."
+                .to_string(),
+            schema: object(
+                serde_json::json!({
+                    "session": integer(SESSION),
+                }),
+                &[],
+            ),
+        },
+        Tool {
             name: "set_breakpoints",
             title: "replace the whole breakpoint set",
             description: "replace **every** breakpoint with this set — it is not \

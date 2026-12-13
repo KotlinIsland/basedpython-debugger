@@ -485,6 +485,47 @@ pub enum Unbound {
         file: PathBuf,
     },
 
+    /// the line is held only by code that ran before bpd attached and that
+    /// nothing in the program holds now
+    ///
+    /// a module's body and a class body run once, at import, and are gone by
+    /// the time bpd attaches to a program already running. bpd sees the whole
+    /// file by compiling it again — see `ChangedSinceLoaded` for when that is
+    /// refused — and a line only such a body holds is one no thread will run
+    /// again, unless the module is imported again
+    RanBeforeAttach {
+        /// the path as the client gave it
+        file: PathBuf,
+        /// the line the breakpoint moved to, which is the one nothing holds
+        line: u32,
+    },
+
+    /// the file is not the text the program is running
+    ///
+    /// after an attach, the structure of a file whose module body ran before
+    /// bpd is read by compiling the file again, and that is only the program's
+    /// structure if every function the program holds is one of what it
+    /// compiles to. one is not, so the file was edited after the program
+    /// loaded it, and every line of it would be placed against a text the
+    /// program is not running
+    ChangedSinceLoaded {
+        /// the path as the client gave it
+        file: PathBuf,
+        /// the `co_qualname` of the code that is not in the file now
+        function: String,
+        /// its first line, as the program has it
+        first_line: u32,
+    },
+
+    /// after an attach, the file could not be read or compiled to see its
+    /// whole structure
+    NotReadable {
+        /// the path as the client gave it
+        file: PathBuf,
+        /// what went wrong
+        reason: String,
+    },
+
     /// the file is loaded and has no executable line at or after the one asked for
     NoExecutableLine {
         /// the path as the client gave it
@@ -637,6 +678,13 @@ impl Unbound {
             // only part of the file is visible, and nothing answers from a
             // partial view — see the variant's own doc
             Self::PartiallyLoaded { .. } => false,
+            // a body that ran once runs again when its module is imported
+            // again, and that is the program running
+            Self::RanBeforeAttach { .. } => true,
+            // the file has to be put back, which is the source changing
+            Self::ChangedSinceLoaded { .. } => false,
+            // a file that cannot be read is not read by the program running
+            Self::NotReadable { .. } => false,
             // the file is loaded and has no such line
             Self::NoExecutableLine { .. } => false,
             // the file is loaded, and where its lines are does not change
@@ -780,6 +828,12 @@ fn no_source_map(
 }
 
 impl std::fmt::Display for Unbound {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sentence per reason a breakpoint did not bind, and a \
+                  reason split away from the others is one a reader compares \
+                  against nothing"
+    )]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoProgram { file, line } => no_program(formatter, file, *line),
@@ -830,6 +884,36 @@ impl std::fmt::Display for Unbound {
                  reports no code object created while a monitoring callback is \
                  running. import it somewhere the program itself runs, or take \
                  the condition that imports it off",
+                file.display()
+            ),
+            Self::RanBeforeAttach { file, line } => write!(
+                formatter,
+                "line {line} of `{}` is held only by code that ran before bpd \
+                 attached — the module's body or a class body, which run once \
+                 when the module is imported — and nothing in the program \
+                 holds that code now. no thread will run the line unless the \
+                 module is imported again, and the breakpoint binds if it is. \
+                 put it in a function the program calls",
+                file.display()
+            ),
+            Self::ChangedSinceLoaded {
+                file,
+                function,
+                first_line,
+            } => write!(
+                formatter,
+                "`{}` has changed since the program loaded it: `{function}`, \
+                 which the program holds starting at line {first_line}, is not \
+                 code the file compiles to now. bpd attached after the module \
+                 ran and reads the file's structure from the file, so it \
+                 cannot say which code a line of it is in. put the file back \
+                 the way it was, or reload the module",
+                file.display()
+            ),
+            Self::NotReadable { file, reason } => write!(
+                formatter,
+                "bpd attached after the module of `{}` ran, and reads the \
+                 file's structure from the file, and {reason}",
                 file.display()
             ),
             Self::NoExecutableLine {
@@ -884,6 +968,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one case per reason, side by side so a missing one shows"
+    )]
     fn every_unbound_reason_says_what_to_do_about_it() {
         let file = PathBuf::from("/tmp/program.py");
         let cases = [
@@ -928,6 +1016,28 @@ mod tests {
             (
                 Unbound::PartiallyLoaded { file: file.clone() },
                 "never the file itself",
+            ),
+            (
+                Unbound::RanBeforeAttach {
+                    file: file.clone(),
+                    line: 3,
+                },
+                "line 3 of",
+            ),
+            (
+                Unbound::ChangedSinceLoaded {
+                    file: file.clone(),
+                    function: "handle".to_owned(),
+                    first_line: 7,
+                },
+                "`handle`, which the program holds starting at line 7",
+            ),
+            (
+                Unbound::NotReadable {
+                    file: file.clone(),
+                    reason: "reading it failed: denied".to_owned(),
+                },
+                "reading it failed: denied",
             ),
             (
                 Unbound::NoExecutableLine {
@@ -1013,6 +1123,10 @@ mod tests {
 
     /// every `Unbound` this test knows how to build, so the sweep below is
     /// about the enum rather than about three variants somebody picked
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every reason there is, which is the point of the list"
+    )]
     fn every_reason() -> Vec<(Unbound, bool)> {
         use std::path::PathBuf;
         // every variant, not six of eleven. the comment used to say this and the
@@ -1037,6 +1151,28 @@ mod tests {
             (
                 Unbound::PartiallyLoaded {
                     file: PathBuf::from("/tmp/app.py"),
+                },
+                false,
+            ),
+            (
+                Unbound::RanBeforeAttach {
+                    file: PathBuf::from("/tmp/app.py"),
+                    line: 3,
+                },
+                true,
+            ),
+            (
+                Unbound::ChangedSinceLoaded {
+                    file: PathBuf::from("/tmp/app.py"),
+                    function: "handle".to_owned(),
+                    first_line: 7,
+                },
+                false,
+            ),
+            (
+                Unbound::NotReadable {
+                    file: PathBuf::from("/tmp/app.py"),
+                    reason: "reading it failed".to_owned(),
                 },
                 false,
             ),

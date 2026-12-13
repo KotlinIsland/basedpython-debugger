@@ -1,0 +1,1057 @@
+//! attaching to a python process bpd did not start, through PEP 768
+//!
+//! PEP 768 is a protocol between two processes with no interpreter required on
+//! the attaching side: cpython publishes where its runtime structures are in a
+//! table at the start of its `PyRuntime` section, a debugger writes the path of
+//! a script and a flag into the main thread's state and sets a bit in its eval
+//! breaker, and the interpreter runs the script at its next safe point. bpd
+//! speaks it here, in rust, the way `Python/remote_debugging.c` does — so it
+//! needs no python of its own, and never one matching the target
+//!
+//! what it writes is the same three things `sys.remote_exec` writes, in the same
+//! order, and nothing else. there is no ptrace, no signal and no fallback. a
+//! target this cannot attach to is refused with what stood in the way — see
+//! [`Refused`] — because the alternative ways in are exactly what the project
+//! does not do
+//!
+//! ## what runs in the target
+//!
+//! the script is a few lines bpd writes, like the `-c` bootstrap a launch
+//! enters through: it imports the agent staged for the target's interpreter by
+//! its path and hands it a file naming the endpoint and the token. neither is
+//! on a command line or in an environment. both files are `0600` in a `0700`
+//! directory of the user's cache, the agent deletes the handoff the moment it
+//! has read it, and bpd deletes what is left once the agent has spoken
+//!
+//! the script runs on the **main thread**, at the next point it checks its eval
+//! breaker, and only then: cpython raises the request on the main thread's
+//! state and no other. a main thread inside a long C call — `time.sleep`, a
+//! blocking `accept` — reaches that point when the call returns. measured: 5.5 s
+//! behind a sleep of that length, 0.14 s for a busy loop. bpd waits
+//! [`REACHED_WITHIN`] for it, then takes the request back and says so
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod offsets;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::cell::RefCell;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use bpd_core::python::InterpreterTag;
+use bpd_core::python::MINIMUM_ATTACH;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use bpd_protocol::message::FromAgent;
+
+#[cfg(target_os = "linux")]
+use linux::Handle;
+#[cfg(target_os = "macos")]
+use macos::Handle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use offsets::{Offsets, Prefix, Version};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::Listener;
+use crate::launch::Debuggee;
+use crate::{Error, Result};
+
+/// how long the main thread is given to reach the script
+///
+/// the same patience a launch gives an agent to connect. a program whose main
+/// thread is parked in C for longer is not one bpd can reach through PEP 768
+/// until it comes back, and saying so is better than waiting without limit
+pub const REACHED_WITHIN: Duration = Duration::from_secs(30);
+
+/// how long the agent is given, once the script has started, to connect or to
+/// say why it could not
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
+
+/// the bit of `eval_breaker` that asks the interpreter to look at what is
+/// pending — `_PY_EVAL_PLEASE_STOP_BIT`, which `_Py_HandlePending` answers by
+/// running a remote debugger script when one is pending
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PLEASE_STOP: u64 = 1 << 5;
+
+/// why bpd will not, or could not, attach
+///
+/// every one of these is about the **target**, the machine or this `bpd`, and
+/// says what would change it. none of them leaves anything in the target: each
+/// is decided before the first write, or — for the ones after it — the write
+/// is taken back where it can be, and the one that cannot is named
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Refused {
+    /// attaching is not built for this platform
+    #[error(
+        "bpd cannot attach to pid {pid}: attaching to a running process is \
+         built and verified on linux and macos only, and this is {platform}. \
+         launch the program under bpd instead"
+    )]
+    NotBuilt {
+        /// what was asked for
+        pid: u32,
+        /// `std::env::consts::OS`
+        platform: &'static str,
+    },
+
+    /// there is no such process
+    #[error("there is no process with pid {pid}")]
+    NoSuchProcess {
+        /// what was asked for
+        pid: u32,
+    },
+
+    /// the running `bpd` is not signed with the debugger entitlement
+    #[error(
+        "macos refused bpd a task port for pid {pid} (`task_for_pid` returned \
+         {returned}), and this bpd (`{binary}`) is not signed with \
+         `com.apple.security.cs.debugger`, which is what macos gives a debugger \
+         one for. a released bpd carries it; a bpd built from source has to be \
+         signed with it:\n    codesign --force --sign - --entitlements \
+         crates/bpd/debugger.entitlements {binary}"
+    )]
+    NotEntitled {
+        /// the target
+        pid: u32,
+        /// what `task_for_pid` returned
+        returned: i32,
+        /// the running binary
+        binary: String,
+    },
+
+    /// the target has the hardened runtime and does not allow debugging
+    #[error(
+        "macos refused bpd a task port for pid {pid}: the program is signed \
+         with the hardened runtime and without \
+         `com.apple.security.get-task-allow` (code signing flags {flags:#x}), \
+         and macos gives no debugger a task port for such a process, entitled \
+         or not. the python.org installer's interpreter is built this way. \
+         debug it by launching it under bpd, or use an interpreter that is not \
+         hardened — one from uv, homebrew, pyenv or a source build"
+    )]
+    Hardened {
+        /// the target
+        pid: u32,
+        /// its `csops` status flags
+        flags: u32,
+    },
+
+    /// macos refused the task port for a reason this does not recognise
+    #[error(
+        "macos refused bpd a task port for pid {pid}: `task_for_pid` returned \
+         {returned}. bpd is signed with `com.apple.security.cs.debugger` and \
+         the target's code signing flags ({flags:#x}) allow debugging, so this \
+         is a refusal bpd has not seen — the target may belong to another user, \
+         which needs bpd to run as root"
+    )]
+    TaskPort {
+        /// the target
+        pid: u32,
+        /// what `task_for_pid` returned
+        returned: i32,
+        /// its `csops` status flags
+        flags: u32,
+    },
+
+    /// linux refused access to the target's memory
+    #[error(
+        "linux refused bpd access to pid {pid}: {what} failed with {error}. \
+         reading and writing another process's memory is allowed when bpd \
+         could ptrace it: the same user, a target that has not made itself \
+         non-dumpable, and{}",
+        yama_says(*yama)
+    )]
+    NotPermitted {
+        /// the target
+        pid: u32,
+        /// what was being done
+        what: String,
+        /// what the kernel said
+        error: String,
+        /// `/proc/sys/kernel/yama/ptrace_scope`, where the kernel has yama
+        yama: Option<u8>,
+    },
+
+    /// the target runs as somebody else
+    #[error(
+        "pid {pid} runs as uid {theirs} and bpd as uid {ours}. the agent and \
+         the file that hands it the session's token are readable by their \
+         owner and nobody else, so the target could not load them. run bpd as \
+         the user the program runs as"
+    )]
+    AnotherUser {
+        /// the target
+        pid: u32,
+        /// its effective uid
+        theirs: u32,
+        /// bpd's
+        ours: u32,
+    },
+
+    /// nothing mapped into the target is a python runtime
+    #[error(
+        "pid {pid} is not a python process: {}",
+        not_python(looked, without_offsets)
+    )]
+    NotPython {
+        /// the target
+        pid: u32,
+        /// the images whose name looked like python's
+        looked: Vec<String>,
+        /// the ones of those with a `PyRuntime` section that does not start
+        /// with the debug offsets
+        without_offsets: Vec<String>,
+    },
+
+    /// the target's interpreter predates PEP 768
+    #[error(
+        "pid {pid} runs python {version}, and attaching to a running process \
+         needs {minimum} or newer: PEP 768, which is how bpd gets in, does not \
+         exist before it. bpd refuses rather than injecting by another route. \
+         launch the program under bpd instead"
+    )]
+    TooOld {
+        /// the target
+        pid: u32,
+        /// what it runs
+        version: String,
+        /// [`bpd_core::python::MINIMUM_ATTACH`]
+        minimum: String,
+    },
+
+    /// the target runs a pre-release
+    #[error(
+        "pid {pid} runs python {version}, a pre-release. cpython fixes the layout \
+         of the structures PEP 768 reads at the final release of a version, and \
+         bpd knows the final layouts only. use a final release"
+    )]
+    PreRelease {
+        /// the target
+        pid: u32,
+        /// what it runs
+        version: String,
+    },
+
+    /// the target's minor is one this `bpd` has no layout for
+    #[error(
+        "pid {pid} runs python {version}, and this bpd knows where PEP 768's \
+         fields are for python {known} only — the structure that holds them is \
+         laid out differently in every minor version. a bpd released after \
+         python {version} knows it"
+    )]
+    UnknownLayout {
+        /// the target
+        pid: u32,
+        /// what it runs
+        version: String,
+        /// what this `bpd` knows
+        known: &'static str,
+    },
+
+    /// what was read disagrees with what cpython guarantees about it
+    #[error(
+        "pid {pid} runs python {version}, and `_Py_DebugOffsets.{field}` reads \
+         {value}, which cannot be right: it has to be {bound}. bpd's table of \
+         where the fields of python {version} are is wrong for this \
+         interpreter, and nothing was written to it. this is a bug in bpd"
+    )]
+    Inconsistent {
+        /// the target
+        pid: u32,
+        /// what it runs
+        version: String,
+        /// the field
+        field: &'static str,
+        /// what it read
+        value: u64,
+        /// what it has to be
+        bound: String,
+    },
+
+    /// remote debugging is switched off in the target
+    #[error(
+        "pid {pid} has remote debugging switched off, so the interpreter will \
+         not run what a debugger hands it. it is off when the program was \
+         started with `PYTHON_DISABLE_REMOTE_DEBUG` set or with `-X \
+         disable-remote-debug` (with hyphens — `-X disable_remote_debug` does \
+         nothing), or when python was built with `--without-remote-debug`. \
+         start it without them"
+    )]
+    Disabled {
+        /// the target
+        pid: u32,
+    },
+
+    /// the interpreter has no main thread to run the script on
+    #[error(
+        "pid {pid} has no main thread state: its interpreter is starting up or \
+         shutting down. try again once it is running"
+    )]
+    NoMainThread {
+        /// the target
+        pid: u32,
+    },
+
+    /// the target has the same python but no agent was built for it
+    #[error("{reason}")]
+    NoAgent {
+        /// what [`crate::agent`] said
+        reason: String,
+    },
+
+    /// the files the script is handed are too far down to name
+    #[error(
+        "the attach script would be `{}`, which is {} bytes, and cpython holds \
+         the path of a remote debugger script in a buffer of 512 including its \
+         terminator. set `XDG_CACHE_HOME` to a shorter directory",
+        path.display(), length
+    )]
+    PathTooLong {
+        /// the script
+        path: PathBuf,
+        /// its length in bytes
+        length: usize,
+    },
+
+    /// a write into the target failed
+    #[error("bpd could not write the {what} into pid {pid}: {error}")]
+    Write {
+        /// the target
+        pid: u32,
+        /// which write
+        what: &'static str,
+        /// what failed
+        error: String,
+    },
+
+    /// a read of the target failed after it had been opened
+    #[error("bpd could not read pid {pid}'s {what}: {error}")]
+    Read {
+        /// the target
+        pid: u32,
+        /// what was being read
+        what: &'static str,
+        /// what failed
+        error: String,
+    },
+
+    /// the main thread did not reach python in time, and the request was
+    /// taken back
+    #[error(
+        "the main thread of pid {pid} did not run python for {}s, and the \
+         interpreter runs a debugger's script on the main thread and nowhere \
+         else. it is most likely inside a long C call — a sleep, a blocking \
+         read, a lock. the request was taken back and nothing was left in the \
+         program. attach again once its main thread is running python",
+        within.as_secs()
+    )]
+    NotReached {
+        /// the target
+        pid: u32,
+        /// how long was waited
+        within: Duration,
+    },
+
+    /// the main thread took the request at the moment bpd gave up on it
+    #[error(
+        "the main thread of pid {pid} did not run python for {}s, and took the \
+         request at the moment bpd took it back. the script it will run has \
+         been deleted, so the interpreter will print a warning that it could \
+         not open it on the program's stderr, and nothing else will happen",
+        within.as_secs()
+    )]
+    TakenTooLate {
+        /// the target
+        pid: u32,
+        /// how long was waited
+        within: Duration,
+    },
+
+    /// the script ran and the agent refused, or failed to start
+    #[error("bpd's agent could not start in pid {pid}: {reason}")]
+    InTarget {
+        /// the target
+        pid: u32,
+        /// what the agent said, or the exception the script caught
+        reason: String,
+    },
+
+    /// the script started and said nothing in time
+    #[error(
+        "pid {pid} started bpd's attach script and neither connected nor said \
+         why within {}s",
+        within.as_secs()
+    )]
+    Silent {
+        /// the target
+        pid: u32,
+        /// how long was waited
+        within: Duration,
+    },
+
+    /// the target ended while bpd was attaching
+    #[error("pid {pid} ended while bpd was attaching to it")]
+    Exited {
+        /// the target
+        pid: u32,
+    },
+}
+
+fn yama_says(yama: Option<u8>) -> String {
+    match yama {
+        None | Some(0) => " — since none of those is in the way — `CAP_SYS_PTRACE`".to_owned(),
+        Some(1) => " yama's `ptrace_scope` is 1 here, which allows it only for a \
+                    descendant of bpd or a process that has opted in with \
+                    `prctl(PR_SET_PTRACER, ...)`. run bpd with `CAP_SYS_PTRACE` \
+                    or as root, or set `kernel.yama.ptrace_scope` to 0"
+            .to_owned(),
+        Some(2) => " yama's `ptrace_scope` is 2 here, which allows it only with \
+                    `CAP_SYS_PTRACE`. run bpd with it, or as root"
+            .to_owned(),
+        Some(scope) => format!(
+            " yama's `ptrace_scope` is {scope} here, which allows it to nobody, \
+             root included, until the machine is rebooted"
+        ),
+    }
+}
+
+fn not_python(looked: &[String], without_offsets: &[String]) -> String {
+    if !without_offsets.is_empty() {
+        return format!(
+            "{} holds a `PyRuntime` section that does not begin with the debug \
+             offsets cpython has written there since 3.13. attaching needs python \
+             {}.{} or newer",
+            without_offsets.join(", "),
+            MINIMUM_ATTACH.major,
+            MINIMUM_ATTACH.minor
+        );
+    }
+    if looked.is_empty() {
+        return "nothing mapped into it is named like a python interpreter or \
+                `libpython`"
+            .to_owned();
+    }
+    format!(
+        "none of what it maps that is named like python ({}) holds a \
+         `PyRuntime` section",
+        looked.join(", ")
+    )
+}
+
+/// what stands in the way of this bpd attaching to **any** process, before
+/// one is named
+///
+/// `None` when nothing does. whether one given process can be attached to is
+/// known only by trying — its interpreter, its environment, its owner — and
+/// [`attach`] says which of those stood in the way when one did
+pub fn unable() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        (!macos::entitled()).then(|| {
+            let binary = std::env::current_exe()
+                .map_or_else(|_| "bpd".to_string(), |path| path.display().to_string());
+            format!(
+                "this bpd (`{binary}`) is not signed with \
+                 `com.apple.security.cs.debugger`, and macos gives a task port for \
+                 another process to nothing else. a released bpd carries it; a bpd \
+                 built from source has to be signed with it:\n    codesign --force \
+                 --sign - --entitlements crates/bpd/debugger.entitlements {binary}"
+            )
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .ok()
+            .and_then(|text| text.trim().parse::<u8>().ok());
+        scope.filter(|scope| *scope >= 3).map(|scope| {
+            format!(
+                "yama's `ptrace_scope` is {scope} here, which lets no process read \
+                 another's memory, root included, until the machine is rebooted"
+            )
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Some(format!(
+            "attaching is not built on {}: bpd attaches on linux and macos",
+            std::env::consts::OS
+        ))
+    }
+}
+
+/// attach to `pid` and hand back a debuggee that is **running**
+///
+/// nothing is held. the program was running before bpd arrived and goes on
+/// running: breakpoints are set on it the way they are set on any running
+/// program, and a pause stops it. holding it on arrival would stop a program
+/// somebody is using at a place nobody chose
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn attach(pid: u32) -> Result<Debuggee> {
+    attach_with(pid, &crate::agent::default_cache()?)
+}
+
+/// attaching is not built here, and this says so naming the process
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn attach(pid: u32) -> Result<Debuggee> {
+    Err(Error::Attach(Refused::NotBuilt {
+        pid,
+        platform: std::env::consts::OS,
+    }))
+}
+
+/// the same, staging the agent into a cache directory of the caller's choosing
+///
+/// the files handed to the target go in an `attach` directory beside it
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn attach_with(pid: u32, cache: &Path) -> Result<Debuggee> {
+    let signed = i32::try_from(pid).map_err(|_| Refused::NoSuchProcess { pid })?;
+    let handle = open(signed)?;
+    let target = Target::read(pid, &handle)?;
+
+    let theirs = handle.uid().map_err(|error| Refused::Read {
+        pid,
+        what: "owner",
+        error,
+    })?;
+    let ours = rustix::process::geteuid().as_raw();
+    if theirs != ours {
+        return Err(Refused::AnotherUser { pid, theirs, ours }.into());
+    }
+
+    let artifact = crate::agent::artifact_for_tag(target.tag, &target.version.to_string())
+        .map_err(|error| match error {
+            Error::LocateAgent { reason } => Error::Attach(Refused::NoAgent { reason }),
+            other => other,
+        })?;
+    let staged = crate::agent::stage_artifact(cache, &artifact)?;
+    let hook = crate::agent::stage_child_hook()?;
+    let agent = staged.module();
+
+    let listener = Listener::bind()?;
+    let files = Files::write(cache, &listener, &agent, hook.python_path())?;
+
+    target.request(&handle, &files.script)?;
+    let session = files.answered(pid, &handle, &target, &listener)?;
+
+    Ok(crate::launch::attached_to(listener, session))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open(pid: i32) -> Result<Handle, Refused> {
+    #[cfg(target_os = "linux")]
+    return linux::open(pid);
+    #[cfg(target_os = "macos")]
+    return macos::open(pid);
+}
+
+/// what was read out of the target, before anything is written to it
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Target {
+    pid: u32,
+    version: Version,
+    tag: InterpreterTag,
+    /// the main thread's state
+    thread: u64,
+    offsets: Offsets,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Target {
+    fn read(pid: u32, handle: &Handle) -> Result<Self, Refused> {
+        let without_offsets = RefCell::new(Vec::new());
+        let located = handle.runtime(|address, image: &str| {
+            let mut cookie = [0_u8; 8];
+            let holds = handle.read(address, &mut cookie).is_ok() && &cookie == offsets::COOKIE;
+            if !holds {
+                without_offsets.borrow_mut().push(image.to_owned());
+            }
+            holds
+        });
+        #[cfg(target_os = "macos")]
+        let located = located.map_err(|error| Refused::Read {
+            pid,
+            what: "memory map",
+            error,
+        })?;
+        #[cfg(target_os = "linux")]
+        let located = located?;
+
+        let runtime = match located {
+            Ok(runtime) => runtime,
+            Err(looked) => {
+                return Err(Refused::NotPython {
+                    pid,
+                    looked,
+                    without_offsets: without_offsets.into_inner(),
+                });
+            }
+        };
+
+        let read = |address: u64, into: &mut [u8], what: &'static str| {
+            handle
+                .read(address, into)
+                .map_err(|error| Refused::Read { pid, what, error })
+        };
+
+        let mut prefix = [0_u8; offsets::PREFIX];
+        read(runtime, &mut prefix, "debug offsets")?;
+        let prefix = Prefix::parse(&prefix).expect(
+            "the cookie was read at this address a moment ago, in a section of a mapped image",
+        );
+        let version = prefix.version;
+        let spelled = version.to_string();
+
+        if (version.major, version.minor) < (MINIMUM_ATTACH.major, MINIMUM_ATTACH.minor) {
+            return Err(Refused::TooOld {
+                pid,
+                version: spelled,
+                minimum: format!("{}.{}", MINIMUM_ATTACH.major, MINIMUM_ATTACH.minor),
+            });
+        }
+        let Some(length) = prefix.length() else {
+            return Err(Refused::UnknownLayout {
+                pid,
+                version: spelled,
+                known: offsets::KNOWN,
+            });
+        };
+        if !version.is_final() {
+            return Err(Refused::PreRelease {
+                pid,
+                version: spelled,
+            });
+        }
+
+        let mut whole = vec![0_u8; length];
+        read(runtime, &mut whole, "debug offsets")?;
+        let offsets =
+            Offsets::read(prefix, &whole).map_err(|inconsistent| Refused::Inconsistent {
+                pid,
+                version: spelled.clone(),
+                field: inconsistent.field,
+                value: inconsistent.value,
+                bound: inconsistent.bound,
+            })?;
+
+        let word = |address: u64, what: &'static str| -> Result<u64, Refused> {
+            let mut bytes = [0_u8; 8];
+            read(address, &mut bytes, what)?;
+            Ok(u64::from_ne_bytes(bytes))
+        };
+        let interpreter = word(runtime + offsets.interpreters_head, "interpreter state")?;
+        if interpreter == 0 {
+            return Err(Refused::NoMainThread { pid });
+        }
+
+        let mut enabled = [0_u8; 4];
+        read(
+            interpreter + offsets.remote_debugging_enabled,
+            &mut enabled,
+            "remote debugging switch",
+        )?;
+        if i32::from_ne_bytes(enabled) != 1 {
+            return Err(Refused::Disabled { pid });
+        }
+
+        let thread = word(interpreter + offsets.threads_main, "main thread state")?;
+        if thread == 0 {
+            return Err(Refused::NoMainThread { pid });
+        }
+
+        Ok(Self {
+            pid,
+            version,
+            tag: InterpreterTag::new(version.major, version.minor, prefix.free_threaded),
+            thread,
+            offsets,
+        })
+    }
+
+    /// write the script's path, the pending flag and the breaker bit — what
+    /// `_PyRemoteDebug_SendExec` writes, in its order
+    ///
+    /// the breaker is read, or-ed and written back without the target being
+    /// suspended, as cpython itself does: a bit the interpreter sets in the
+    /// window is lost, and the one bpd sets is not. that is a race cpython's
+    /// own debugger has and documents nothing about; it is written up in
+    /// `docs/development/attach.md`
+    fn request(&self, handle: &Handle, script: &Path) -> Result<(), Refused> {
+        let pid = self.pid;
+        let mut path = script.as_os_str().as_encoded_bytes().to_vec();
+        path.push(0);
+        let size = usize::try_from(self.offsets.script_path_size)
+            .expect("the buffer was checked to be 512 bytes");
+        if path.len() > size {
+            return Err(Refused::PathTooLong {
+                path: script.to_path_buf(),
+                length: path.len() - 1,
+            });
+        }
+
+        let write = |address: u64, bytes: &[u8], what: &'static str| {
+            handle
+                .write(address, bytes)
+                .map_err(|error| Refused::Write { pid, what, error })
+        };
+        write(self.thread + self.offsets.script_path, &path, "script path")?;
+        write(
+            self.thread + self.offsets.pending_call,
+            &1_i32.to_ne_bytes(),
+            "pending flag",
+        )?;
+
+        let mut breaker = [0_u8; 8];
+        handle
+            .read(self.thread + self.offsets.eval_breaker, &mut breaker)
+            .map_err(|error| Refused::Read {
+                pid,
+                what: "eval breaker",
+                error,
+            })?;
+        let breaker = u64::from_ne_bytes(breaker) | PLEASE_STOP;
+        write(
+            self.thread + self.offsets.eval_breaker,
+            &breaker.to_ne_bytes(),
+            "eval breaker",
+        )
+    }
+
+    /// whether the request is still pending
+    fn pending(&self, handle: &Handle) -> Result<bool, Refused> {
+        let mut pending = [0_u8; 4];
+        handle
+            .read(self.thread + self.offsets.pending_call, &mut pending)
+            .map_err(|error| Refused::Read {
+                pid: self.pid,
+                what: "pending flag",
+                error,
+            })?;
+        Ok(i32::from_ne_bytes(pending) != 0)
+    }
+
+    /// take the request back, if the interpreter has not taken it yet
+    ///
+    /// `Ok(true)` when it was still pending and is not now. the interpreter
+    /// clears the flag before it opens the script, so one that reads 0 here was
+    /// taken, and one that reads 1 a moment before the write of 0 may have been
+    /// taken in between — which is why the script is deleted after this, and
+    /// why [`Refused::TakenTooLate`] exists
+    fn withdraw(&self, handle: &Handle) -> Result<bool, Refused> {
+        if !self.pending(handle)? {
+            return Ok(false);
+        }
+        handle
+            .write(
+                self.thread + self.offsets.pending_call,
+                &0_i32.to_ne_bytes(),
+            )
+            .map_err(|error| Refused::Write {
+                pid: self.pid,
+                what: "pending flag",
+                error,
+            })?;
+        Ok(true)
+    }
+}
+
+/// the files an attach hands the target, deleted when this is dropped
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct Files {
+    directory: tempfile::TempDir,
+    script: PathBuf,
+    refusal: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Files {
+    /// write the handoff, the script and an empty refusal file
+    ///
+    /// the directory is made by `tempfile` under the user's cache, which is
+    /// held to the agent cache's rules first, and is `0700`. every file in it
+    /// is `0600`, opened so by [`private_file`]
+    fn write(cache: &Path, listener: &Listener, agent: &Path, hook: &Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = cache
+            .parent()
+            .expect("the agent cache is a directory under the user's cache")
+            .join("attach");
+        crate::agent::trust_directory(&parent)?;
+        // `tempfile` makes a directory with the process's umask applied to
+        // `0777` unless it is told otherwise — `0755` under the usual one
+        let directory = tempfile::Builder::new()
+            .prefix("")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(&parent)
+            .map_err(failed(&parent))?;
+
+        let handoff = directory.path().join("handoff");
+        let script = directory.path().join("attach.py");
+        let refusal = directory.path().join("refused");
+
+        let contents = bpd_protocol::handoff::Handoff {
+            endpoint: listener.endpoint()?.to_string(),
+            token: listener.token_hex(),
+            child_token: listener.child_token_hex(),
+            sitecustomize: hook.display().to_string(),
+        }
+        .render();
+        private_file(&handoff, contents.as_bytes())?;
+        private_file(&refusal, b"")?;
+        private_file(&script, script_for(agent, &handoff, &refusal).as_bytes())?;
+
+        Ok(Self {
+            directory,
+            script,
+            refusal,
+        })
+    }
+
+    /// what the target did with the request
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn answered(
+        self,
+        pid: u32,
+        handle: &Handle,
+        target: &Target,
+        listener: &Listener,
+    ) -> Result<crate::Session> {
+        let reached_by = Instant::now() + REACHED_WITHIN;
+        let mut taken = false;
+        let mut answered_by = reached_by + ANSWERED_WITHIN;
+
+        let session = loop {
+            if let Some(session) = listener.arrived_with_session_token()? {
+                break session;
+            }
+            if let Some(reason) = self.refused()? {
+                return Err(Refused::InTarget { pid, reason }.into());
+            }
+            if !handle.alive() {
+                return Err(Refused::Exited { pid }.into());
+            }
+            if !taken && !target.pending(handle)? {
+                taken = true;
+                answered_by = Instant::now() + ANSWERED_WITHIN;
+            }
+            let now = Instant::now();
+            if !taken && now >= reached_by {
+                return Err(if target.withdraw(handle)? {
+                    Refused::NotReached {
+                        pid,
+                        within: REACHED_WITHIN,
+                    }
+                } else {
+                    Refused::TakenTooLate {
+                        pid,
+                        within: REACHED_WITHIN,
+                    }
+                }
+                .into());
+            }
+            if taken && now >= answered_by {
+                return Err(Refused::Silent {
+                    pid,
+                    within: ANSWERED_WITHIN,
+                }
+                .into());
+            }
+            std::thread::sleep(crate::ATTACH_POLL);
+        };
+
+        // the agent's first word is that it is attached, or why it is not
+        let mut session = session;
+        match session.next_event()? {
+            Some(FromAgent::AttachedRunning) => {
+                // the agent deleted the handoff before it connected and the
+                // interpreter has read the script, so nothing here is needed
+                // any more — and the directory going is checked rather than
+                // assumed, because what it held was a way into the program
+                let directory = self.directory.path().to_path_buf();
+                self.directory.close().map_err(failed(&directory))?;
+                Ok(session)
+            }
+            Some(FromAgent::Refused { reason }) => Err(Refused::InTarget {
+                pid,
+                reason: reason.to_string(),
+            }
+            .into()),
+            Some(other) => Err(Error::UnexpectedEvent {
+                event: format!("{other:?}"),
+                expected: "word that the agent is attached",
+            }),
+            None => Err(Refused::InTarget {
+                pid,
+                reason: self.refused()?.unwrap_or_else(|| {
+                    "it connected and then hung up without saying why".to_owned()
+                }),
+            }
+            .into()),
+        }
+    }
+
+    /// what the script wrote into the refusal file, once it has
+    fn refused(&self) -> Result<Option<String>> {
+        let written = std::fs::read_to_string(&self.refusal).map_err(failed(&self.refusal))?;
+        Ok((!written.is_empty()).then_some(written))
+    }
+
+    /// the directory, for a test that checks nothing is left in it
+    #[cfg(test)]
+    fn directory(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+/// the script the target runs
+///
+/// generated, like the `-c` bootstrap a launch is entered through: it is the
+/// one python bpd puts in a program it attaches to, and it is the agent's job
+/// from the first line it can reach. it runs in a namespace of its own, so
+/// nothing in it lands in the program's
+///
+/// the agent is imported by **path**, through the extension loader, so what
+/// loads is the build bpd chose for this interpreter and not whatever the
+/// program's `sys.path` would find under the name. one already in
+/// `sys.modules` — from an earlier attach — is used only if it is that same
+/// file, because an extension module cannot be loaded twice into one process
+///
+/// everything raised, `SystemExit` included, goes into the refusal file. the
+/// script runs in the program's main thread, and an exception that left it
+/// would be printed on the program's stderr as an unraisable error — and a
+/// `SystemExit` raised by a refusing agent must not end a program bpd did not
+/// start
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn script_for(agent: &Path, handoff: &Path, refusal: &Path) -> String {
+    let literal = |path: &Path| python_string(&path.display().to_string());
+    format!(
+        "def _bpd_attach():\n\
+        \x20   import sys\n\
+        \x20   try:\n\
+        \x20       path = {agent}\n\
+        \x20       held = sys.modules.get(\"bpd_agent\")\n\
+        \x20       if held is None:\n\
+        \x20           import importlib.machinery, importlib.util\n\
+        \x20           loader = importlib.machinery.ExtensionFileLoader(\"bpd_agent\", path)\n\
+        \x20           spec = importlib.util.spec_from_file_location(\"bpd_agent\", path, loader=loader)\n\
+        \x20           held = importlib.util.module_from_spec(spec)\n\
+        \x20           loader.exec_module(held)\n\
+        \x20           sys.modules[\"bpd_agent\"] = held\n\
+        \x20       elif getattr(held, \"__file__\", None) != path:\n\
+        \x20           raise RuntimeError(\n\
+        \x20               \"the program already holds a bpd agent from \" + repr(getattr(held, \"__file__\", None))\n\
+        \x20               + \", and an extension module cannot be loaded twice into one process. \"\n\
+        \x20               \"attach with the bpd that agent came from\"\n\
+        \x20           )\n\
+        \x20       held.attach_running({handoff})\n\
+        \x20   except BaseException as error:\n\
+        \x20       with open({refusal}, \"w\") as refused:\n\
+        \x20           refused.write(type(error).__name__ + \": \" + str(error))\n\
+        _bpd_attach()\n",
+        agent = literal(agent),
+        handoff = literal(handoff),
+        refusal = literal(refusal),
+    )
+}
+
+/// a python string literal that spells exactly `text`
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn python_string(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len() + 2);
+    literal.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            ' '..='~' => literal.push(character),
+            other => {
+                use std::fmt::Write as _;
+                write!(literal, "\\U{:08x}", u32::from(other))
+                    .expect("writing to a string cannot fail");
+            }
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+/// a file only its owner can read, holding exactly `bytes`
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(failed(path))?;
+    file.write_all(bytes).map_err(failed(path))?;
+    file.sync_all().map_err(failed(path))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> Error + use<> {
+    let path = path.to_path_buf();
+    move |source| Error::StageAgent { path, source }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_spelled_as_a_python_literal_of_itself() {
+        assert_eq!(python_string("/a/b c"), "\"/a/b c\"");
+        assert_eq!(python_string("/a\\\"b"), "\"/a\\\\\\\"b\"");
+        assert_eq!(python_string("/caf\u{e9}"), "\"/caf\\U000000e9\"");
+    }
+
+    #[test]
+    fn the_files_handed_to_the_target_are_its_owners_alone() {
+        let cache = tempfile::tempdir().expect("a temporary directory can be made");
+        let agents = cache.path().join("agents");
+        let listener = Listener::bind().expect("loopback can be bound");
+        let files = Files::write(
+            &agents,
+            &listener,
+            Path::new("/agent.so"),
+            Path::new("/hook"),
+        )
+        .expect("the files can be written");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| {
+                std::fs::metadata(path)
+                    .expect("the file was just written")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(files.directory()), 0o700);
+            for name in ["handoff", "attach.py", "refused"] {
+                assert_eq!(mode(&files.directory().join(name)), 0o600, "{name}");
+            }
+        }
+
+        let directory = files.directory().to_path_buf();
+        drop(files);
+        assert!(!directory.exists(), "nothing an attach wrote outlives it");
+    }
+}

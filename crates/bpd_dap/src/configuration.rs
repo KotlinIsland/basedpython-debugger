@@ -27,7 +27,12 @@ use bpd_core::{Detail, Threads};
 )]
 pub struct Configuration {
     /// the program to run
-    pub program: PathBuf,
+    ///
+    /// a `launch` names one and is refused without it. an `attach` names none:
+    /// the program it takes up is already running, and the one naming
+    /// `processId` refuses a configuration that says how to start one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<PathBuf>,
 
     /// arguments for the program, exactly as it would receive them
     #[serde(default)]
@@ -307,7 +312,7 @@ mod tests {
     fn a_configuration_that_names_only_the_program_gets_the_documented_defaults() {
         let configuration = parse(r#"{"program": "/tmp/app.py"}"#);
 
-        assert_eq!(configuration.program, PathBuf::from("/tmp/app.py"));
+        assert_eq!(configuration.program, Some(PathBuf::from("/tmp/app.py")));
         assert_eq!(configuration.python, PathBuf::from("python3"));
         assert!(!configuration.stop_on_entry);
         assert!(!configuration.stop_the_world);
@@ -395,9 +400,12 @@ mod tests {
     }
 
     #[test]
-    fn a_configuration_with_no_program_is_refused_rather_than_defaulted() {
-        let error = serde_json::from_str::<Configuration>(r#"{"args": []}"#)
-            .expect_err("there is nothing to run");
-        assert!(error.to_string().contains("program"), "said {error}");
+    fn a_configuration_with_no_program_has_none_rather_than_a_default() {
+        // an attach names no program, and a launch that names none is refused
+        // by the adapter — `a_launch_naming_no_program_is_refused` — so what
+        // this must never do is make one up
+        let configuration = serde_json::from_str::<Configuration>(r#"{"args": []}"#)
+            .expect("a configuration with no program parses");
+        assert_eq!(configuration.program, None);
     }
 }

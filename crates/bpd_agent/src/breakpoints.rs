@@ -521,9 +521,40 @@ fn resolve(
     {
         return Ok(bound);
     }
+    // a file whose module ran before bpd attached is seen whole by compiling
+    // it again, and only for a file the census covered: that is what makes code
+    // of it that nothing holds code nothing can run — see `code::take_census`
+    let units = if !code::whole_file_seen(identity) && code::in_census(identity) {
+        match code::recompiled(python, identity, units)? {
+            code::Recompiled::Whole(units) => units,
+            code::Recompiled::Changed {
+                qualname,
+                first_line,
+            } => {
+                return Ok(Binding::Unbound {
+                    reason: Unbound::ChangedSinceLoaded {
+                        file: request.file.clone(),
+                        function: qualname,
+                        first_line,
+                    },
+                });
+            }
+            code::Recompiled::Unreadable(reason) => {
+                return Ok(Binding::Unbound {
+                    reason: Unbound::NotReadable {
+                        file: request.file.clone(),
+                        reason,
+                    },
+                });
+            }
+        }
+    } else {
+        units
+    };
+
     // a partial view of a file answers every question about it wrongly and
     // plausibly, so nothing is answered from one
-    if !code::whole_file_seen(identity) {
+    if !code::whole_file_seen(identity) && !code::in_census(identity) {
         if !units.is_empty() {
             return Ok(Binding::Unbound {
                 reason: Unbound::PartiallyLoaded {
@@ -557,6 +588,20 @@ fn resolve(
         return Ok(Binding::Unbound { reason: refused });
     }
 
+    // the line is real and the whole file says where it is, and the only code
+    // that holds it ran before bpd attached
+    if !units
+        .iter()
+        .any(|unit| unit.live && unit.lines.contains_key(&line))
+    {
+        return Ok(Binding::Unbound {
+            reason: Unbound::RanBeforeAttach {
+                file: request.file.clone(),
+                line,
+            },
+        });
+    }
+
     let sites = arm_sites(python, units, line, plan, armed, &request.file);
     Ok(Binding::Bound {
         line,
@@ -580,6 +625,10 @@ fn arm_sites(
         let Some(&offset) = unit.lines.get(&line) else {
             continue;
         };
+        // code bpd compiled to see the file whole, which nothing runs
+        if !unit.live {
+            continue;
+        }
         sites.push(Site {
             qualname: unit.qualname.clone(),
             first_line: unit.first_line,
@@ -600,7 +649,7 @@ fn arm_sites(
     assert!(
         !sites.is_empty(),
         "line {line} was taken from the union of the line tables of the code \
-         objects in `{}`, so at least one of them holds it",
+         objects in `{}`, and the caller refused it unless a live one holds it",
         file.display()
     );
     sites.sort_by(|left, right| {

@@ -274,6 +274,19 @@ pub(crate) fn route(request: FromEngine) {
             pause::request();
             return;
         }
+        // the same, and for the same reason: it lets threads go, and it is
+        // answered on a thread of the agent's own
+        #[cfg(unix)]
+        FromEngine::Detach if attach::adopted() => {
+            crate::running::request_detach();
+            return;
+        }
+        // a program bpd started is ended with its session, not given back,
+        // and the engine never asks one to detach — see `Debuggee::detach`
+        FromEngine::Detach => attach::lost(
+            "the debugger asked a program it started to detach, which only a \
+             program it attached to can",
+        ),
         FromEngine::Stack { stop, .. } | FromEngine::StopTheWorld { stop, .. } => {
             Address::Stop(*stop)
         }
@@ -367,6 +380,12 @@ fn step(stop: u64, kind: StepKind, target: Option<u32>) {
 /// all or nothing when threads are named: a resume that let some of them go and
 /// refused the rest would leave the client's idea of what is held different
 /// from the agent's, with nothing saying which is right
+/// let every held thread go, saying so — what a detach does for a stop that
+/// raced the engine's own resume
+pub(crate) fn resume_all() {
+    resume(&Which::All);
+}
+
 fn resume(which: &Which) {
     let mut registry = registry();
 

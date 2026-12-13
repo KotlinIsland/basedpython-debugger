@@ -56,6 +56,17 @@ pub enum Progress {
     Still,
 }
 
+impl std::fmt::Display for Progress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Held => "held by bpd",
+            Self::Parked => "parked with the world by bpd",
+            Self::Moved => "moving",
+            Self::Still => "in the same place in both samples",
+        })
+    }
+}
+
 /// one thread of the debuggee, as of a sample
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadState {

@@ -142,11 +142,11 @@ pub enum RemoteDebug {
     /// `sys.remote_exec` is present and nothing in the environment disables it
     ///
     /// a build configured with `--without-remote-debug` still fails, and can
-    /// only be detected at attach time, so it is left for whatever attaches to
+    /// only be detected at attach time, so it is left for `bpd attach` to
     /// report as its own failure rather than guessed at here
     ///
-    /// this is a fact about the **interpreter**. nothing in `bpd` attaches yet,
-    /// so it is not an offer — see M8 on the roadmap
+    /// this is a fact about the **interpreter**, not an offer: whether this
+    /// bpd can attach on this machine is `bpd_engine::attach::unable`
     Available,
     /// the interpreter predates PEP 768
     MissingApi,

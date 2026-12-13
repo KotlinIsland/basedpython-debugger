@@ -1052,6 +1052,274 @@ fn interpreter() -> String {
         .to_string()
 }
 
+/// a program bpd did not start: a loop over a function in a module it imported
+/// before anything attached
+#[cfg(unix)]
+const RUNNING: &str = r#"import os, time
+import work
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n = work.step(n)
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// the module, whose own body ran at import and is gone by the time bpd arrives
+#[cfg(unix)]
+const WORK: &str = r"LIMIT = 10
+
+
+def step(n):
+    doubled = n * 2
+    return doubled // 2 + 1
+";
+
+#[cfg(unix)]
+#[test]
+fn an_attached_program_stops_in_code_it_loaded_before_and_is_given_back_running() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        RUNNING,
+        &[("work.py", WORK)],
+        |_| {},
+    );
+    let work = directory
+        .path()
+        .canonicalize()
+        .expect("the directory exists")
+        .join("work.py");
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+
+    for attach in 1..=2 {
+        let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+        assert_eq!(
+            attached["outcome"], "attached",
+            "attach {attach} gave {attached}"
+        );
+
+        let inside = line_of(WORK, "doubled = n * 2");
+        let module_body = line_of(WORK, "LIMIT = 10");
+        let set = client.call(
+            "set_breakpoints",
+            &serde_json::json!({
+                "breakpoints": [
+                    { "file": work, "line": inside },
+                    { "file": work, "line": module_body },
+                ],
+            }),
+        );
+        // the function was imported, and called, before bpd arrived. it is
+        // found by the census and bound — not reported as a file bpd has not seen
+        assert_eq!(
+            set["breakpoints"][0]["bound"], true,
+            "attach {attach}: {set}"
+        );
+        assert_eq!(set["breakpoints"][0]["line"], inside);
+        // the module's body ran at import and nothing holds it
+        assert_eq!(
+            set["breakpoints"][1]["bound"], false,
+            "attach {attach}: {set}"
+        );
+        assert!(
+            set["breakpoints"][1]["says"]
+                .as_str()
+                .is_some_and(|says| says.contains("ran before bpd attached")),
+            "attach {attach}: {set}"
+        );
+
+        let hit = client.call("wait", &serde_json::json!({ "deadline_ms": GENEROUS }));
+        assert_eq!(
+            hit["outcome"], "stopped",
+            "attach {attach}: wait gave {hit}"
+        );
+        assert_eq!(hit["frames"][0]["function"], "step");
+        assert_eq!(hit["frames"][0]["line"], inside);
+        assert_eq!(hit["frames"][1]["function"], "<module>");
+
+        let read = client.call("variables", &serde_json::json!({ "scope": "local" }));
+        let n = entry(&read, "n")["value"]["content"]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("n is an int and read as {read}"))
+            .parse::<u64>()
+            .unwrap_or_else(|error| panic!("n is a number and read as {read}: {error}"));
+        let evaluated = client.call("evaluate", &serde_json::json!({ "expression": "n * 10" }));
+        assert_eq!(
+            evaluated["result"]["value"]["content"]["text"],
+            (n * 10).to_string(),
+            "attach {attach}: {evaluated}"
+        );
+
+        // with nothing set, the program runs on through the deadline
+        client.call("set_breakpoints", &serde_json::json!({ "breakpoints": [] }));
+        let ran = client.call("continue_", &serde_json::json!({ "deadline_ms": 200 }));
+        assert_eq!(
+            ran["outcome"], "timed_out",
+            "attach {attach}: continue_ gave {ran}"
+        );
+
+        let detached = client.call("detach", &serde_json::json!({}));
+        assert_eq!(detached["detached"], true, "attach {attach}: {detached}");
+        assert!(
+            target.running(),
+            "attach {attach}: the program did not survive the detach"
+        );
+    }
+
+    // the program carried on as it was, and ends on its own terms
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    let status = target.ended();
+    assert!(
+        status.success(),
+        "the program bpd gave back exited with {status}"
+    );
+    client.finish();
+}
+
+/// a main thread looping in its own module, and a worker looping in a function
+/// it entered before bpd arrived and never calls again
+#[cfg(unix)]
+const ALREADY_RUNNING: &str = r#"import os, threading, time
+import edited
+
+def worker():
+    seen = 0
+    while not os.path.exists("go"):
+        seen += 1
+        time.sleep(0.005)
+
+threading.Thread(target=worker, name="worker").start()
+print("ready", flush=True)
+count = 0
+while not os.path.exists("go"):
+    count += 1
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// a module the program imported, and whose file is edited once it has
+#[cfg(unix)]
+const EDITED: &str = "def handle(x):\n    return x + 1\n";
+
+#[cfg(unix)]
+#[test]
+fn code_already_running_in_every_thread_binds_and_an_edited_file_is_refused_by_name() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        ALREADY_RUNNING,
+        &[("edited.py", EDITED)],
+        |_| {},
+    );
+    let here = directory
+        .path()
+        .canonicalize()
+        .expect("the directory exists");
+    let script = here.join("target.py");
+    // the program holds the code it imported, and the file says something else
+    std::fs::write(
+        here.join("edited.py"),
+        "\n\ndef handle(x):\n    return x + 2\n",
+    )
+    .expect("the module's file can be rewritten");
+
+    let mut client = Client::start_with(&bpd);
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+    );
+    let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+
+    // one at a time, so that which thread stops is the breakpoint's doing
+    for (line, function) in [
+        (line_of(ALREADY_RUNNING, "seen += 1"), "worker"),
+        (line_of(ALREADY_RUNNING, "count += 1"), "<module>"),
+    ] {
+        let set = client.call(
+            "set_breakpoints",
+            &serde_json::json!({ "breakpoints": [ { "file": script, "line": line } ] }),
+        );
+        assert_eq!(set["breakpoints"][0]["bound"], true, "{function}: {set}");
+        let hit = client.call("wait", &serde_json::json!({ "deadline_ms": GENEROUS }));
+        assert_eq!(hit["outcome"], "stopped", "{function}: wait gave {hit}");
+        assert_eq!(hit["frames"][0]["function"], function, "{hit}");
+        assert_eq!(hit["frames"][0]["line"], line, "{hit}");
+        client.call("set_breakpoints", &serde_json::json!({ "breakpoints": [] }));
+        client.call("resume", &serde_json::json!({}));
+    }
+
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({
+            "breakpoints": [ { "file": here.join("edited.py"), "line": 4 } ],
+        }),
+    );
+    assert_eq!(set["breakpoints"][0]["bound"], false, "{set}");
+    assert!(
+        set["breakpoints"][0]["says"]
+            .as_str()
+            .is_some_and(
+                |says| says.contains("has changed since the program loaded it")
+                    && says.contains("`handle`")
+            ),
+        "{set}"
+    );
+    client.call("set_breakpoints", &serde_json::json!({ "breakpoints": [] }));
+
+    // one debugger at a time: a second attach is refused while this one holds it
+    let second = Command::new(&bpd)
+        .args(["attach", &target.pid().to_string()])
+        .output()
+        .expect("the binary was built by the same cargo invocation as this test");
+    let refused = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success() && refused.contains("bpd's agent could not start in pid"),
+        "a second attach while one holds the program: {refused}"
+    );
+
+    // a program bpd did not start is not bpd's to end
+    let ended = client.failure("terminate", &serde_json::json!({}));
+    assert!(ended.contains("bpd did not start that process"), "{ended}");
+
+    // an agent that hangs up without detaching gives the program back all the same
+    client.finish();
+    assert!(target.running(), "the program ended when the client went");
+    let again = Command::new(&bpd)
+        .args(["attach", &target.pid().to_string()])
+        .output()
+        .expect("the binary was built by the same cargo invocation as this test");
+    assert!(
+        again.status.success(),
+        "the program was not given back when the client went: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+
+    std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    let status = target.ended();
+    assert!(
+        status.success(),
+        "the program bpd gave back exited with {status}"
+    );
+}
+
 /// one entry of a `variables` answer, by name
 fn entry<'a>(answer: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
     answer["entries"]
@@ -1081,7 +1349,11 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let mut server = Command::new(BPD)
+        Self::start_with(BPD.as_ref())
+    }
+
+    fn start_with(bpd: &std::path::Path) -> Self {
+        let mut server = Command::new(bpd)
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

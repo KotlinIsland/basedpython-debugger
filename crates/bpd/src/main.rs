@@ -8,6 +8,7 @@
 // entire job
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod attach;
 mod cache;
 mod dap;
 mod doctor;
@@ -37,6 +38,10 @@ enum Command {
 
     /// run a program with the debugger attached
     Launch(launch::Args),
+
+    /// attach to a running python process, say where its threads are, and
+    /// give it back
+    Attach(attach::Args),
 
     /// speak the debug adapter protocol on stdin and stdout, for an editor
     Dap(dap::Args),
@@ -76,6 +81,7 @@ fn main() -> ExitCode {
     match command {
         Command::Doctor(args) => doctor::run(&args),
         Command::Launch(args) => launch::run(&args),
+        Command::Attach(args) => attach::run(&args),
         Command::Dap(args) => dap::run(&args),
         Command::Mcp(args) => mcp::run(&args),
         Command::Cache(args) => cache::run(&args),

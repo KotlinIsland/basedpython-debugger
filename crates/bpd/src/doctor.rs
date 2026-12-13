@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use bpd_core::python::{Capabilities, MINIMUM_SUPPORTED};
+use bpd_core::python::{Capabilities, MINIMUM_ATTACH, MINIMUM_SUPPORTED, RemoteDebug};
 
 use crate::report_error;
 
@@ -39,13 +39,37 @@ pub(crate) fn run(args: &Args) -> ExitCode {
     println!("this interpreter can be debugged");
 
     // what the interpreter supports is the `PEP 768` field above. this line is
-    // about what bpd offers, and those are two different facts: there is no
-    // `bpd attach` yet, so an interpreter with the api reaches nothing. saying
-    // "attaching is available" on the strength of the interpreter having it
-    // named a command that does not exist, which sent a reader to run it
-    println!("attaching to a running process is not built yet — see `PEP 768` above");
+    // about what bpd offers, and those are two different facts: an interpreter
+    // with the api is reached only by a bpd that can attach here, and saying
+    // "available" on the strength of the interpreter alone would send a
+    // reader to a command that refuses them
+    println!(
+        "{}",
+        attaching(capabilities.remote_debug, bpd_engine::attach::unable())
+    );
 
     ExitCode::SUCCESS
+}
+
+/// what doctor says about attaching: the interpreter's half, and this bpd's
+fn attaching(interpreter: RemoteDebug, unable: Option<String>) -> String {
+    match (interpreter, unable) {
+        (RemoteDebug::MissingApi, _) => format!(
+            "attaching to an already running process needs python \
+             {MINIMUM_ATTACH} or newer — see `PEP 768` above"
+        ),
+        (_, Some(why)) => {
+            format!("attaching to an already running process is not possible from this bpd: {why}")
+        }
+        (RemoteDebug::DisabledByEnvironment, None) => {
+            "attaching to an already running process is refused by a program \
+             started from this environment, which sets `PYTHON_DISABLE_REMOTE_DEBUG`"
+                .to_string()
+        }
+        (RemoteDebug::Available, None) => {
+            "attaching to an already running process is available: `bpd attach <pid>`".to_string()
+        }
+    }
 }
 
 fn report(capabilities: &Capabilities) {

@@ -41,6 +41,10 @@ mod replace;
 mod restarts;
 mod retainers;
 mod run;
+// attaching through PEP 768 is built on linux and macos only — see
+// `bpd_engine::attach`
+#[cfg(unix)]
+mod running;
 mod session;
 mod source;
 mod sources;
@@ -70,6 +74,31 @@ use pyo3::types::PyModule;
 ///
 /// set by `build.rs` from the interpreter `PYO3_PYTHON` selected
 const BUILT_FOR: &str = env!("BPD_AGENT_PYTHON");
+
+/// [`BUILT_FOR`], in the artifact's own bytes where a process that has not
+/// loaded it can read it
+///
+/// what `bpd attach` reads before it loads this into a running program, which
+/// it may not do on the say-so of a directory name: an extension built for
+/// another abi can crash the program in its init function, before
+/// `verify_interpreter` has run. `#[used]` keeps it through the linker's dead
+/// stripping, and the engine's `STAMP` is the same prefix
+#[used]
+static BUILT_FOR_STAMP: [u8; STAMP_LENGTH] = stamp();
+
+const STAMP_TEXT: &str = concat!("bpd-agent-built-for=", env!("BPD_AGENT_PYTHON"), "\0");
+const STAMP_LENGTH: usize = STAMP_TEXT.len();
+
+const fn stamp() -> [u8; STAMP_LENGTH] {
+    let text = STAMP_TEXT.as_bytes();
+    let mut stamp = [0_u8; STAMP_LENGTH];
+    let mut at = 0;
+    while at < STAMP_LENGTH {
+        stamp[at] = text[at];
+        at += 1;
+    }
+    stamp
+}
 
 /// the oldest interpreter `build.rs` will compile this against
 ///
@@ -308,6 +337,17 @@ mod bpd_agent {
         super::claim(python)
     }
 
+    /// open a session in this program, which is already running
+    ///
+    /// called by the script `bpd attach` has the interpreter run through PEP
+    /// 768, with the path of the file that hands over the session's endpoint
+    /// and token — see `bpd_engine::attach`
+    #[cfg(unix)]
+    #[pyfunction]
+    fn attach_running(python: Python<'_>, handoff: &str) -> PyResult<()> {
+        super::running::arrive(python, handoff)
+    }
+
     /// give the tool id back
     #[pyfunction]
     fn release(python: Python<'_>) -> PyResult<()> {
@@ -413,6 +453,11 @@ fn on_py_start<'py>(
     code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     // the one code object this event is armed *locally* on, and the one place
     // in the agent where deciding needs the frame — the question is which
     // django node is about to render, and the node is only reachable there.
@@ -492,6 +537,11 @@ fn on_line<'py>(
     code: &Bound<'py, PyAny>,
     line: u32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     // this line is being run by a condition or a log message of ours, not by
     // the program. it is not a hit, and it must not be disabled either — the
     // program will reach it for real later and has to be offered it then
@@ -653,6 +703,11 @@ fn on_instruction<'py>(
     code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     if !steps::armed_here() {
         return Ok(python.None().into_bound(python));
     }
@@ -910,6 +965,11 @@ fn on_py_return<'py>(
     _offset: i32,
     returned: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Returned)?;
     }
@@ -943,6 +1003,11 @@ fn on_py_resume<'py>(
     _code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
@@ -961,6 +1026,11 @@ fn on_py_throw<'py>(
     _offset: i32,
     _thrown: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
@@ -980,6 +1050,11 @@ fn on_py_unwind<'py>(
     _offset: i32,
     exception: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
     }
@@ -1046,6 +1121,11 @@ fn on_raise<'py>(
     offset: i32,
     exception: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    // a session being given back is not in any callback it can see: see
+    // [`events::Inside`]
+    let Some(_inside) = events::Inside::enter() else {
+        return Ok(python.None().into_bound(python));
+    };
     // a library raising is not the program raising. it is reported where it
     // first arrives in the program's own code, which is the `RAISE` cpython
     // raises again in that frame — so it is left unrecorded here, and that

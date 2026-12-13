@@ -96,6 +96,10 @@ impl Launcher for Engine {
             },
         })
     }
+
+    fn attach(&mut self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        Ok(Box::new(Attached(bpd_engine::attach::attach(pid)?)))
+    }
 }
 
 /// copy one of the program's streams to the server, a line at a time

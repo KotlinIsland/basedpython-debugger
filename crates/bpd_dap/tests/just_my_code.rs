@@ -89,6 +89,10 @@ struct Fake {
 }
 
 impl Launcher for Fake {
+    fn attach_to_process(&self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        Err(format!("this fake attaches to nothing, and was asked for pid {pid}").into())
+    }
+
     fn launch(
         &self,
         _configuration: &Configuration,

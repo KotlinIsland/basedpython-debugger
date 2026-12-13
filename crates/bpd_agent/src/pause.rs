@@ -111,6 +111,11 @@ fn arm() {
     }
 }
 
+/// forget a pause nothing has claimed yet — what a detach does
+pub(crate) fn cancel() {
+    PAUSING.store(false, Ordering::Relaxed);
+}
+
 /// put the instrumentation back, on the thread that claimed the pause
 pub(crate) fn disarm(python: Python<'_>) -> PyResult<()> {
     session::refresh_events(python)

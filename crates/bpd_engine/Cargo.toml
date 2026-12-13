@@ -28,6 +28,11 @@ thiserror = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
+# attaching reads and writes another process's memory: `task_for_pid` and the
+# `mach_vm_*` calls on macos, `process_vm_readv` and `process_vm_writev` on
+# linux. none of them has a safe binding
+libc = { workspace = true }
+
 [dev-dependencies]
 bpd_test = { workspace = true }
 

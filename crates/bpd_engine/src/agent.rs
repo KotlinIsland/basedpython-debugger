@@ -111,6 +111,13 @@ impl Staged {
     pub fn python_path(&self) -> &Path {
         &self.python_path
     }
+
+    /// the extension module itself, which an attach loads by path
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn module(&self) -> PathBuf {
+        self.python_path
+            .join(format!("{MODULE}{}", import_suffix()))
+    }
 }
 
 /// put the agent for this interpreter where it can import it, and say where
@@ -555,6 +562,84 @@ fn carried_in(roots: &[PathBuf]) -> Result<Carried> {
 /// selection asks for is the thing verification compares
 pub(crate) fn artifact_for(interpreter: &Capabilities) -> Result<PathBuf> {
     select(interpreter, &carried()?)
+}
+
+/// the agent built for `tag`, for a process bpd is attaching to
+///
+/// a launch can hand the development build to any interpreter, because the
+/// agent's own `verify_interpreter` refuses a mismatch at import and the
+/// process is one bpd started for the purpose. an attach cannot: the process is
+/// somebody's running program, and an extension module built for another abi
+/// can crash it in its init function before any check of its own runs. so here
+/// every candidate is held to the stamp it was built with — see [`STAMP`] — and
+/// one that names another interpreter is not loaded at all
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn artifact_for_tag(tag: InterpreterTag, version: &str) -> Result<PathBuf> {
+    let carried = carried()?;
+    let candidates = carried
+        .tagged
+        .get(&tag)
+        .into_iter()
+        .chain(&carried.development);
+    let mut disagreed = Vec::new();
+    for artifact in candidates {
+        let bytes = std::fs::read(artifact).map_err(failed(artifact))?;
+        match built_for(&bytes) {
+            Some(stamped) if stamped == tag.to_string() => return Ok(artifact.clone()),
+            stamped => disagreed.push(format!(
+                "`{}`, built for {}",
+                artifact.display(),
+                stamped.map_or_else(
+                    || "nothing it names".to_owned(),
+                    |stamped| format!("`{stamped}`")
+                )
+            )),
+        }
+    }
+
+    let carries = if carried.tagged.is_empty() {
+        format!("nothing tagged in {}", looked_in(&carried))
+    } else {
+        tags(&carried)
+    };
+    let disagreed = if disagreed.is_empty() {
+        String::new()
+    } else {
+        format!(" (and {})", disagreed.join(", "))
+    };
+    Err(Error::LocateAgent {
+        reason: format!(
+            "bpd carries no agent for python {version}, which needs the build \
+             tagged `{tag}`. it carries {carries}{disagreed}. the agent is a cpython \
+             extension and is not abi3, so one build loads into one release and \
+             one build configuration and no other, and bpd will not load another \
+             into a running program. build it for this interpreter:\n    \
+             PYO3_PYTHON=<python {tag}> cargo build -p bpd_agent"
+        ),
+    })
+}
+
+/// what an agent build says it was compiled for: the bytes after the first
+/// [`STAMP`], up to the terminator
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn built_for(bytes: &[u8]) -> Option<String> {
+    let at = bytes
+        .windows(STAMP.len())
+        .position(|window| window == STAMP)?
+        + STAMP.len();
+    let length = bytes[at..].iter().take(16).position(|byte| *byte == 0)?;
+    String::from_utf8(bytes[at..at + length].to_vec()).ok()
+}
+
+/// the marker `bpd_agent` puts before the tag it was built for, in its own
+/// bytes — `BUILT_FOR_STAMP` there, written the same way
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const STAMP: &[u8] = b"bpd-agent-built-for=";
+
+/// hold a directory to the agent cache's rules, making it if it is absent
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn trust_directory(directory: &Path) -> Result<()> {
+    trust(directory)
 }
 
 /// where an agent built for `tag` goes, under a directory `bpd` looks in

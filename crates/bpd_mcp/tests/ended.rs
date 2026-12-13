@@ -105,6 +105,10 @@ impl Session for NotOurs {
 struct Fake;
 
 impl Launcher for Fake {
+    fn attach(&mut self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        Err(format!("this fake attaches to nothing, and was asked for pid {pid}").into())
+    }
+
     fn launch(
         &mut self,
         _configuration: &Configuration,

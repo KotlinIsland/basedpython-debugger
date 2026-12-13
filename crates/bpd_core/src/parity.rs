@@ -302,11 +302,19 @@ pub enum Facet {
     /// it goes through the engine's `Interrupt` — and a capability all the same:
     /// a front end without it can only kill, and a program's cleanup never runs
     GracefulEnd,
+
+    /// debugging a python process that is **already running**, which bpd did
+    /// not start — PEP 768
+    ///
+    /// not on [`Request`] because there is no session to send one to until it
+    /// has happened: it is the other way a session begins, beside a launch. a
+    /// front end without it can only debug what it started
+    AttachToRunning,
 }
 
 impl Facet {
     /// every facet, for a test that has to cover all of them
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::HitCondition,
         Self::ValueBounds,
         Self::Session,
@@ -330,6 +338,7 @@ impl Facet {
         Self::Suspend,
         Self::ScopeSelection,
         Self::GracefulEnd,
+        Self::AttachToRunning,
     ];
 
     /// what to call this capability in a message about it
@@ -361,6 +370,7 @@ impl Facet {
             Self::Suspend => "what a breakpoint's hit holds",
             Self::ScopeSelection => "reading some of a scope's names, and objects only so far down",
             Self::GracefulEnd => "asking the program to end the way it can handle",
+            Self::AttachToRunning => "attaching to a python process that is already running",
             Self::ExceptionClassLibraries => {
                 "a class's exception rule ignoring library files on its own"
             }
@@ -834,6 +844,7 @@ pub fn surface() -> Vec<Request> {
             classes: Vec::new(),
         },
         Request::DebugChildren { on: true },
+        Request::Detach,
         Request::Run { deadline: None },
         Request::Wait { deadline: None },
         Request::Resume { which: Which::All },

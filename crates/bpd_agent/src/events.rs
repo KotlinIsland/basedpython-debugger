@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use pyo3::exceptions::PyRuntimeError;
@@ -298,6 +298,13 @@ pub(crate) fn install(
         )?;
     }
 
+    // a program bpd attached to again has them already. they are the same
+    // objects either way — functions of modules that are not replaced — so
+    // the callbacks above are all a second session needs
+    if HANDLES.get().is_some() {
+        return Ok(());
+    }
+
     let builtins = PyModule::import(python, "builtins")?;
     let handles = Handles {
         disable: monitoring.getattr("DISABLE")?.unbind(),
@@ -499,6 +506,59 @@ pub(crate) fn disarm(python: Python<'_>) -> PyResult<()> {
         .bind(python)
         .call1((DEBUGGER_TOOL_ID,))?;
     Ok(())
+}
+
+/// how many threads are inside one of the agent's monitoring callbacks
+static INSIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// a thread inside one of the agent's monitoring callbacks
+///
+/// what a detach waits out before it frees the tool id. a callback calls into
+/// `sys.monitoring` — a thread let go from a stop puts the instrumentation
+/// back on its way out, a first call arms the code it starts — and one that
+/// did so after the id was freed would have cpython raise `ValueError: tool 0
+/// is not in use` **into the program**, at the line it was running. measured:
+/// a thread held at a breakpoint when its editor disconnected did exactly that
+///
+/// the count goes up before the detach is looked at and the detach is said
+/// before the count is, both sequentially consistent, so of a thread arriving
+/// and a detach beginning at least one sees the other: either the detach
+/// waits for the thread, or the thread sees the detach and returns at once
+pub(crate) struct Inside(());
+
+impl Inside {
+    /// count this thread in, or `None` when a detach has begun and the
+    /// callback must return without doing anything
+    pub(crate) fn enter() -> Option<Self> {
+        INSIDE.fetch_add(1, Ordering::SeqCst);
+        let inside = Self(());
+        if detaching() {
+            return None;
+        }
+        Some(inside)
+    }
+
+    /// how many threads are inside a callback now
+    pub(crate) fn count() -> usize {
+        INSIDE.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        INSIDE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn detaching() -> bool {
+    crate::running::detaching()
+}
+
+/// there is no detach where there is no attaching to a running program
+#[cfg(not(unix))]
+const fn detaching() -> bool {
+    false
 }
 
 /// re-enable every location that returned `DISABLE`, process wide

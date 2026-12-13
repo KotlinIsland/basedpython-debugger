@@ -287,6 +287,28 @@ impl<'a> Server<'a> {
                 let args: Launch = parse(name, arguments)?;
                 self.launch(args)
             }
+            "attach" => {
+                let args: AttachArgs = parse(name, arguments)?;
+                self.attach_to(&args)
+            }
+            "detach" => {
+                let args: SessionOnly = parse(name, arguments)?;
+                match self.ask_in(args.session, Request::Detach)? {
+                    Response::Detached => {}
+                    other => unreachable!("a detach was answered with {other:?}"),
+                }
+                // the debuggee goes when its last session does, as it does for
+                // `terminate`
+                if self.session_ids().is_empty() {
+                    self.session = None;
+                }
+                Ok(serde_json::json!({
+                    "detached": true,
+                    "note": "the program was given back and is running: nothing \
+                             of bpd's is armed in it and the debugger tool id is \
+                             free, so it can be attached to again",
+                }))
+            }
             "set_breakpoints" => {
                 let args: SetBreakpoints = parse(name, arguments)?;
                 self.set_breakpoints(args)
@@ -851,6 +873,32 @@ impl<'a> Server<'a> {
         }
     }
 
+    fn attach_to(&mut self, args: &AttachArgs) -> Answered {
+        if self.session.is_some() {
+            return Err(
+                "this session already has a program. `terminate` or `detach` \
+                        it before attaching to another"
+                    .to_string(),
+            );
+        }
+        let session = self
+            .launcher
+            .attach(args.pid)
+            .map_err(|error| describe(error.as_ref()))?;
+        self.session = Some(session);
+        Ok(serde_json::json!({
+            "outcome": "attached",
+            "sessions": self.session_ids().iter().map(|id| id.get()).collect::<Vec<_>>(),
+            "note": "the program is **running** and nothing is held: it was \
+                     running before bpd arrived and goes on running. set \
+                     breakpoints on it now, or `pause` it. a breakpoint on a line \
+                     only a module body or a class body holds is refused, because \
+                     those ran before bpd attached. its output goes where it \
+                     went before, and is not in these answers: bpd did not start \
+                     it. `detach` gives it back",
+        }))
+    }
+
     fn set_breakpoints(&mut self, args: SetBreakpoints) -> Answered {
         let session = args.session;
         // the id is the position in the set, counting from one. there is nothing
@@ -1266,9 +1314,8 @@ impl<'a> Server<'a> {
 }
 
 /// what a tool that needs a program says when there is none
-const NO_PROGRAM: &str = "no program is running. `launch` one first — bpd has no \
-    attach yet, because attaching is PEP 768 and needs cpython 3.14, and bpd \
-    refuses rather than injecting by another route";
+const NO_PROGRAM: &str = "no program is running. `launch` one first, or `attach` \
+    to one that is already running";
 
 /// the answer to `initialize`
 fn initialize(params: &serde_json::Value) -> serde_json::Value {
@@ -1713,6 +1760,13 @@ struct Empty {}
 struct SessionOnly {
     #[serde(default)]
     session: Option<u64>,
+}
+
+/// the process to attach to
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachArgs {
+    pid: u32,
 }
 
 #[derive(serde::Deserialize)]
@@ -2255,6 +2309,10 @@ mod tests {
         ) -> Result<Started, crate::session::Failed> {
             panic!("nothing here launches a program, and one asked for {configuration:?}")
         }
+
+        fn attach(&mut self, pid: u32) -> Result<Box<dyn Session>, crate::session::Failed> {
+            panic!("nothing here attaches to a program, and one asked for pid {pid}")
+        }
     }
 
     #[test]
@@ -2452,6 +2510,8 @@ mod tests {
 
     parsed_by! {
         "launch" => Launch,
+        "attach" => AttachArgs,
+        "detach" => SessionOnly,
         "set_breakpoints" => SetBreakpoints,
         "set_exception_breakpoints" => ExceptionArgs,
         "debug_children" => DebugChildrenArgs,

@@ -231,6 +231,17 @@ pub enum Error {
         session: crate::session::SessionId,
     },
 
+    /// a detach was asked of a program bpd started rather than attached to
+    #[error(
+        "{session} is a program bpd started, and bpd detaches only from a \
+         program it attached to: one it started is ended with its session. \
+         end the session, or resume its threads and let it finish"
+    )]
+    NotAttached {
+        /// the session that was asked
+        session: crate::session::SessionId,
+    },
+
     /// a debug script was refused before any of it ran
     ///
     /// examined rather than attempted: a script that cannot be walked, or one

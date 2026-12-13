@@ -86,6 +86,8 @@ struct Recorder {
     details: Vec<bpd_core::Detail>,
     /// whether each launch said its program was a launcher
     launchers: Vec<bool>,
+    /// the pid each `attach` naming `processId` reached the launcher with
+    attached: Vec<u32>,
     /// whether each evaluation asked for statements
     statements: Vec<bool>,
     /// the call each step named, if it named one
@@ -111,12 +113,18 @@ type Asked = Arc<Mutex<Recorder>>;
 fn every_capability_of_the_core_is_reachable_through_a_dap_request() {
     let asked = Asked::default();
     let client = drive(&asked);
+    let attached = attach_to_running(&asked);
 
     // a refusal would mean the conversation never got as far as the request it
     // was written to exercise, and the coverage below would be measuring less
     // than it reads as
     let refused = client.refusals();
     assert!(refused.is_empty(), "the adapter refused: {refused:?}");
+    let refused = attached.refusals();
+    assert!(
+        refused.is_empty(),
+        "the adapter refused the attach: {refused:?}"
+    );
 
     let asked: BTreeSet<&str> = asked
         .lock()
@@ -196,10 +204,27 @@ fn whether_a_frame_can_be_restarted_is_on_every_frame_of_a_stack() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one conversation read for every facet it carries, each against \
+              what really arrived"
+)]
 fn every_capability_carried_inside_a_request_is_reached_or_says_why_not() {
     let asked = Asked::default();
     let client = drive(&asked);
+    let attached = attach_to_running(&asked);
+    let refused = attached.refusals();
+    assert!(
+        refused.is_empty(),
+        "the adapter refused the attach: {refused:?}"
+    );
     let recorded = asked.lock().expect("the recorder is not poisoned");
+    assert_eq!(
+        recorded.attached,
+        [ATTACHED_PID],
+        "`{}` never reached the launcher",
+        Facet::AttachToRunning.name()
+    );
 
     for facet in Facet::ALL {
         match reach_of_facet(facet) {
@@ -875,6 +900,153 @@ fn shown(said: Told, told: &Transcript) -> bool {
             .messages
             .iter()
             .any(|message| message.to_string().contains(&mark::WAITED_MS.to_string())),
+    }
+}
+
+/// the pid the attach conversation names
+const ATTACHED_PID: u32 = 4243;
+
+/// attach to a running program, and disconnect from it
+///
+/// a conversation of its own rather than a part of the one below, because one
+/// connection holds one program and the one below launched its own
+fn attach_to_running(asked: &Asked) -> Transcript {
+    converse(
+        asked,
+        &[
+            ("initialize", serde_json::json!({})),
+            ("attach", serde_json::json!({ "processId": ATTACHED_PID })),
+            ("configurationDone", serde_json::json!({})),
+            ("disconnect", serde_json::json!({})),
+        ],
+    )
+}
+
+/// send each request in turn, reading up to its answer, and hang up
+fn converse(asked: &Asked, conversation: &[(&str, serde_json::Value)]) -> Transcript {
+    let (to_adapter, mut client_writes) = std::io::pipe().expect("a pipe is available");
+    let (client_reads, from_adapter) = std::io::pipe().expect("a pipe is available");
+
+    let served = std::thread::spawn({
+        let asked = Arc::clone(asked);
+        move || {
+            bpd_dap::serve(
+                &Fake {
+                    asked,
+                    ending: Told::Exited,
+                },
+                Box::new(to_adapter),
+                Box::new(from_adapter),
+                &bpd_dap::Transport::Stdio,
+            )
+        }
+    });
+
+    let mut reader = Messages::new(client_reads);
+    let send = |writer: &mut std::io::PipeWriter, message: serde_json::Value| {
+        let body = message.to_string();
+        write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())
+            .expect("the adapter is reading");
+        writer.flush().expect("the adapter is reading");
+    };
+
+    for (seq, (command, arguments)) in (1_i64..).zip(conversation) {
+        send(
+            &mut client_writes,
+            serde_json::json!({
+                "seq": seq, "type": "request", "command": command, "arguments": arguments,
+            }),
+        );
+        reader.response_to(seq);
+    }
+    drop(client_writes);
+
+    served
+        .join()
+        .expect("the adapter did not panic")
+        .expect("the adapter served the whole conversation");
+
+    Transcript {
+        messages: reader.seen,
+    }
+}
+
+#[test]
+fn a_launch_naming_no_program_is_refused() {
+    let refused = converse(
+        &Asked::default(),
+        &[
+            ("initialize", serde_json::json!({})),
+            ("launch", serde_json::json!({ "args": [] })),
+        ],
+    )
+    .refusal_of("launch")
+    .expect("a launch with nothing to run is refused");
+    assert!(
+        refused.contains("names no `program`") && refused.contains("processId"),
+        "said {refused}"
+    );
+}
+
+#[test]
+fn an_attach_to_a_running_program_refuses_every_field_that_says_how_to_start_one() {
+    for field in [
+        "program",
+        "args",
+        "launcher",
+        "python",
+        "console",
+        "inheritStdin",
+        "noDebug",
+        "stopOnEntry",
+    ] {
+        let asked = Asked::default();
+        let refused = converse(
+            &asked,
+            &[
+                ("initialize", serde_json::json!({})),
+                (
+                    "attach",
+                    serde_json::json!({ "processId": ATTACHED_PID, field: false }),
+                ),
+            ],
+        )
+        .refusal_of("attach")
+        .unwrap_or_else(|| panic!("an attach naming `{field}` was not refused"));
+        assert!(
+            refused.contains(&format!("`{field}`")) && refused.contains("already running"),
+            "`{field}`: said {refused}"
+        );
+        assert!(
+            asked
+                .lock()
+                .expect("the recorder is not poisoned")
+                .attached
+                .is_empty(),
+            "an attach naming `{field}` reached the launcher before it was refused"
+        );
+    }
+}
+
+#[test]
+fn an_attach_naming_both_or_neither_of_its_two_targets_is_refused_naming_both() {
+    for arguments in [
+        serde_json::json!({}),
+        serde_json::json!({ "processId": ATTACHED_PID, "bpdSession": 2 }),
+    ] {
+        let refused = converse(
+            &Asked::default(),
+            &[
+                ("initialize", serde_json::json!({})),
+                ("attach", arguments.clone()),
+            ],
+        )
+        .refusal_of("attach")
+        .unwrap_or_else(|| panic!("an attach of {arguments} was not refused"));
+        assert!(
+            refused.contains("`processId`") && refused.contains("`bpdSession`"),
+            "{arguments}: said {refused}"
+        );
     }
 }
 
@@ -1719,6 +1891,31 @@ impl Fake {
 }
 
 impl Launcher for Fake {
+    /// the same session, as a program bpd attached to rather than launched
+    ///
+    /// what is under test is the route — that a `disconnect` of a session an
+    /// `attach` naming `processId` started reaches the session as a detach
+    /// rather than an end. that a real interpreter is really attached to and
+    /// given back is `crates/bpd/tests/dap.rs`
+    fn attach_to_process(&self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        self.asked
+            .lock()
+            .expect("the recorder is not poisoned")
+            .attached
+            .push(pid);
+        // running, with nothing held and nothing to come: a program bpd
+        // attached to goes on until it is given back
+        Ok(Box::new(FakeSession {
+            asked: Arc::clone(&self.asked),
+            held: Vec::new(),
+            remaining: Vec::new(),
+            over: vec![Told::StillRunning],
+            // the reports the launched session makes are about its own
+            // program — a fork joining among them — and this one has none
+            said: true,
+        }))
+    }
+
     fn launch(
         &self,
         configuration: &Configuration,
@@ -1941,6 +2138,7 @@ impl Session for FakeSession {
         }
 
         Ok(match request {
+            Request::Detach => Response::Detached,
             Request::SetBreakpoints { breakpoints } => Response::BreakpointsResolved {
                 resolved: breakpoints
                     .iter()

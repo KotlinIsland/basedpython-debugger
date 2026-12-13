@@ -64,6 +64,16 @@ struct Registry {
     /// [`Registered::Again`]. an address is a sound key for the reason it is in
     /// `retained`: every code object a walk reaches is held by a root
     walked: BTreeMap<FileId, BTreeSet<usize>>,
+
+    /// the files the agent took a census of when it attached to a program
+    /// already running — see [`take_census`]
+    ///
+    /// for one of these the census registered every function, generator and
+    /// frame of the file that existed then, and [`register`] has seen every
+    /// code object of it run since. so a code object of the file that none of
+    /// those reaches is one nothing in the program holds, and it is what lets
+    /// [`recompiled`] answer for a file whose module body ran before bpd did
+    census: BTreeSet<FileId>,
 }
 
 /// what registering a code object found
@@ -90,6 +100,7 @@ impl Registry {
             retained: BTreeSet::new(),
             whole: BTreeSet::new(),
             walked: BTreeMap::new(),
+            census: BTreeSet::new(),
         }
     }
 }
@@ -214,6 +225,10 @@ pub(crate) struct Unit {
     pub(crate) first_line: u32,
     /// every executable line, and the first instrumentable offset for each
     pub(crate) lines: BTreeMap<u32, u32>,
+    /// whether this is code the program holds, rather than code bpd compiled
+    /// from the file to see its whole structure — see [`recompiled`]. only a
+    /// live unit is ever armed
+    pub(crate) live: bool,
 }
 
 /// every code object compiled from the file with this identity
@@ -410,6 +425,204 @@ fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
             qualname,
             first_line,
             lines,
+            live: true,
         },
     ))
+}
+
+/// register the code of a program that was running before the agent arrived
+///
+/// `PY_START` sees code the first time it runs **after** the agent armed it,
+/// so everything the program already holds is found here instead: the code of
+/// every function, generator, coroutine and async generator, and of every
+/// frame on every thread's stack. functions rather than code objects, because
+/// the gil build's collector does not track code objects and the free-threaded
+/// one does — measured — and a census that saw different things on the two
+/// builds would bind breakpoints differently on them. every function is a
+/// collected object on both
+///
+/// and every file a loaded module came from, whether or not any of its code
+/// is still held: a module that defines no function has run all of its code by
+/// the time bpd arrives, and it was loaded all the same
+pub(crate) fn take_census(python: Python<'_>) -> PyResult<()> {
+    let types = PyModule::import(python, "types")?;
+    let function = types.getattr("FunctionType")?;
+    let held_by = [
+        (types.getattr("GeneratorType")?, "gi_code"),
+        (types.getattr("CoroutineType")?, "cr_code"),
+        (types.getattr("AsyncGeneratorType")?, "ag_code"),
+    ];
+
+    let mut found = Vec::new();
+    for object in PyModule::import(python, "gc")?
+        .call_method0("get_objects")?
+        .try_iter()?
+    {
+        let object = object?;
+        if object.is_exact_instance(&function) || object.is_instance(&function)? {
+            found.push(object.getattr("__code__")?);
+            continue;
+        }
+        for (kind, attribute) in &held_by {
+            if object.is_instance(kind)? {
+                found.push(object.getattr(*attribute)?);
+            }
+        }
+    }
+    for frame in crate::events::current_frames(python)?
+        .call_method0("values")?
+        .try_iter()?
+    {
+        let mut frame = frame?;
+        while !frame.is_none() {
+            found.push(frame.getattr("f_code")?);
+            frame = frame.getattr("f_back")?;
+        }
+    }
+
+    let mut files = BTreeSet::new();
+    for code in &found {
+        if let Registered::First(id) | Registered::Again(id) = register(code)? {
+            files.insert(id);
+        }
+        let filename: String = code.getattr("co_filename")?.extract()?;
+        if let Ok(id) = identity_of(&filename) {
+            files.insert(id);
+        }
+    }
+    let modules = PyModule::import(python, "sys")?.getattr("modules")?;
+    for module in modules.call_method0("values")?.try_iter()? {
+        let file = module?.getattr_opt("__file__")?;
+        if let Some(file) = file
+            && let Ok(file) = file.extract::<String>()
+            && let Ok(id) = identity_of(&file)
+        {
+            files.insert(id);
+        }
+    }
+
+    write().census.extend(files);
+    Ok(())
+}
+
+/// whether the census covered this file — see [`take_census`]
+pub(crate) fn in_census(wanted: &FileId) -> bool {
+    read().census.contains(wanted)
+}
+
+/// a whole view of a file the census covered, from the file itself
+#[derive(Debug)]
+pub(crate) enum Recompiled {
+    /// every code object the file compiles to now, with the live one in place
+    /// of each the program holds. one the program does not hold is a body that
+    /// ran before bpd arrived and will not run again
+    Whole(Vec<Unit>),
+    /// a live code object of the file is not one the file compiles to now
+    Changed {
+        /// its `co_qualname`
+        qualname: String,
+        /// its `co_firstlineno`
+        first_line: u32,
+    },
+    /// the file could not be read, or does not compile
+    Unreadable(String),
+}
+
+/// the file compiled the way the import system compiles it, and the live code
+/// held against it
+///
+/// `compile(source, filename, "exec", dont_inherit=True, optimize=-1)` is
+/// `SourceLoader.source_to_code`. the tree it gives is the file's whole
+/// structure **only if it is the structure the program is running**, which is
+/// asked of every live code object: each has to equal one in the tree. code
+/// equality is the bytecode, the constants, the names and the line table —
+/// measured equal between an imported, called and instrumented function and
+/// the same file compiled again, on 3.14, 3.14t and 3.15. one that equals
+/// nothing is code from another text of the file, and the file has changed
+/// since the program loaded it
+///
+/// the units handed in are the live ones [`units_for`] walked; what comes back
+/// is the tree's, each one the program holds replaced by every live code
+/// object equal to it — a module imported twice holds two
+pub(crate) fn recompiled(
+    python: Python<'_>,
+    wanted: &FileId,
+    live: Vec<Unit>,
+) -> PyResult<Recompiled> {
+    let filename = {
+        let registry = read();
+        registry
+            .by_id
+            .get(wanted)
+            .and_then(|filenames| filenames.iter().next().cloned())
+            .expect("a file the census covered was identified under a filename")
+    };
+    let source = match std::fs::read(&filename) {
+        Ok(source) => source,
+        Err(error) => {
+            return Ok(Recompiled::Unreadable(format!(
+                "reading it failed: {error}"
+            )));
+        }
+    };
+
+    let compile = PyModule::import(python, "builtins")?.getattr("compile")?;
+    let arguments = pyo3::types::PyDict::new(python);
+    arguments.set_item("dont_inherit", true)?;
+    arguments.set_item("optimize", -1)?;
+    let module = match compile.call(
+        (
+            pyo3::types::PyBytes::new(python, &source),
+            &filename,
+            "exec",
+        ),
+        Some(&arguments),
+    ) {
+        Ok(module) => module,
+        Err(error) => {
+            return Ok(Recompiled::Unreadable(format!(
+                "it does not compile now: {}",
+                error.value(python)
+            )));
+        }
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut compiled = Vec::new();
+    descend(
+        &module,
+        &module.get_type().into_any(),
+        &mut seen,
+        &mut compiled,
+    )?;
+
+    // compiled code object -> its place in `compiled`, looked up by equality
+    let places = pyo3::types::PyDict::new(python);
+    for (place, (_, unit)) in compiled.iter().enumerate() {
+        places.set_item(unit.code.bind(python), place)?;
+    }
+
+    let mut held: Vec<Vec<Unit>> = (0..compiled.len()).map(|_| Vec::new()).collect();
+    for unit in live {
+        let Some(place) = places.get_item(unit.code.bind(python))? else {
+            return Ok(Recompiled::Changed {
+                qualname: unit.qualname,
+                first_line: unit.first_line,
+            });
+        };
+        held[place.extract::<usize>()?].push(unit);
+    }
+
+    let mut units = Vec::with_capacity(compiled.len());
+    for ((_, unit), live) in compiled.into_iter().zip(held) {
+        if live.is_empty() {
+            units.push(Unit {
+                live: false,
+                ..unit
+            });
+        } else {
+            units.extend(live);
+        }
+    }
+    Ok(Recompiled::Whole(units))
 }
