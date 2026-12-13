@@ -298,6 +298,7 @@ user could see accepted and never get
 | `variables`        | see below | how much of a value to read                             |
 | `threadSettleMs`   | `50`      | how far apart the two samples a thread census compares  |
 | `exceptionClasses` | none      | a rule per exception class, beside the filters — below  |
+| `catchpoints`      | none      | the catchpoints, armed at the program's entry — below   |
 | `suspendPolicies`  | none      | what each breakpoint's hit holds, by location — below   |
 
 `bpd` holds **every** program before its first statement — that is how a
@@ -1431,7 +1432,10 @@ answered one entry per catchpoint, each the core's resolution with a
 `verified`, a `message` and — when it is refused — a `reason` of `pending` or
 `failed`, the words a DAP `Breakpoint` uses. before there is a program each is
 `pending` and the set is held, then sent when the program starts, as exception
-filters are; one the program refuses is said on the console. a catch stops with
+filters are; one the program refuses is said on the console. the launch
+configuration takes the same set as `catchpoints`, for an IDE that cannot get a
+request of its own in before `configurationDone` — see
+[catchpoints](catchpoints.md#over-dap-in-the-launch). a catch stops with
 `reason: "catchpoint"` and no `hitBreakpointIds`, because a catchpoint's id is
 not a breakpoint's — and a catchpoint whose condition raised with `exception`,
 which `exceptionInfo` answers. one whose `suspend` is `all` holds the program as

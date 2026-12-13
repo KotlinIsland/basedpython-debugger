@@ -265,6 +265,33 @@ freshly compiled twin. then
 a file the census did not find is one the program had not imported, and is
 treated as in a launch: the breakpoint waits, and binds when it is
 
+## a basedpython program
+
+a launch finds the build's source map in the directory the program runs out
+of, because bpd is the one starting it. a program bpd attached to was started by
+somebody else, so the map bpd reads is **the one the program runs with**: both
+of `by`'s runners, the staged one and the one that runs a program in place,
+import `_by_sourcemap` before the program's first line and keep it in
+`sys.modules`. the agent reports where that module was imported from, read off
+its `__dict__` as the census reads a module's file, and nothing more. the
+engine decides the rest, as it does for a launch
+
+- no `_by_sourcemap` module: the program is not a basedpython build, and a `.by`
+    breakpoint is refused as it is in a launched program that has no map
+- a `_by_sourcemap.py` with an absolute path: the map is loaded from its
+    directory and checked as a launch's is — every pair's digests against the
+    files on disk — and a `.by` breakpoint binds where the runner compiled the
+    module as its `.by`
+- a map that does not check out, a module with no `__file__` or one that is not
+    a `str`, a file that is not `_by_sourcemap.py`, or a relative path — whose
+    directory depends on where the program was when it imported it — refuses the
+    attach, naming what is wrong, and the program is given back as it was. bpd
+    does not debug a basedpython program without its map, because every `.by`
+    location would then be refused or wrong and nothing would say why
+
+measured, before: an attached `by run` program had every `.by` breakpoint
+refused as a program with no map
+
 ## threads, and free-threaded builds
 
 every thread the program has is a thread of the session from the start: the
@@ -440,6 +467,7 @@ request is taken back where it can be and said where it cannot
 | another debugger wrote over bpd's request       | pid … took a request to run another debugger's script, not bpd's …                               |
 | the program forbids debugger scripts            | pid …'s interpreter took bpd's request and did not run bpd's script within 5s … audit hook …     |
 | the agent refused, in the program               | bpd's agent could not start in pid …: … — a tool id held, a session open, an audit hook refused  |
+| a basedpython build whose map cannot be used    | pid … runs a basedpython build, and bpd cannot use its source map: … the program was given back  |
 | the agent connected and said nothing            | pid …'s agent connected to bpd and said neither that it was attached nor why not within 30s      |
 | the script started and said nothing             | pid … started bpd's attach script and neither connected nor said why within 30s                  |
 | it ended while bpd was attaching                | pid … ended while bpd was attaching to it                                                        |
@@ -457,7 +485,9 @@ an attach ended by ctrl-c while its request waits, which takes it back; a
 second attach while one waits; a program whose audit hook forbids debugger
 scripts; a `KeyboardInterrupt` raised in the script; a program with
 subinterpreters made after its main one; an interpreter under a name that is
-not python's; on linux an interpreter whose executable was deleted.
+not python's; on linux an interpreter whose executable was deleted; a basedpython program
+whose map no longer matches its files, which is refused and given back and then
+attaches once it matches again.
 `crates/bpd/tests/mcp.rs` attaches over MCP: a breakpoint in a function
 imported before bpd arrived binds and fires, a module body's line is refused, a
 value is read and evaluated, the program runs on, is detached and attached to
@@ -470,7 +500,9 @@ after the attach; a program whose lazy objects and lazy modules the census must
 not evaluate; a module loaded from a `.pyc` written without columns, and the
 same with the file edited since; a django template parsed before the attach. `crates/bpd/tests/dap.rs` attaches with
 `processId`, stops, reads a stack with no frame of bpd's in it, and disconnects
-with the thread held — the test that found the tool id freed under a callback.
+with the thread held — the test that found the tool id freed under a callback —
+and attaches to a `by run` program, where a `.by` breakpoint binds and stops on
+its line in the `.by`.
 on a run whose agent is for 3.13 each of them proves the refusal instead
 
 ## what is not built

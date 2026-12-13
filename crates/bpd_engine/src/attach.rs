@@ -393,6 +393,28 @@ pub enum Refused {
         error: String,
     },
 
+    /// the program runs a basedpython build, and the map it runs with is not
+    /// one bpd can use
+    ///
+    /// refused rather than debugged without it, as a launch out of a build with
+    /// a map it cannot trust is: every `.by` location would be refused or
+    /// wrong, and nothing would say why
+    #[error(
+        "pid {pid} runs a basedpython build, and bpd cannot use its source map: {why}. {}",
+        given_back.as_ref().map_or_else(
+            || "the program was given back as it was".to_owned(),
+            |failed| format!("giving the program back failed too: {failed}"),
+        )
+    )]
+    Unmapped {
+        /// the target
+        pid: u32,
+        /// what is wrong with the map, and every cause under it
+        why: String,
+        /// what went wrong giving the program back, if anything did
+        given_back: Option<String>,
+    },
+
     /// the script ran and the agent refused, or failed to start
     #[error("bpd's agent could not start in pid {pid}: {reason}")]
     InTarget {
@@ -664,10 +686,80 @@ pub fn attach_with(pid: u32, cache: &Path) -> Result<Debuggee> {
         directory: files.directory.path().to_path_buf(),
     });
     target.request(&handle, &files.script)?;
-    let session = files.answered(pid, &handle, &target, &listener);
+    let answered = files.answered(pid, &handle, &target, &listener);
     drop(outstanding);
+    let (session, loaded) = answered?;
 
-    Ok(crate::launch::attached_to(listener, session?))
+    let mut debuggee = crate::launch::attached_to(listener, session);
+    match mapped(&loaded) {
+        Ok(None) => {}
+        Ok(Some(map)) => debuggee.map_sources(map)?,
+        Err(why) => {
+            // nothing the person set can have fired yet: nothing is set. so
+            // what the program says between the agent arriving and leaving is
+            // a spawn or a fork at most, of a session that is not going to be
+            let mut aside = crate::launch::Aside::new();
+            let given_back = debuggee
+                .detach(&mut aside)
+                .err()
+                .map(|error| error.to_string());
+            return Err(Refused::Unmapped {
+                pid,
+                why,
+                given_back,
+            }
+            .into());
+        }
+    }
+    Ok(debuggee)
+}
+
+/// the map an attached program runs with, loaded and checked as a launch's is
+///
+/// the agent reports where the module came from, and nothing more. the file it
+/// names has to be a map by name, in the directory a launch would have found it
+/// in, and absolute: a relative one was imported against a working directory
+/// the program may since have left
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn mapped(
+    loaded: &bpd_core::source_map::LoadedMap,
+) -> std::result::Result<Option<bpd_core::SourceMap>, String> {
+    use bpd_core::source_map::{LoadedMap, MAP_FILENAME, MAP_MODULE};
+
+    let file = match loaded {
+        LoadedMap::Nothing => return Ok(None),
+        LoadedMap::Unplaced { why } => return Err(why.clone()),
+        LoadedMap::From(file) => file,
+    };
+    if !file.is_absolute() {
+        return Err(format!(
+            "its `{MAP_MODULE}` module was imported from `{}`, a relative path, and the \
+             directory it is relative to is not known",
+            file.display()
+        ));
+    }
+    let directory = file
+        .parent()
+        .filter(|_| file.file_name() == Some(std::ffi::OsStr::new(MAP_FILENAME)))
+        .ok_or_else(|| {
+            format!(
+                "its `{MAP_MODULE}` module was imported from `{}`, which is not a \
+                 `{MAP_FILENAME}` that `by run` wrote",
+                file.display()
+            )
+        })?;
+    bpd_core::SourceMap::load(directory)
+        .map(Some)
+        .map_err(|error| {
+            let mut said = error.to_string();
+            let mut cause = std::error::Error::source(&error);
+            while let Some(under) = cause {
+                said.push_str(": ");
+                said.push_str(&under.to_string());
+                cause = under.source();
+            }
+            said
+        })
 }
 
 /// a request bpd has written into a program and whose attach has not ended
@@ -1144,7 +1236,7 @@ impl Files {
         handle: &Handle,
         target: &Target,
         listener: &Listener,
-    ) -> Result<crate::Session> {
+    ) -> Result<(crate::Session, bpd_core::source_map::LoadedMap)> {
         let reached_by = Instant::now() + REACHED_WITHIN;
         let mut taken = false;
         let mut answered_by = reached_by + ANSWERED_WITHIN;
@@ -1216,14 +1308,14 @@ impl Files {
             .into());
         }
         match session.next_event()? {
-            Some(FromAgent::AttachedRunning) => {
+            Some(FromAgent::AttachedRunning { map }) => {
                 // the agent deleted the handoff before it connected and the
                 // interpreter has read the script, so nothing here is needed
                 // any more — and the directory going is checked rather than
                 // assumed, because what it held was a way into the program
                 let directory = self.directory.path().to_path_buf();
                 self.directory.close().map_err(failed(&directory))?;
-                Ok(session)
+                Ok((session, map))
             }
             Some(FromAgent::Refused { reason }) => Err(Refused::InTarget {
                 pid,

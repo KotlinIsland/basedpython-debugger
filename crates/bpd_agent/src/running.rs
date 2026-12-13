@@ -21,10 +21,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bpd_core::source_map::{LoadedMap, MAP_MODULE};
 use bpd_protocol::handoff::Handoff;
 use bpd_protocol::message::FromAgent;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
 
 use crate::{attach, events, session, stops};
 
@@ -119,8 +121,41 @@ fn open(python: Python<'_>, handoff: &Handoff) -> PyResult<()> {
     crate::spawns::install(python)?;
     crate::forks::install(python)?;
     crate::code::take_census(python)?;
-    attach::send(&FromAgent::AttachedRunning);
+    let map = loaded_map(python)?;
+    attach::send(&FromAgent::AttachedRunning { map });
     Ok(())
+}
+
+/// where the program's basedpython map was imported from, if it has one — see
+/// [`LoadedMap`]
+///
+/// read out of the module's `__dict__` rather than through `getattr`, which a
+/// module's `__getattr__` answers with code of the program's
+fn loaded_map(python: Python<'_>) -> PyResult<LoadedMap> {
+    let modules = PyModule::import(python, "sys")?
+        .getattr("modules")?
+        .cast_into::<PyDict>()?;
+    let Some(module) = modules.get_item(MAP_MODULE)? else {
+        return Ok(LoadedMap::Nothing);
+    };
+    let Ok(module) = module.cast_into::<PyModule>() else {
+        return Ok(LoadedMap::Unplaced {
+            why: format!("`sys.modules[\"{MAP_MODULE}\"]` is not a module"),
+        });
+    };
+    let Some(file) = module.dict().get_item("__file__")? else {
+        return Ok(LoadedMap::Unplaced {
+            why: format!("the `{MAP_MODULE}` module has no `__file__`"),
+        });
+    };
+    if !file.is_exact_instance_of::<PyString>() {
+        return Ok(LoadedMap::Unplaced {
+            why: format!("the `{MAP_MODULE}` module's `__file__` is not a `str`"),
+        });
+    }
+    // a `PathBuf` rather than a `String`, so a file name that is not utf-8 is
+    // the file it names. the conversion is `os.fsencode`'s, done in c
+    Ok(LoadedMap::From(file.extract::<std::path::PathBuf>()?))
 }
 
 /// give the program back, on a thread of the agent's own

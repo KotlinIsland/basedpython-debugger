@@ -203,6 +203,20 @@ pub struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exception_classes: Option<Vec<bpd_core::ExceptionClass>>,
 
+    /// the catchpoints, armed before the program runs a line
+    ///
+    /// the same set `bpd/setCatchpoints` replaces later, and the same one MCP's
+    /// `set_catchpoints` takes. here as well as there for the reason
+    /// `exceptionClasses` is: an IDE's DAP layer owns the configuration
+    /// sequence and sends `configurationDone` without waiting for a request of
+    /// a plugin's own, so a set sent after the launch can arrive after an
+    /// `import` or an `open` in the program's first lines. each one the program
+    /// refuses is said on the console, as one `bpd/setCatchpoints` held before
+    /// there was a program is — see
+    /// [catchpoints](../../../docs/development/catchpoints.md#over-dap-in-the-launch)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchpoints: Option<Vec<bpd_core::Catchpoint>>,
+
     /// what a breakpoint's hit holds, by the location of the breakpoint
     ///
     /// `PyCharm`'s suspend policy. DAP's `SourceBreakpoint` has no field for

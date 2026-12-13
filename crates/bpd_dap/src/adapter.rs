@@ -1277,6 +1277,12 @@ impl Adapter {
             self.exceptions.classes.clone_from(classes);
             self.exceptions.held = true;
         }
+        // the same rule as the rules: the set until a `bpd/setCatchpoints`
+        // replaces it, and a launch naming none leaves one asked for earlier
+        // alone. held, because there is no program to check a name against yet
+        if let Some(catchpoints) = &configuration.catchpoints {
+            self.catchpoints = (catchpoints.clone(), true);
+        }
         self.breakpoints.default = if configuration.stop_the_world {
             Suspend::All
         } else {
@@ -4654,6 +4660,7 @@ impl Adapter {
             // moved, which no request said
             let mut configuration = self.configuration().clone();
             configuration.exception_classes = Some(self.exceptions.classes.clone());
+            configuration.catchpoints = Some(self.catchpoints.0.clone());
             configuration.suspend_policies = Some(
                 self.breakpoints
                     .policies

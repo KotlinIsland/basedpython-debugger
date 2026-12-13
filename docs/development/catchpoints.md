@@ -71,6 +71,32 @@ is an interpreter to check a name against. one the program then refuses is said
 on the console, because DAP has no event to correct anything that is not a
 source breakpoint
 
+### over DAP, in the launch
+
+the `launch` configuration takes the same list as `catchpoints`, armed at the
+program's entry before it runs a line. it is there as well as in
+`bpd/setCatchpoints` for the reason `exceptionClasses` is: an IDE's DAP layer
+owns the configuration sequence and sends `configurationDone` without waiting
+for a plugin's own request, so a set sent after the launch can arrive after an
+`import` or an `open` in the program's first lines
+
+```json
+{
+  "command": "launch",
+  "arguments": {
+    "program": "app.py",
+    "catchpoints": [{ "id": 1, "event": "open" }]
+  }
+}
+```
+
+it is the set until a `bpd/setCatchpoints` replaces it, and a launch that names
+none leaves a set sent before it alone. there is no answer per catchpoint to a
+`launch`, so one the program refuses is said on the console, as one held before
+there was a program is. a `bpd/setCatchpoints` of the same set once the program
+runs answers each one, and starts each one's count of hits again. a child the
+program starts is debugged with the set as it stands when the child arrives
+
 ## a name is checked, because nothing else checks it
 
 cpython has no registry of audit events. an event is a string literal at the

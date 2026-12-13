@@ -594,6 +594,86 @@ fn a_failure_after_the_agent_connected_is_answered_with_its_cause_and_leaves_not
     );
 }
 
+/// a basedpython program, looping in its module until it is told to stop
+#[cfg(unix)]
+const LOOPING_BY: &str = r#"import os
+import time
+
+print("ready", flush=True)
+n: int = 0
+while not os.path.exists("go"):
+    n += 1
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// what `by` transpiled [`LOOPING_BY`] to, one line for each of its lines
+#[cfg(unix)]
+const LOOPING_BY_GENERATED: &str = r#"import os
+import time
+
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n += 1
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// the map an attached program runs with is checked as a launch's is, and one
+/// that no longer describes the files beside it refuses the attach rather than
+/// debugging a `.by` program with no map
+#[cfg(unix)]
+#[test]
+fn a_by_program_whose_map_no_longer_matches_its_files_is_refused_and_given_back() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let lines: Vec<Option<u32>> = (0..u32::try_from(LOOPING_BY_GENERATED.lines().count())
+        .expect("the fixture is a few lines"))
+        .map(Some)
+        .collect();
+    let build = bpd_test::basedpython::Build::pair(LOOPING_BY, LOOPING_BY_GENERATED, &lines);
+    let mut target = Target::start_program(
+        &interpreter.executable,
+        &build.root(),
+        &build.runner(),
+        &build.arguments(),
+    );
+
+    // the program is running what it ran; the file on disk is no longer it,
+    // so the digest the map holds for it is no longer true
+    std::fs::write(
+        &build.generated,
+        format!("{LOOPING_BY_GENERATED}# edited\n"),
+    )
+    .expect("the generated python can be written");
+    let stderr = refused(&bpd, target.pid());
+    assert!(
+        stderr.contains("runs a basedpython build, and bpd cannot use its source map")
+            && stderr.contains(&build.generated.display().to_string())
+            && stderr.contains("the program was given back as it was"),
+        "the refusal names the map's fault and says the program was given back: {stderr}"
+    );
+    assert!(target.running(), "the refusal ended the program");
+
+    // given back means the tool id too: the same program attaches once its
+    // map is true again
+    std::fs::write(&build.generated, LOOPING_BY_GENERATED)
+        .expect("the generated python can be written");
+    let output = attach(&bpd, target.pid());
+    let (stdout, stderr) = said(&output);
+    assert!(
+        output.status.success() && stdout.contains("detached, and pid"),
+        "the attach after it is not refused: {stdout}{stderr}"
+    );
+
+    go(&build.root());
+    target.until("done", Duration::from_mins(1));
+    assert!(target.ended().success());
+}
+
 /// a program whose main thread is inside a long C call when bpd arrives, so the
 /// request waits, and which says afterwards what bpd left in it
 #[cfg(unix)]

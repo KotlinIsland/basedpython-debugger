@@ -203,6 +203,22 @@ impl Target {
         Self::start_with(interpreter, directory, script, beside, false, |_| {})
     }
 
+    /// run the program at `program` with `arguments`, in `directory`, and wait
+    /// for it to print `ready`: a program already on disk, such as the runner
+    /// of a basedpython build
+    ///
+    /// # panics
+    ///
+    /// as [`Self::start`]
+    pub fn start_program(
+        interpreter: &Path,
+        directory: &Path,
+        program: &Path,
+        arguments: &[std::ffi::OsString],
+    ) -> Self {
+        Self::run(interpreter, directory, program, arguments, true, |_| {})
+    }
+
     fn start_with(
         interpreter: &Path,
         directory: &Path,
@@ -220,7 +236,17 @@ impl Target {
         let path = directory.join("target.py");
         std::fs::write(&path, script)
             .unwrap_or_else(|error| panic!("`{}` could not be written: {error}", path.display()));
+        Self::run(interpreter, directory, &path, &[], opt_in, configure)
+    }
 
+    fn run(
+        interpreter: &Path,
+        directory: &Path,
+        path: &Path,
+        arguments: &[std::ffi::OsString],
+        opt_in: bool,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let mut command = Command::new(interpreter);
         if opt_in {
             let site = directory.join("opt-in");
@@ -234,7 +260,8 @@ impl Target {
         // before the script, so that what it adds may be interpreter options
         configure(&mut command);
         command
-            .arg(&path)
+            .arg(path)
+            .args(arguments)
             .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

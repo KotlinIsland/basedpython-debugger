@@ -116,6 +116,7 @@ over_each_transport!(
     a_module_namespace_spends_nothing_on_what_was_not_opened,
     a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote,
     a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed,
+    a_catchpoint_the_launch_carries_is_armed_before_the_program_runs_a_line,
 );
 
 /// the scenarios about a signal: a `SIGTERM` is a unix thing, and so is the
@@ -236,6 +237,115 @@ fn an_editor_attaches_to_a_running_program_stops_in_it_and_disconnecting_gives_i
     }
 
     std::fs::write(directory.path().join("go"), "").expect("the marker can be written");
+    target.until("done", PATIENCE);
+    let status = target.ended();
+    assert!(
+        status.success(),
+        "the program bpd gave back exited with {status}"
+    );
+}
+
+/// a basedpython program `by run` started, running before anything attached
+#[cfg(unix)]
+const RUNNING_BY: &str = r#"import os
+import time
+
+
+def step(n: int) -> int:
+    doubled = n * 2
+    return doubled // 2 + 1
+
+
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n = step(n)
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// what `by` transpiled [`RUNNING_BY`] to, one line for each of its lines
+#[cfg(unix)]
+const RUNNING_BY_GENERATED: &str = r#"import os
+import time
+
+
+def step(n):
+    doubled = n * 2
+    return doubled // 2 + 1
+
+
+print("ready", flush=True)
+n = 0
+while not os.path.exists("go"):
+    n = step(n)
+    time.sleep(0.005)
+print("done", flush=True)
+"#;
+
+/// a launch finds the map in the build the program runs out of. a program bpd
+/// attached to was started by somebody else, and the map it runs with is the
+/// one its runner loaded: without it, every `.by` breakpoint was refused as
+/// having no map
+#[cfg(unix)]
+#[test]
+fn an_editor_attached_to_a_by_program_sets_a_by_breakpoint_and_stops_on_its_line() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let lines: Vec<Option<u32>> = (0..u32::try_from(RUNNING_BY_GENERATED.lines().count())
+        .expect("the fixture is a few lines"))
+        .map(Some)
+        .collect();
+    let build = Build::pair(RUNNING_BY, RUNNING_BY_GENERATED, &lines);
+    let mut target = bpd_test::attach::Target::start_program(
+        &interpreter.executable,
+        &build.root(),
+        &build.runner(),
+        &build.arguments(),
+    );
+
+    let mut client = Client::spawned_from(&bpd);
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    let attached = client.request("attach", &serde_json::json!({ "processId": target.pid() }));
+    assert_eq!(attached["success"], true, "{attached}");
+    client.event("initialized");
+
+    let line = line_of(RUNNING_BY, "doubled = n * 2");
+    let set = client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": build.source },
+            "breakpoints": [ { "line": line } ],
+        }),
+    );
+    assert_eq!(
+        set["body"]["breakpoints"][0]["verified"], true,
+        "the `.by` breakpoint did not bind in a program that runs its build: {set}"
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+    let thread = stopped["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    let top = &stack["body"]["stackFrames"][0];
+    assert_eq!(top["name"], "step", "{stack}");
+    assert_eq!(top["line"], line, "{stack}");
+    assert_eq!(
+        top["source"]["path"],
+        build.source.display().to_string(),
+        "a stop in the build is reported in the file the person wrote: {stack}"
+    );
+
+    let disconnected = client.request("disconnect", &serde_json::json!({}));
+    assert_eq!(disconnected["success"], true, "{disconnected}");
+    client.event("terminated");
+    client.finish();
+    assert!(target.running(), "the disconnect ended the program");
+
+    std::fs::write(build.root().join("go"), "").expect("the marker can be written");
     target.until("done", PATIENCE);
     let status = target.ended();
     assert!(
@@ -1765,6 +1875,63 @@ fn a_catchpoint_set_before_the_launch_is_checked_when_the_program_starts_and_hol
             .contains("catchpoint 2 was set before the program started")
             && client.output().contains("socket.connect"),
         "the refusal of a catchpoint answered `pending` has to be said: {}",
+        client.output()
+    );
+
+    let thread = stopped["body"]["threadId"].clone();
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
+    assert!(fixture.directory().join("made").exists());
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+fn a_catchpoint_the_launch_carries_is_armed_before_the_program_runs_a_line(transport: Transport) {
+    // an IDE's DAP layer owns the configuration sequence and sends
+    // `configurationDone` without waiting for a request of the plugin's own,
+    // so a `bpd/setCatchpoints` sent after the launch can arrive after the
+    // program's first lines ran. the launch carries the set for that reason,
+    // as it carries `exceptionClasses`: armed at the program's entry, with a
+    // refusal said on the console because nothing else reaches the person
+    let source = "import pathlib\n\
+                  target = pathlib.Path(__file__).with_name('made')\n\
+                  handle = open(target, 'w')\n\
+                  handle.close()\n";
+    let fixture = Fixture::new("opens", source);
+    let mut client = Client::start(transport);
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    let launched = client.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(),
+            "python": interpreter(),
+            "catchpoints": [
+                { "id": 1, "event": "open", "condition": "str(args[0]).endswith('made')" },
+                { "id": 2, "event": "socket.conect" },
+            ],
+        }),
+    );
+    assert_eq!(launched["success"], true, "{launched}");
+    client.event("initialized");
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    assert_eq!(stopped["body"]["reason"], "catchpoint", "{stopped}");
+    let said = stopped["body"]["description"]
+        .as_str()
+        .expect("a stop is described");
+    assert!(said.contains("`open(") && said.contains("made"), "{said}");
+    assert!(
+        !fixture.directory().join("made").exists(),
+        "the file existed while the program was held at the event that opens it"
+    );
+    assert!(
+        client
+            .output()
+            .contains("catchpoint 2 was set before the program started")
+            && client.output().contains("socket.connect"),
+        "a catchpoint the launch carried and the program refused has to be said: {}",
         client.output()
     );
 
@@ -5720,8 +5887,8 @@ fn debugging_a_forked_child_is_refused_on_a_transport_a_second_session_cannot_re
 
 /// set what a child should take from its parent as it is now rather than as
 /// it was launched: a breakpoint on the blank line `blank`, which bpd moves to
-/// the next line and the policy follows it there, and a rule per class. the
-/// rules are what this answers with
+/// the next line and the policy follows it there, a rule per class, and a
+/// catchpoint. the rules are what this answers with
 #[cfg(unix)]
 fn changed_since_the_launch(client: &mut Client, program: &str, blank: u32) -> serde_json::Value {
     client.request(
@@ -5738,13 +5905,18 @@ fn changed_since_the_launch(client: &mut Client, program: &str, blank: u32) -> s
         "bpd/setExceptionClasses",
         &serde_json::json!({ "classes": rules }),
     );
+    client.request(
+        "bpd/setCatchpoints",
+        &serde_json::json!({ "catchpoints": [ { "id": 7, "event": "socket.connect" } ] }),
+    );
     rules
 }
 
-/// the exception rules and suspend policies a child's configuration carries
-/// are the ones the parent holds now rather than the ones it was launched with:
-/// the rules a request set since, and the policy carried to the line its
-/// breakpoint moved to, which no request named
+/// the exception rules, catchpoints and suspend policies a child's
+/// configuration carries are the ones the parent holds now rather than the
+/// ones it was launched with: the rules and catchpoints a request set since,
+/// and the policy carried to the line its breakpoint moved to, which no
+/// request named
 #[cfg(unix)]
 fn holds_what_its_parent_holds_now(
     configuration: &serde_json::Value,
@@ -5753,6 +5925,15 @@ fn holds_what_its_parent_holds_now(
     rules: &serde_json::Value,
 ) {
     assert_eq!(configuration["exceptionClasses"], *rules, "{configuration}");
+    let catchpoints: Vec<bpd_core::Catchpoint> =
+        serde_json::from_value(configuration["catchpoints"].clone()).unwrap_or_else(|error| {
+            panic!("the catchpoints are carried: {error}: {configuration}")
+        });
+    assert_eq!(
+        catchpoints,
+        [bpd_core::Catchpoint::on(7, "socket.connect")],
+        "the set the parent holds now, which a request set after the launch: {configuration}"
+    );
     let policies: Vec<(String, u64, String)> = configuration["suspendPolicies"]
         .as_array()
         .unwrap_or_else(|| panic!("the configuration carries the policies: {configuration}"))

@@ -51,7 +51,7 @@ use crate::{Error, Interrupt, Listener, Result, Session, agent, mapping};
 /// the debuggee's queue. a program that starts a child while a script is
 /// running has started a child, and a report that went missing because of when
 /// it arrived would be the debugger losing a fact about the program
-struct Aside {
+pub(crate) struct Aside {
     /// the children seen while the request was in flight
     spawned: Vec<Spawn>,
     /// the blind spots announced while it was
@@ -67,7 +67,7 @@ struct Aside {
 }
 
 impl Aside {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             spawned: Vec::new(),
             blind: Vec::new(),
@@ -868,7 +868,7 @@ impl Debuggee {
     /// the agent is sent the tables and never the decision. it is handed a map
     /// that was already checked and applies it, because a debuggee vouching for
     /// the instrument that measures it is not evidence
-    fn map_sources(&mut self, map: bpd_core::SourceMap) -> Result<()> {
+    pub(crate) fn map_sources(&mut self, map: bpd_core::SourceMap) -> Result<()> {
         let armed: usize = self
             .attached
             .iter()

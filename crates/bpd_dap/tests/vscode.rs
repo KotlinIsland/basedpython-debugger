@@ -189,6 +189,7 @@ fn every_contributed_attribute_declares_the_type_and_the_default_the_adapter_use
             "threadSettleMs" => whole(schema, adapter.thread_settle_ms),
             "suspendPolicies" => suspend_policies(schema),
             "exceptionClasses" => exception_classes(schema),
+            "catchpoints" => catchpoints(schema),
             "variables" => {
                 assert_eq!(schema["type"], "object");
                 assert!(
@@ -254,6 +255,78 @@ fn exception_classes(schema: &serde_json::Value) {
         .map(|field| field.as_str().expect("a field name").to_string())
         .collect();
     assert_eq!(required, fields_of::<bpd_core::ExceptionClass>());
+}
+
+/// a list of catchpoints, each exactly the fields the core reads of one, with
+/// the words of a hit condition and a suspend the core's own
+fn catchpoints(schema: &serde_json::Value) {
+    assert_eq!(schema["type"], "array");
+    assert!(schema["default"].is_null(), "absent is no catchpoints");
+    let catchpoint = &schema["items"];
+    assert_eq!(catchpoint["additionalProperties"], false);
+    assert_eq!(
+        declared(catchpoint),
+        fields_of::<bpd_core::Catchpoint>(),
+        "a catchpoint is offered exactly as the core reads one"
+    );
+    // the two without a `#[serde(default)]`, read back from the core: a
+    // catchpoint parsed from these alone is one the adapter takes
+    assert_eq!(catchpoint["required"], serde_json::json!(["id", "event"]));
+    let least: bpd_core::Catchpoint =
+        serde_json::from_value(serde_json::json!({ "id": 1, "event": "open" }))
+            .expect("a catchpoint needs only its id and its event");
+    assert_eq!(least, bpd_core::Catchpoint::on(1, "open"));
+
+    let properties = &catchpoint["properties"];
+    let suspends: Vec<bpd_core::Suspend> =
+        serde_json::from_value(properties["suspend"]["enum"].clone())
+            .expect("every suspend offered is one the core reads");
+    assert_eq!(
+        suspends,
+        [
+            bpd_core::Suspend::All,
+            bpd_core::Suspend::Thread,
+            bpd_core::Suspend::None
+        ]
+    );
+    let id = &properties["id"];
+    assert_eq!(id["type"], "integer");
+    assert_eq!(id["maximum"], serde_json::json!(u32::MAX));
+
+    let hits = &properties["hits"];
+    assert_eq!(hits["additionalProperties"], false);
+    let count = std::num::NonZeroU32::MIN;
+    let offered: Vec<serde_json::Value> = hits["properties"]["hits"]["enum"]
+        .as_array()
+        .expect("the kinds of hit condition are listed")
+        .clone();
+    let read: Vec<serde_json::Value> = [
+        bpd_core::HitCondition::Exactly { count },
+        bpd_core::HitCondition::AtLeast { count },
+        bpd_core::HitCondition::Every { count },
+    ]
+    .iter()
+    .map(|condition| {
+        let written = serde_json::to_value(condition).expect("a hit condition is json");
+        assert_eq!(
+            declared(hits),
+            written
+                .as_object()
+                .expect("a hit condition is an object")
+                .keys()
+                .cloned()
+                .collect(),
+            "a hit condition is offered exactly as the core writes one"
+        );
+        written["hits"].clone()
+    })
+    .collect();
+    assert_eq!(offered, read);
+    assert_eq!(hits["properties"]["count"]["minimum"], 1);
+    assert_eq!(
+        hits["properties"]["count"]["maximum"],
+        serde_json::json!(u32::MAX)
+    );
 }
 
 #[test]

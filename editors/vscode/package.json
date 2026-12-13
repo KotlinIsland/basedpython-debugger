@@ -160,6 +160,63 @@
                   }
                 }
               },
+              "catchpoints": {
+                "type": "array",
+                "description": "the catchpoints, armed before the program runs a line: each stops, or logs, when the program raises a PEP 578 audit event. the same set bpd/setCatchpoints replaces later. one the program refuses is said on the console",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "event"],
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 4294967295,
+                      "description": "the client's own number for it, echoed in every stop and log record"
+                    },
+                    "event": {
+                      "type": "string",
+                      "description": "an audit event's whole name, family.* for every event whose name begins family., or * for every event"
+                    },
+                    "custom": {
+                      "type": "boolean",
+                      "description": "the program raises this event itself through sys.audit, so no table of cpython's holds it"
+                    },
+                    "condition": {
+                      "type": "string",
+                      "description": "a python expression over event and args that has to be true"
+                    },
+                    "hits": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["hits", "count"],
+                      "description": "which qualifying events to act on",
+                      "properties": {
+                        "hits": {
+                          "type": "string",
+                          "enum": ["exactly", "at_least", "every"],
+                          "description": "only the nth qualifying event, the nth and every one after it, or every nth"
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 4294967295,
+                          "description": "n"
+                        }
+                      }
+                    },
+                    "log": {
+                      "type": "string",
+                      "description": "write a log record instead of stopping, with event and args to put in it"
+                    },
+                    "suspend": {
+                      "type": "string",
+                      "enum": ["all", "thread", "none"],
+                      "description": "what a catch that would stop holds"
+                    }
+                  }
+                }
+              },
               "debugChildren": {
                 "type": "boolean",
                 "default": false,

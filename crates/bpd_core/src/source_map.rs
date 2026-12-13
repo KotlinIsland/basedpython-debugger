@@ -68,6 +68,33 @@ pub use literal::ParseError;
 /// the file `by run` writes beside the python it generated
 pub const MAP_FILENAME: &str = "_by_sourcemap.py";
 
+/// the module `by`'s runner imports the map as, and keeps in `sys.modules` for
+/// as long as the program runs
+pub const MAP_MODULE: &str = "_by_sourcemap";
+
+/// the map a program bpd attached to runs with, as its agent found it
+///
+/// a launch finds the map in the directory the program runs out of, because
+/// bpd is the one starting it. a program bpd attached to was started by
+/// somebody else, and the map it runs with is the one its runner imported:
+/// both of `by`'s runners import [`MAP_MODULE`] before the program's first
+/// line and never let it go. the agent reports where that module came from
+/// and nothing more. the engine decides whether it is a map, and
+/// [`SourceMap::load`] hashes both files of every pair, as it does for a
+/// launch
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LoadedMap {
+    /// no [`MAP_MODULE`] in `sys.modules`: not a basedpython build
+    Nothing,
+    /// the file its [`MAP_MODULE`] module was loaded from
+    From(PathBuf),
+    /// a [`MAP_MODULE`] whose file cannot be read off it
+    Unplaced {
+        /// what about it stopped the file being read
+        why: String,
+    },
+}
+
 /// the file `by run` writes beside the map naming the project the tree was
 /// staged from, and every hand-written `.py` it copied in — see
 /// [`SourceMap::carried_from`]

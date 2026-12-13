@@ -456,7 +456,11 @@ pub enum FromAgent {
     /// agent's first word is the stop at the program's entry; this one's
     /// program was already running and goes on running, so there is no stop to
     /// say instead
-    AttachedRunning,
+    AttachedRunning {
+        /// the basedpython map the program runs with, which the engine loads
+        /// and checks before anything is resolved
+        map: bpd_core::source_map::LoadedMap,
+    },
 
     /// the agent has given the program back, and the next thing on the
     /// connection is its end
