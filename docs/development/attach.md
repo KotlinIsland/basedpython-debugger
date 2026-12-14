@@ -34,7 +34,11 @@ session like a launched one: breakpoints, stops, stacks, values, steps
     the import refuse a mismatch; an attach cannot, because an extension built for
     another abi can crash somebody's running program in its init function before
     any check of its own runs. so every agent is **stamped** with the tag it was
-    built for, and bpd loads only one whose stamp is the target's tag
+    built for, and bpd loads only one whose stamp is the target's tag. the
+    agent's own import check reads its tag out of that stamp, which is what
+    keeps the linker from dropping it — `#[used]` alone did not, and the first
+    aarch64 linux release build carried none. the release script reads each
+    agent's stamp as soon as it is built
 - **on macos, a bpd signed with `com.apple.security.cs.debugger`.** see
     [below](#macos)
 - **on linux, permission to read and write the program's memory.** see

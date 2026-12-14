@@ -89,13 +89,32 @@ const BUILT_FOR: &str = env!("BPD_AGENT_PYTHON");
 /// what `bpd attach` reads before it loads this into a running program, which
 /// it may not do on the say-so of a directory name: an extension built for
 /// another abi can crash the program in its init function, before
-/// `verify_interpreter` has run. `#[used]` keeps it through the linker's dead
-/// stripping, and the engine's `STAMP` is the same prefix
+/// `verify_interpreter` has run. the engine's `STAMP` is the same prefix
+///
+/// [`verify`] reads the tag it checks out of these bytes, through
+/// [`stamped`], and that is what keeps them in the artifact. `#[used]` alone did
+/// not: on elf it is `llvm.compiler.used`, which the compiler keeps and the
+/// linker's `--gc-sections` is still free to drop, and the release build for
+/// aarch64 linux shipped with no stamp at all — found by the release's own
+/// attach, which refused the agent as built for nothing it names
 #[used]
 static BUILT_FOR_STAMP: [u8; STAMP_LENGTH] = stamp();
 
 const STAMP_TEXT: &str = concat!("bpd-agent-built-for=", env!("BPD_AGENT_PYTHON"), "\0");
 const STAMP_LENGTH: usize = STAMP_TEXT.len();
+
+/// the tag in [`BUILT_FOR_STAMP`], read out of the static's own bytes
+///
+/// `black_box` is what makes this a read of the static rather than of the
+/// constant it was built from, which the compiler would otherwise fold in and
+/// leave the static unreferenced. the tag is sliced out by position rather
+/// than after a prefix written here, because a second copy of the prefix in
+/// the artifact is one the engine could find first
+fn stamped() -> &'static str {
+    let bytes: &'static [u8; STAMP_LENGTH] = std::hint::black_box(&BUILT_FOR_STAMP);
+    let tag = &bytes[STAMP_LENGTH - 1 - BUILT_FOR.len()..STAMP_LENGTH - 1];
+    std::str::from_utf8(tag).expect("the tag is the ascii `build.rs` wrote")
+}
 
 const fn stamp() -> [u8; STAMP_LENGTH] {
     let text = STAMP_TEXT.as_bytes();
@@ -389,11 +408,16 @@ mod bpd_agent {
 /// interpreter the *program* chose and which is the one this is really for
 fn verify(python: Python<'_>) -> PyResult<()> {
     let running = running_version(python)?;
-    if running == BUILT_FOR {
+    let built_for = stamped();
+    assert_eq!(
+        built_for, BUILT_FOR,
+        "the stamp an attach reads names the interpreter this was built for"
+    );
+    if running == built_for {
         return Ok(());
     }
     Err(PyImportError::new_err(format!(
-        "this bpd agent was built for python {BUILT_FOR} and is being imported \
+        "this bpd agent was built for python {built_for} and is being imported \
          by python {running}. the agent is not abi3 — it reads interpreter \
          state whose layout changes between releases — so the build has to \
          match the interpreter exactly"

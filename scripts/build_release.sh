@@ -79,6 +79,20 @@ for pair in "$@"; do
     PYO3_PYTHON=$python cargo build --locked --release -p bpd_agent
     mkdir -p "$staged/$tag"
     cp "target/release/$agent" "$staged/$tag/$agent"
+
+    # the stamp `bpd attach` reads before it loads an agent into somebody's
+    # running program, which a linker once dropped from the aarch64 linux
+    # build while every other check passed. here it is a minute in, rather
+    # than the attach at the end. windows attaches to nothing
+    if [ "$agent" != bpd_agent.dll ]; then
+        stamps=$(LC_ALL=C grep -a -o 'bpd-agent-built-for=[0-9.t]*' "$staged/$tag/$agent" | sort -u || true)
+        if [ "$stamps" != "bpd-agent-built-for=$tag" ]; then
+            echo "$0: the agent built for $tag carries \`${stamps:-no stamp}\` rather than" >&2
+            echo "\`bpd-agent-built-for=$tag\`, which bpd attach reads before it loads one into" >&2
+            echo "a running program" >&2
+            exit 1
+        fi
+    fi
     carried+=(--agent "$tag=$staged/$tag/$agent")
 done
 
