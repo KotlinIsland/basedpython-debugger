@@ -330,7 +330,7 @@ and the upload's `verify-metadata` renders it the way pypi will
 once pypi has the wheels, the `github` job makes a github release of the tag
 carrying the same five: the ones a person approved, rather than a second build
 of them. its notes are the tag's message, so a release is tagged with
-`git tag -a`, and `scripts/release_notes.sh` refuses a lightweight tag or an
+`git tag -a --cleanup=whitespace`, and `scripts/release_notes.sh` refuses a lightweight tag or an
 empty message in the first job, before anything is built. a signed tag's
 signature is not part of the notes. a version with a letter in it — `a`, `b`
 or `rc` — is marked a pre-release
@@ -369,8 +369,10 @@ in the table above is not a step at all
     together
 1. push that, and let `ci` finish. the release refuses a commit whose suite did
     not pass
-1. `git tag -a v0.0.1a1` with what the release is as the message, and
-    `git push origin v0.0.1a1`
+1. `git tag -a --cleanup=whitespace v0.0.1a1` with what the release is as the
+    message, and `git push origin v0.0.1a1`. `--cleanup=whitespace` keeps the
+    notes' markdown headings, which git's default cleanup strips as comments —
+    as a8's were
 1. the five wheels build, install, and debug five interpreters each
 1. approve the `pypi` environment, and it uploads — then the github release is
     made, with the same wheels and the tag's message as its notes
