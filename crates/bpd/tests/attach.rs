@@ -25,17 +25,22 @@ const BPD: &str = env!("CARGO_BIN_EXE_bpd");
 
 /// a main thread looping in its module, and a second thread looping in a
 /// function it will never call again
+///
+/// each loop calls only C — `os.access` and `time.sleep` — so the frame on top
+/// of either thread, whenever it is sampled, is the loop's own.
+/// `os.path.exists` is python, in `genericpath`, and a sample that caught the
+/// worker inside it said so, correctly, and failed the test
 #[cfg(unix)]
 const LOOPING: &str = r#"import os, threading, time
 
 def worker():
-    while not os.path.exists("go"):
+    while not os.access("go", os.F_OK):
         time.sleep(0.005)
 
 threading.Thread(target=worker, name="worker").start()
 print("ready", flush=True)
 n = 0
-while not os.path.exists("go"):
+while not os.access("go", os.F_OK):
     n += 1
     time.sleep(0.005)
 print("done", flush=True)

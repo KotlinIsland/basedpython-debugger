@@ -1092,10 +1092,13 @@ mod tests {
         let endpoint = listener.local_addr().expect("the listener is bound");
         let agent = std::thread::spawn(move || -> io::Result<usize> {
             let mut stream = TcpStream::connect(endpoint)?;
+            // before anything is sent: macos refuses `SO_RCVTIMEO` with
+            // `EINVAL` on a socket whose peer has already hung up, which the
+            // engine may have by the time the shutdown below returns
+            stream.set_read_timeout(Some(PATIENCE))?;
             frame::write_handshake(&mut stream, &TOKEN).map_err(io::Error::other)?;
             frame::read_handshake(&mut stream, &TOKEN).map_err(io::Error::other)?;
             stream.shutdown(std::net::Shutdown::Write)?;
-            stream.set_read_timeout(Some(PATIENCE))?;
             let mut rest = Vec::new();
             stream.read_to_end(&mut rest)
         });
