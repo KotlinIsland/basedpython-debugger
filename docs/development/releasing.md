@@ -289,8 +289,10 @@ start only to a binary entitled to one, and cargo signs what it links ad hoc
 with nothing. then, on linux and macos, it starts a program on every interpreter
 and attaches to it through the installed `bpd` — given back running on 3.14 and
 newer, refused by name on 3.13. a binary that lost its entitlement on the way
-into the wheel fails there rather than on somebody's mac — see
-[attaching to a running program](attach.md#macos)
+into the wheel fails before that, where the entitlement is read off the
+installed binary with `codesign -d` — not by the attach, because the release's
+macos runners have the task port right opened, which lets an unentitled bpd
+attach too. see [attaching to a running program](attach.md#macos)
 
 ### what stops a wrong release
 
@@ -301,7 +303,8 @@ into the wheel fails there rather than on somebody's mac — see
 | every interpreter says what its tag claims | an agent under the wrong tag imports and reads the wrong offsets                       |
 | the layout verifies before it is a wheel   | the last moment anything can check the digests                                         |
 | the installed wheel debugs every tag       | a layout that assembles, verifies and cannot launch is the failure this all exists for |
-| the installed wheel attaches, or refuses   | a macos binary without its entitlement installs, launches, and cannot attach           |
+| the installed bpd carries its entitlement  | a macos binary without it installs, launches, and cannot attach                        |
+| the installed wheel attaches, or refuses   | a wheel that debugs a launch can still fail to attach                                  |
 | there are five wheels, not four            | a platform silently missing from a release gets no wheel and pip falls back to nothing |
 | a person approves the `pypi` environment   | a version on pypi can be yanked and never replaced                                     |
 

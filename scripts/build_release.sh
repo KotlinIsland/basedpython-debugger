@@ -123,10 +123,21 @@ for pair in "$@"; do
     echo "$0: the installed wheel debugged ${pair%%=*}"
 done
 
+# the entitlement is read off the binary pip installed, since that is what
+# ships. attaching does not prove it on the release's runners: their task port
+# right is opened, which lets a bpd with no entitlement attach as well
+if [ "$(uname -s)" = Darwin ]; then
+    if ! codesign -d --entitlements - "$bin/bpd" 2>/dev/null | grep -q com.apple.security.cs.debugger; then
+        echo "$0: the installed bpd is not signed with com.apple.security.cs.debugger," >&2
+        echo "and on a mac whose task port right is macos's own it could not attach" >&2
+        exit 1
+    fi
+    echo "$0: the installed bpd carries com.apple.security.cs.debugger"
+fi
+
 # and attaching, on the two platforms it is built for: a program the installed
-# wheel did not start, attached to and given back — on macos that is what proves
-# the binary that shipped carries its entitlement. an interpreter older than PEP
-# 768 is refused, by name
+# wheel did not start, attached to and given back. an interpreter older than
+# PEP 768 is refused, by name
 case "$(uname -s)" in
     Darwin | Linux)
         marker=$(mktemp -d)

@@ -223,19 +223,17 @@ jobs:
           python-version: "3.15t"
           allow-prereleases: true
       # macos gives a debugger a task port for a process it did not start only
-      # when `system.privilege.taskport` allows it, and that right is a
-      # `_developer` user's: anybody else is asked for a password. a runner has
-      # no screen to ask on, and every attach that reached a live process waited
-      # until the job was cancelled. putting the runner's user in `_developer`
-      # alone did not change that, and developer mode is turned on too. the
-      # right is not opened outright: `authorizationdb write … allow` let a bpd
-      # with no entitlement and a hardened interpreter in, which are the two
-      # refusals macos is tested to make
+      # when the authorization right `system.privilege.taskport` allows it, and
+      # that right asks for a `_developer` user's password. a runner has no
+      # screen to ask on, so every attach that reached a live process waited
+      # until the job was cancelled — with the runner's user in `_developer`
+      # and developer mode on, too. so the right is opened outright, which is
+      # what ends the wait, and it lets in the two things macos otherwise
+      # refuses: a bpd with no entitlement and a hardened interpreter. the tests
+      # of those two refusals are skipped on these runners for that reason
       - name: let this user debug a process it did not start
         if: runner.os == 'macOS'
-        run: |
-          sudo dseditgroup -o edit -a "$USER" -t user _developer
-          sudo DevToolsSecurity -enable
+        run: sudo security authorizationdb write system.privilege.taskport allow
       - name: build, install and debug
         shell: bash
         env:

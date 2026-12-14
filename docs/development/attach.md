@@ -406,14 +406,15 @@ process waited until the job was cancelled at 30 minutes, with no output. that
 a prompt with no screen to show it on is what it waited for is inferred from
 the rule rather than seen. putting the runner's user in the group, with
 `sudo dseditgroup -o edit -a "$USER" -t user _developer`, did **not** end the
-wait there, so what made it wait is not known. CI and the release turn
-developer mode on as well (`sudo DevToolsSecurity -enable`), and CI attaches
-once with a minute's patience before the suite, so a runner that still cannot
-says so in a minute rather than in thirty. opening the right outright
-(`security authorizationdb write system.privilege.taskport allow`) ended the
-wait too, and also let a bpd with no entitlement and a hardened interpreter in,
-so it is not used: those are the refusals the tests hold macos to. **bpd does not yet say any of
-this itself**: an attach that macos does not answer waits, rather than refusing
+wait there, and developer mode was already on, so what in the rule made it wait
+is not known. opening the right outright
+(`sudo security authorizationdb write system.privilege.taskport allow`) does
+end it, and that is what CI and the release do. it also lets in a bpd with no
+entitlement and a hardened interpreter, so the two tests of those refusals are
+skipped on the runners and pass on a mac whose right is macos's own, and the
+release reads the entitlement off the installed binary rather than taking a
+successful attach as proof of it. **bpd does not yet say any of this itself**:
+an attach that macos does not answer waits, rather than refusing
 
 ## linux
 
