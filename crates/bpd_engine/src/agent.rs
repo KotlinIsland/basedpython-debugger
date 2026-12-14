@@ -490,8 +490,19 @@ struct Carried {
 /// a test and from an installed binary — where the pair is `<prefix>/bin` and
 /// `<prefix>`
 fn roots() -> Result<Vec<PathBuf>> {
-    let running = std::env::current_exe().map_err(|source| Error::LocateAgent {
+    let named = std::env::current_exe().map_err(|source| Error::LocateAgent {
         reason: format!("the running executable has no path: {source}"),
+    })?;
+    // the agents are beside the binary, not beside whatever names it. macos
+    // answers `current_exe` with the path it was started by, so a symlink on
+    // PATH — which is how `uv tool install` puts `bpd` there — looked for them
+    // in the symlink's directory and found none. linux's `/proc/self/exe` is
+    // already the binary
+    let running = named.canonicalize().map_err(|source| Error::LocateAgent {
+        reason: format!(
+            "the running executable `{}` could not be resolved: {source}",
+            named.display()
+        ),
     })?;
     let directory = running.parent().ok_or_else(|| Error::LocateAgent {
         reason: format!("`{}` has no parent directory", running.display()),

@@ -206,6 +206,36 @@ fn each_interpreter_is_launched_with_the_agent_carried_for_its_own_tag() {
     }
 }
 
+/// `uv tool install` puts a symlink to the installed binary on PATH, in a
+/// directory of its own, and the agents are beside what the link points at
+#[cfg(unix)]
+#[test]
+fn a_bpd_run_through_a_symlink_elsewhere_finds_the_agents_beside_the_binary_it_points_at() {
+    let install = Install::new();
+    let matching = interpreter().tag();
+    install.carries(&matching.to_string(), &built_agent());
+
+    let shims = tempfile::tempdir().expect("a temporary directory can be made");
+    let link = shims.path().join("bpd");
+    std::os::unix::fs::symlink(install.bpd(), &link).expect("a symlink can be made");
+
+    let fixture = program();
+    let ran = Command::new(&link)
+        .arg("launch")
+        .arg("--python")
+        .arg(&interpreter().executable)
+        .arg(fixture.path())
+        .env("XDG_CACHE_HOME", install.cache_home())
+        .output()
+        .expect("the binary was built by the same cargo invocation as this test");
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains(ANNOUNCED),
+        "a bpd run through a symlink did not find the agents beside the binary\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
 #[test]
 fn an_interpreter_no_agent_is_carried_for_is_refused_naming_the_tags_that_are() {
     let install = Install::new();
@@ -264,8 +294,17 @@ fn a_bpd_carrying_no_agent_at_all_says_so_and_says_where_it_looked() {
         "the program ran before the refusal"
     );
     assert!(said.contains("no agent build at all"), "stderr:\n{said}");
+    // resolved, as bpd resolves the binary it is running before it looks:
+    // macos's temporary directory is behind `/var` -> `/private/var`, and
+    // windows answers with its own spelling of the same directory
+    let looked = install
+        .directory
+        .path()
+        .join("bin")
+        .canonicalize()
+        .expect("the install's directory exists");
     assert!(
-        said.contains(&install.directory.path().join("bin").display().to_string()),
+        said.contains(&looked.display().to_string()),
         "the refusal has to name where it looked\nstderr:\n{said}"
     );
 }

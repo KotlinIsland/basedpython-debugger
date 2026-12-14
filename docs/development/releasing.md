@@ -169,6 +169,15 @@ the name comes from `bpd_release::binary_name`, which is the platform's answer
 rather than a constant, and `the_binary_is_carried_under_the_name_the_platform_runs_it_by`
 is the test
 
+"the running binary" is the file, with every symlink to it resolved.
+`uv tool install` installs the wheel into a venv of its own and puts a symlink
+to `<venv>/bin/bpd` in `~/.local/bin`, and macos answers `current_exe` with the
+path a program was started by — so until the path was resolved, bpd installed
+that way on macos looked for its agents in `~/.local/bin`, found none, and
+debugged nothing. measured with 0.0.1a7 from pypi;
+`a_bpd_run_through_a_symlink_elsewhere_finds_the_agents_beside_the_binary_it_points_at`
+is the test
+
 `Root-Is-Purelib: false` is the field with teeth. true would have pip put the
 payload in `site-packages`, and nothing looks for an agent there
 
@@ -307,6 +316,24 @@ attach too. see [attaching to a running program](attach.md#macos)
 | the installed wheel attaches, or refuses   | a wheel that debugs a launch can still fail to attach                                  |
 | there are five wheels, not four            | a platform silently missing from a release gets no wheel and pip falls back to nothing |
 | a person approves the `pypi` environment   | a version on pypi can be yanked and never replaced                                     |
+| the tag carries notes                      | a github release that says nothing about what changed is a list of files               |
+
+### the page pypi shows, and the github release
+
+pypi's page for the project is the body of `METADATA`, read out of each upload,
+so it is whatever the newest release carried. it is
+`crates/bpd_release/pypi.md`, written into every wheel as markdown, and a change
+to it reaches pypi with the next release and in no other way.
+`the_metadata_carries_the_page_pypi_shows_as_markdown` holds the wheel to it,
+and the upload's `verify-metadata` renders it the way pypi will
+
+once pypi has the wheels, the `github` job makes a github release of the tag
+carrying the same five: the ones a person approved, rather than a second build
+of them. its notes are the tag's message, so a release is tagged with
+`git tag -a`, and `scripts/release_notes.sh` refuses a lightweight tag or an
+empty message in the first job, before anything is built. a signed tag's
+signature is not part of the notes. a version with a letter in it — `a`, `b`
+or `rc` — is marked a pre-release
 
 ### there is no api token
 
@@ -342,6 +369,8 @@ in the table above is not a step at all
     together
 1. push that, and let `ci` finish. the release refuses a commit whose suite did
     not pass
-1. `git tag v0.0.1a1 && git push origin v0.0.1a1`
+1. `git tag -a v0.0.1a1` with what the release is as the message, and
+    `git push origin v0.0.1a1`
 1. the five wheels build, install, and debug five interpreters each
-1. approve the `pypi` environment, and it uploads
+1. approve the `pypi` environment, and it uploads — then the github release is
+    made, with the same wheels and the tag's message as its notes

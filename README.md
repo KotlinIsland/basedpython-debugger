@@ -44,11 +44,16 @@ a debugger for python and [basedpython](https://github.com/KotlinIsland/basedpyt
 
 ## status
 
-early, and **nothing is published yet** — the release path is armed rather than
-run. a `v*` tag builds a wheel for each of five platforms, installs every one of
-them and debugs five interpreters through it, and uploads to pypi once a person
-approves the release; until the first tag is pushed there is nothing on pypi, so
-this is still a checkout. see
+an early alpha, published to pypi as
+[`basedpython-debugger`](https://pypi.org/project/basedpython-debugger/):
+
+```sh
+uv tool install basedpython-debugger
+```
+
+a `v*` tag builds a wheel for each of five platforms, installs every one of them
+and debugs five interpreters through it, uploads to pypi once a person approves
+the release, and makes a github release carrying the same wheels. see
 [docs/development/releasing.md](docs/development/releasing.md) for what a release
 is, [ROADMAP.md](ROADMAP.md) for what is being built and in what order, and
 `docs/development/` for the design

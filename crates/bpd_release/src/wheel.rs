@@ -394,14 +394,22 @@ fn metadata(distribution: &str, version: &str) -> String {
          Requires-Python: {}\n\
          License: MIT\n\
          Project-URL: repository, {REPOSITORY}\n\
-         Description-Content-Type: text/plain\n\
+         Project-URL: documentation, {REPOSITORY}/tree/main/docs/development\n\
+         Project-URL: releases, {REPOSITORY}/releases\n\
+         Project-URL: issues, {REPOSITORY}/issues\n\
+         Description-Content-Type: text/markdown\n\
          \n\
-         `bpd` is a native binary. this wheel carries it and one agent per\n\
-         interpreter it can debug, and pip is only how they arrive — nothing in\n\
-         it is imported by the python that installed it.\n",
+         {DESCRIPTION}",
         requires_python()
     )
 }
+
+/// the page pypi shows for the project, which is the body of `METADATA`
+///
+/// pypi reads it out of each upload, so the page is whatever the newest
+/// release carried: a change to it is published by the next release and by
+/// nothing else
+const DESCRIPTION: &str = include_str!("../pypi.md");
 
 /// the `WHEEL` a wheel carries
 ///
@@ -419,6 +427,27 @@ fn wheel_metadata(tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_metadata_carries_the_page_pypi_shows_as_markdown() {
+        let written = metadata(DISTRIBUTION, "0.0.1a1");
+        let (headers, body) = written
+            .split_once("\n\n")
+            .expect("the headers end at the first blank line, and the body follows");
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == "Description-Content-Type: text/markdown"),
+            "{headers}"
+        );
+        assert_eq!(body, DESCRIPTION);
+        // a blank line inside the headers would end them early, and the rest
+        // would be read as the page
+        assert!(
+            headers.lines().all(|line| line.contains(": ")),
+            "every line before the body is a header: {headers}"
+        );
+    }
 
     #[test]
     fn a_digest_is_written_the_way_record_carries_one() {
