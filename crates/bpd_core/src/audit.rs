@@ -31,9 +31,46 @@ pub fn watched(major: u8, minor: u8) -> Vec<&'static CStr> {
     all
 }
 
+/// the events cpython raises as it starts running the program, after
+/// everything the interpreter does to start itself
+///
+/// `pymain_run_python` in `Modules/main.c` raises one of these as it picks
+/// what to run — a command, a module, a file, a startup file or stdin — and
+/// it has already imported `site` and asked every path hook for an importer
+/// for the script by then. both of those raise exceptions that the import
+/// system catches, from frames C calls with nothing beneath them, so until
+/// one of these has been raised nothing leaving a frame is the program's.
+/// `cpython.run_interactivehook` is not one: it is `site`'s readline hook,
+/// called after the program on `-i`
+pub const PROGRAM_BEGINS: &[&CStr] = &[
+    c"cpython.run_command",
+    c"cpython.run_file",
+    c"cpython.run_module",
+    c"cpython.run_startup",
+    c"cpython.run_stdin",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_event_the_program_begins_with_is_one_cpython_raises_on_every_release() {
+        // read off the table `scripts/audit_events.py` writes from cpython's
+        // source, so a release that renamed or dropped one of these fails here
+        // rather than leaving a child whose program never begins
+        for event in PROGRAM_BEGINS {
+            let name = event.to_str().expect("an audit event's name is ascii");
+            for minor in crate::catch::READ_FROM..=crate::catch::READ_THROUGH {
+                let raised = crate::catch::raised_on(minor)
+                    .expect("the table was read from every release in its range");
+                assert!(
+                    raised.contains(&name),
+                    "`{name}` is not raised by 3.{minor}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_trace_event_is_watched_beside_the_process_making_ones_and_is_none_of_them() {

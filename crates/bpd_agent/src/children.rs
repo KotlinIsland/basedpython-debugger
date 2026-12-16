@@ -130,6 +130,34 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 /// and whether there is anything to put back at all is [`OPEN`]'s to say
 static RESTORE: Mutex<Option<String>> = Mutex::new(None);
 
+/// whether the interpreter has started running this process's program
+///
+/// true for every process but an `exec`'d child, which is held while `site`
+/// runs at interpreter startup. what the interpreter does between there and
+/// the program — `site` looking for a `sitecustomize` past bpd's, and every
+/// path hook asked for an importer for the script, which `zipimport` and
+/// `FileFinder` refuse by raising — raises exceptions the import system
+/// catches, out of frames C calls with nothing beneath them or into bpd's own
+/// `sitecustomize`. those look like exceptions leaving the program and are not:
+/// there is no program yet. cpython says when there is, with one of
+/// [`bpd_core::audit::PROGRAM_BEGINS`], which bpd's audit hook reads
+static BEGUN: AtomicBool = AtomicBool::new(true);
+
+/// whether the program has begun — see [`BEGUN`]
+pub(crate) fn begun() -> bool {
+    BEGUN.load(Ordering::Relaxed)
+}
+
+/// the audit hook saw `event`, and it may be the program beginning
+///
+/// one atomic load for every event once the program has begun, which is every
+/// event of every process that is not a child still starting
+pub(crate) fn audited(event: &std::ffi::CStr) {
+    if !BEGUN.load(Ordering::Relaxed) && bpd_core::audit::PROGRAM_BEGINS.contains(&event) {
+        BEGUN.store(true, Ordering::Relaxed);
+    }
+}
+
 /// remember what a child would have to be told, before the environment is
 /// cleared
 ///
@@ -326,6 +354,8 @@ fn arm_as_a_debuggee(python: Python<'_>) -> PyResult<()> {
     forks::install(python)?;
     forks::debug_children(true);
     OPEN.store(true, Ordering::SeqCst);
+    // after the audit hook is on, which is what will say the program began
+    BEGUN.store(false, Ordering::Relaxed);
 
     // the `sitecustomize` frame this is running in is bpd's own, and no stack
     // may ever report it. remembering it as the bootstrap is what stops the

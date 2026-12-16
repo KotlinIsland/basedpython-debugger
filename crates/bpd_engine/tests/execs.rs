@@ -793,3 +793,122 @@ fn a_debugged_child_gains_exactly_the_modules_that_are_written_down() {
          import of it runs its top level a second time"
     );
 }
+
+/// a parent that starts a child and waits on it, and nothing else
+const STARTS_A_CHILD: &str = r#"import pathlib
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).parent
+finished = subprocess.run([sys.executable, str(HERE / "worker.py")])
+raise SystemExit(finished.returncode)
+"#;
+
+/// a child whose program lets one exception out, and only one
+const LETS_ONE_OUT: &str = r#"import signal
+
+signal.alarm(300)
+
+
+def fail():
+    raise LookupError("the child's own")
+
+
+fail()
+"#;
+
+/// interpreter startup raises and catches exceptions of its own in every child:
+/// `site` looks for a `sitecustomize` past bpd's and finds none, and the
+/// interpreter asks each path hook for an importer for the script, which
+/// `zipimport` and `FileFinder` refuse by raising. the last two leave frames C
+/// calls with nothing beneath them, and the first leaves into bpd's own
+/// `sitecustomize` — so each looked like an exception leaving the program, and a
+/// child debugged with the `uncaught` filter stopped three times before its
+/// program had begun. what is left is the one exception the program really let
+/// out
+#[test]
+fn a_child_stops_only_on_what_its_program_lets_out_and_not_on_what_startup_catches() {
+    let fixture = Fixture::new("starts_a_child", STARTS_A_CHILD);
+    let worker = fixture.sibling("worker", LETS_ONE_OUT);
+    let mut debuggee = launch(&fixture);
+    let parent = the_only_session(&debuggee);
+    assert!(
+        debuggee
+            .debug_children(true)
+            .expect("the debuggee took the setting"),
+        "the agent has to say the setting took"
+    );
+
+    let mut seen = Children::default();
+    match ask(
+        &mut debuggee,
+        parent,
+        Request::Run {
+            deadline: Some(A_MOMENT),
+        },
+        &mut seen,
+    ) {
+        Response::Ran(Running::StillRunning { .. }) => {}
+        other => panic!("the parent waits on its child: {other:?}"),
+    }
+    until_sessions(&mut debuggee, parent, 2, &mut seen);
+    let child = the_new_one(&debuggee, &[parent]);
+    match wait_in(&mut debuggee, child, &mut seen) {
+        Running::Stopped { stop, .. } => assert!(
+            matches!(stop.reason, StopReason::Started { .. }),
+            "an `exec`'d child's first stop is its start, and was {:?}",
+            stop.reason
+        ),
+        other => panic!("the child was supposed to arrive held: {other:?}"),
+    }
+
+    // set at the start, which is where a client sets it: before the child has
+    // run anything, so every exception startup raises is one it can see
+    match ask(
+        &mut debuggee,
+        child,
+        Request::SetExceptionBreakpoints {
+            raised: false,
+            uncaught: true,
+            classes: Vec::new(),
+        },
+        &mut seen,
+    ) {
+        Response::ExceptionBreakpoints(armed) => assert!(armed.uncaught, "{armed:?}"),
+        other => panic!("the child's exception breakpoints were answered with {other:?}"),
+    }
+
+    let stop = match run_in(&mut debuggee, child, &mut seen) {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("the child was supposed to stop where its exception left: {other:?}"),
+    };
+    let StopReason::Uncaught {
+        error, file, line, ..
+    } = stop.reason.clone()
+    else {
+        panic!(
+            "the child's next stop has to be the exception its program let out, \
+             and was {:?}",
+            stop.reason
+        )
+    };
+    assert_eq!(
+        file,
+        worker.display().to_string(),
+        "the child stopped on {error:?} at {file}:{line}, which its program did \
+         not let out"
+    );
+    assert_eq!(
+        (error.kind.as_str(), error.message.as_str()),
+        ("LookupError", "the child's own")
+    );
+
+    match run_in(&mut debuggee, child, &mut seen) {
+        Running::Ended { .. } => {}
+        other => panic!("the child did not end after its exception: {other:?}"),
+    }
+    match wait_in(&mut debuggee, parent, &mut seen) {
+        Running::Exited { status, .. } => assert_eq!(status.code(), Some(1)),
+        other => panic!("the parent did not end: {other:?}"),
+    }
+}

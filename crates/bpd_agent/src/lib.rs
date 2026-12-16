@@ -1240,7 +1240,9 @@ fn on_py_unwind<'py>(
         session::stop(python, events::thread_ident(python)?, reason)?;
     }
 
-    if exceptions::uncaught_armed() {
+    // an `exec`'d child that has not begun its program is the interpreter
+    // starting, and it catches what it raises: see [`children::begun`]
+    if exceptions::uncaught_armed() && children::begun() {
         let frame = events::current_frame(python)?;
         let caller = frame.getattr("f_back")?;
         // no frame above this one that bpd would ever report, so nothing left

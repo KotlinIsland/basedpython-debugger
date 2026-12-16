@@ -388,6 +388,7 @@ unsafe extern "C" fn saw(
         SEEN_OURS.store(true, Ordering::SeqCst);
         return 0;
     }
+    crate::children::audited(name);
     let watched = WATCHED
         .get()
         .unwrap_or_else(|| unreachable!("the hook is not installed before `install` ran"))

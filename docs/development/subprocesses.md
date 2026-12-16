@@ -958,6 +958,34 @@ so it is the child's entry stop. a breakpoint set there is bound when the child
 compiles the file, which the agent announces while the child runs, exactly as it
 does in a program that imports a module late
 
+### what the interpreter raises before the program begins
+
+between that stop and the child's program, the interpreter is still starting,
+and it raises exceptions it catches itself. `site` goes on to look for a
+`sitecustomize` past bpd's and, in most programs, finds none; then the
+interpreter asks each path hook for an importer for the script, and `zipimport`
+and `FileFinder` refuse a plain file by raising. measured on 3.13, 3.14 and
+3.15:
+
+| raised                                                 | out of                                    | caught by             |
+| ------------------------------------------------------ | ----------------------------------------- | --------------------- |
+| `ModuleNotFoundError: No module named 'sitecustomize'` | `_find_and_load`                          | bpd's `sitecustomize` |
+| `ZipImportError: not a Zip file`                       | `zipimporter.__init__`, called from C     | `pymain_get_importer` |
+| `ImportError: only directories are supported`          | `path_hook_for_FileFinder`, called from C | `pymain_get_importer` |
+
+each leaves a frame with nothing of the program beneath it, which is the shape of
+an exception leaving the program, and a child debugged with the `uncaught` filter
+stopped three times on them before its program had run a line. there is no
+program yet, so none of them is the program's: cpython says when there is, by
+raising `cpython.run_command`, `run_file`, `run_module`, `run_startup` or
+`run_stdin` as it starts running it, after all of the above. bpd's audit hook is
+on by then, and until it has seen one of those an exception leaving a frame is not
+reported as uncaught. every other process has begun its program by the time bpd is
+in it. `a_child_stops_only_on_what_its_program_lets_out_and_not_on_what_startup_catches`
+is the test, and
+`every_event_the_program_begins_with_is_one_cpython_raises_on_every_release`
+fails if a release stops raising one
+
 ### a child that is not python, and a grandchild that is
 
 a child that is **not** python — the `/bin/sh` behind `shell=True`, `git`, `ls` —
