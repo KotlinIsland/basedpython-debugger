@@ -6269,9 +6269,44 @@ fn a_forked_child_reaches_a_second_client_through_the_start_debugging_request() 
     );
     let exited = client.event("exited");
     assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    a_child_the_client_took_up_is_one_line_each_way(&client.output(), session);
 
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
+}
+
+/// what the parent's console says about a child a client was asked to take up:
+/// one sentence that it is being taken up, and one that it joined
+///
+/// measured in the IDE before this, against `manage.py runserver`: two
+/// paragraphs on every start and every reload of the server. the detail they
+/// held is the docs' and a refusal's, and what the console needs is which child
+/// and what is being done with it
+fn a_child_the_client_took_up_is_one_line_each_way(console: &str, session: u64) {
+    let about: Vec<&str> = console
+        .lines()
+        .filter(|line| line.contains("child"))
+        .collect();
+    let [reported, joined] = about[..] else {
+        panic!("two lines about the child, the report and the join: {console}")
+    };
+    for line in [reported, joined] {
+        // the report ends in its command, in parentheses, whose own text is
+        // the program's
+        let words = line.split(" (").next().expect("split yields at least one");
+        assert!(
+            !words.contains(". ") && !words.contains(": "),
+            "one sentence, not a paragraph: {line}"
+        );
+    }
+    assert!(
+        reported.contains(bpd_core::parity::mark::TAKING_UP) && !reported.contains("not debugging"),
+        "it still says the child is being taken up: {reported}"
+    );
+    assert!(
+        joined.contains(&format!("session {session}")) && joined.contains("held"),
+        "the join names the session and that it is held: {joined}"
+    );
 }
 
 /// how long a second connection's request may wait on a first connection that

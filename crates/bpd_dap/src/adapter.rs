@@ -4745,10 +4745,9 @@ impl Adapter {
                 )
                 .map_err(Aborted::Wire)?;
             self.say(&format!(
-                "the program made a child and it is **held** — a fork at the line that \
-                 forked, and one that was `exec`'d at its own interpreter startup, \
-                 before its program has been compiled. it is {session}, and this \
-                 adapter has asked the client to start a debug session for it\n"
+                "{session} joined, a child of this program held until it is \
+                 resumed, and this adapter asked the client to start a debug \
+                 session for it\n"
             ))?;
         }
         Ok(())
@@ -5908,10 +5907,15 @@ impl Reporting for Events<'_> {
     /// program asked the operating system for, not where in the program it was
     /// asked. a location invented from the frame that happened to be running
     /// would be a location nobody can act on
+    ///
+    /// a child being taken up is said in one sentence — [`bpd_core::Spawn::brief`]
+    /// — because the session that joins says the rest, and a client that
+    /// takes children up sees this on every start of every child: measured in
+    /// the IDE as two paragraphs on each reload of a django server
     fn spawned(&mut self, child: bpd_core::Spawn) {
         self.emit(&serde_json::json!({
             "category": "console",
-            "output": format!("{child}\n"),
+            "output": format!("{}\n", child.brief()),
         }));
     }
 

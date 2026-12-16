@@ -367,6 +367,26 @@ a client that gets the refusal has the honest outcome rather than a hang: take
 `debugChildren` out and the fork is reported on the `console` category and the
 child runs undebugged, which is what bpd does without it
 
+**the console says a taken-up child in two lines, one sentence each**: the report
+when the program makes it, and the join. measured in the IDE against
+`manage.py runserver` before this, each start and each reload put two paragraphs
+on the parent's console. what the sentence the CLI prints says besides — what a
+fork keeps, and that an `exec`'d child started with `-E`, `-I` or `-S` never
+reaches the agent — is on [the subprocesses page](subprocesses.md), and the
+console line keeps what a person needs there: which child, that it is being
+taken up, and that it joins only if it reaches bpd:
+
+```text
+the program started a python child, and bpd was asked to debug this program's children, so it is held at its own startup and joins as a session of its own if it reaches bpd's agent (_posixsubprocess.fork_exec: /usr/bin/python3.14 worker.py)
+session 2 joined, a child of this program held until it is resumed, and this adapter asked the client to start a debug session for it
+```
+
+a child that is **not** taken up keeps the whole sentence, because nothing joins
+to say the rest. `Spawn::brief` is the short form, written beside the long one in
+`bpd_core` so there is still one wording. pinned by
+`a_forked_child_reaches_a_second_client_through_the_start_debugging_request` and
+`the_brief_report_is_one_sentence_that_still_says_the_child_is_being_taken_up`
+
 when a child does join, the adapter sends `startDebugging` with `request:
 "attach"` and a configuration written out of the one this connection was
 launched with — so the child's session carries the same `stopTheWorld`, the same

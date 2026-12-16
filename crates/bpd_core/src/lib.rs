@@ -90,7 +90,7 @@ pub use session::{
     only_session, only_stop,
 };
 pub use source_map::{Located, MapError, MappedFile, Mapping, Run, SourceMap, Unmapped};
-pub use spawn::{Blindspot, Spawn, Verdict};
+pub use spawn::{Blindspot, Brief, Spawn, Verdict};
 pub use stop::{
     Abandoned, Holding, Midway, Mode, Part, Reported, StepKind, Stop, StopReason, TakenOff,
 };

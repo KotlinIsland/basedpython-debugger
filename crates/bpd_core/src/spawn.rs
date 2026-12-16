@@ -165,6 +165,64 @@ impl Spawn {
         }
         Some(self.arguments.join(" "))
     }
+
+    /// the report in one sentence, for a front end whose client takes the child
+    /// up as a session of its own
+    ///
+    /// a DAP client that answers `startDebugging` is told of each child twice —
+    /// this, and the session that joins — and on a server that reloads, on
+    /// every reload. the full sentence's detail, what a fork keeps and what an
+    /// `exec`'d child started with `-E`, `-I` or `-S` never reaches, is in the
+    /// docs; what is kept is which child it is, that it is being taken up, and
+    /// that the join is what settles it. a child **not** being taken up has
+    /// nothing joining to settle anything, so its report stays whole
+    #[must_use]
+    pub const fn brief(&self) -> Brief<'_> {
+        Brief(self)
+    }
+}
+
+/// [`Spawn::brief`]
+#[derive(Debug)]
+pub struct Brief<'a>(&'a Spawn);
+
+impl fmt::Display for Brief<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const JOINS: &str = "joins as a session of its own";
+        let spawn = self.0;
+        if !spawn.taking_up {
+            return write!(out, "{spawn}");
+        }
+        match &spawn.verdict {
+            Verdict::ThisProcess => write!(
+                out,
+                "the program forked, and {ASKED}, so the child holds where the \
+                 fork returned to it and {JOINS}"
+            ),
+            Verdict::ThisInterpreter => write!(
+                out,
+                "the program started a python child, and {ASKED}, so it is held \
+                 at its own startup and {JOINS} if it reaches bpd's agent"
+            ),
+            Verdict::AnotherInterpreter { named } => write!(
+                out,
+                "the program started a child running `{named}`, and {ASKED}, so \
+                 it is held at its own startup and {JOINS} if it is this release \
+                 of python and reaches bpd's agent"
+            ),
+            Verdict::Perhaps { named } => write!(
+                out,
+                "the program started a child whose command names `{named}`, and \
+                 {ASKED}, so if it runs python it is held at its own startup and \
+                 {JOINS} once it reaches bpd's agent"
+            ),
+        }?;
+        write!(out, " ({}", spawn.event)?;
+        if let Some(command) = spawn.command() {
+            write!(out, ": {command}")?;
+        }
+        write!(out, ")")
+    }
 }
 
 /// what `bpd` can tell about a child being python
@@ -512,6 +570,48 @@ mod tests {
                     "child debugging is off and the report said {said}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_brief_report_is_one_sentence_that_still_says_the_child_is_being_taken_up() {
+        for child in every_report() {
+            let brief = child.brief().to_string();
+            if !child.taking_up {
+                assert_eq!(
+                    brief,
+                    child.to_string(),
+                    "nothing joins to settle a child left undebugged, so its \
+                     report is the whole one"
+                );
+                continue;
+            }
+            let words = brief.split(" (").next().expect("split yields at least one");
+            assert!(
+                !words.contains(". ") && !words.contains(": "),
+                "one sentence: {brief}"
+            );
+            assert!(
+                brief.contains(ASKED) && !brief.contains("not debugging"),
+                "it says the child is being taken up, in the words every front \
+                 end looks for: {brief}"
+            );
+            assert!(
+                brief.contains("joins as a session of its own"),
+                "and that the join is what settles it: {brief}"
+            );
+            // an `exec`'d child can fail to arrive without a word, so the
+            // sentence is conditional on it arriving. a fork cannot
+            assert_eq!(
+                brief.contains(" if it ") || brief.contains(" once it "),
+                child.verdict != Verdict::ThisProcess,
+                "{brief}"
+            );
+            assert!(
+                brief.ends_with(&format!("({}: /usr/bin/python3.14 worker.py)", child.event)),
+                "and which child it is: {brief}"
+            );
+            assert!(brief.len() < child.to_string().len(), "{brief}");
         }
     }
 
