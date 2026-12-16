@@ -112,6 +112,15 @@ fn held_at(debuggee: &mut Debuggee, fixture: &Fixture, line: u32) {
 
 /// every raise the program is stopped for until it ends, as `(kind, file, line)`
 fn raises(debuggee: &mut Debuggee) -> Vec<(String, String, u32)> {
+    raises_by(debuggee)
+        .into_iter()
+        .map(|(kind, file, line, _)| (kind, file, line))
+        .collect()
+}
+
+/// [`raises`], with the class rule each was stopped by — `None` for a stop the
+/// filter made
+fn raises_by(debuggee: &mut Debuggee) -> Vec<(String, String, u32, Option<String>)> {
     let mut seen = Vec::new();
     loop {
         match debuggee
@@ -119,10 +128,16 @@ fn raises(debuggee: &mut Debuggee) -> Vec<(String, String, u32)> {
             .expect("the debuggee was resumed")
         {
             Running::Stopped { stop, .. } => {
-                let StopReason::Raised { error, file, line } = stop.reason else {
+                let StopReason::Raised {
+                    error,
+                    file,
+                    line,
+                    rule,
+                } = stop.reason
+                else {
                     panic!("expected only raises, got {:?}", stop.reason)
                 };
-                seen.push((error.kind, file, line));
+                seen.push((error.kind, file, line, rule));
             }
             Running::Exited { status, .. } => {
                 assert!(status.success(), "the program catches everything it raises");
@@ -300,21 +315,32 @@ fn a_rule_for_a_class_decides_for_it_and_its_subclasses_in_place_of_the_filters(
         2,
         "the agent holds what was set: {set:?}"
     );
-    let all = raises(&mut debuggee);
+    let all = raises_by(&mut debuggee);
     assert!(
         !all.iter().any(|(kind, ..)| kind == "StopIteration"),
         "no stop for the `StopIteration` the rule left out: {all:?}"
     );
-    let seen: Vec<(String, u32)> = all
+    // each stop says which rule made it, by the name the rule was set with —
+    // the nearest class of the exception's that has one — and a stop the
+    // filter made names none. a client applies that rule's settings to the stop
+    let seen: Vec<(String, u32, Option<String>)> = all
         .into_iter()
-        .filter(|(_, file, _)| *file == program)
-        .map(|(kind, _, line)| (kind, line))
+        .filter(|(_, file, ..)| *file == program)
+        .map(|(kind, _, line, rule)| (kind, line, rule))
         .collect();
     assert_eq!(
         seen,
         [
-            ("KeyError".to_string(), line_of(CLASSES, "# a KeyError")),
-            ("ValueError".to_string(), line_of(CLASSES, "# a ValueError")),
+            (
+                "KeyError".to_string(),
+                line_of(CLASSES, "# a KeyError"),
+                Some("LookupError".to_string())
+            ),
+            (
+                "ValueError".to_string(),
+                line_of(CLASSES, "# a ValueError"),
+                None
+            ),
         ],
         "the `KeyError` by the rule for `LookupError`, the `ValueError` by the \
          filter — and the one `json` raised was a stop inside `json`, where the \

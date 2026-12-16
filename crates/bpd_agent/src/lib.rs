@@ -1259,14 +1259,14 @@ fn on_py_unwind<'py>(
         // the launcher's frames it goes on to leave
         if !frames::is_entry(&frame)?
             && (caller.is_none() || frames::is_entry(&caller)?)
-            && exceptions::decide(exception, true)? != exceptions::Decision::Pass
+            && let exceptions::Decision::Stop { rule, .. } = exceptions::decide(exception, true)?
         {
             let taken_off = left_armed_here(python)?;
             session::stop_taking_off(
                 python,
                 taken_off,
                 events::thread_ident(python)?,
-                uncaught(python, code, &frame, exception)?,
+                uncaught(python, code, &frame, exception, rule)?,
             )?;
         }
     }
@@ -1319,7 +1319,8 @@ fn on_raise<'py>(
         return Ok(python.None().into_bound(python));
     }
     let _held = held::in_flight(bpd_core::HeldIn::Raise, exception);
-    let exceptions::Decision::Stop { libraries } = exceptions::decide(exception, false)? else {
+    let exceptions::Decision::Stop { libraries, rule } = exceptions::decide(exception, false)?
+    else {
         return Ok(python.None().into_bound(python));
     };
     if !libraries && libraries::is_library(code)? {
@@ -1340,6 +1341,7 @@ fn on_raise<'py>(
             error: conditions::capture(python, &PyErr::from_value(exception.clone())),
             file: at.file,
             line: at.line,
+            rule,
         },
     )?;
     Ok(python.None().into_bound(python))
@@ -1355,12 +1357,14 @@ fn uncaught(
     code: &Bound<'_, PyAny>,
     frame: &Bound<'_, PyAny>,
     exception: &Bound<'_, PyAny>,
+    rule: Option<String>,
 ) -> PyResult<StopReason> {
     let at = at_of(code, frame)?;
     Ok(StopReason::Uncaught {
         error: conditions::capture(python, &PyErr::from_value(exception.clone())),
         file: at.file,
         line: at.line,
+        rule,
     })
 }
 

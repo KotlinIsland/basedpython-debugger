@@ -140,7 +140,7 @@ pub(crate) fn uncaught_armed() -> bool {
 }
 
 /// what was decided about stopping for one exception
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
     /// it is not a stop
     Pass,
@@ -149,6 +149,9 @@ pub(crate) enum Decision {
     Stop {
         /// whether a library's raise is a stop where it was raised
         libraries: bool,
+        /// the class rule that decided, by the name it was set with, or none
+        /// when a filter did
+        rule: Option<String>,
     },
 }
 
@@ -173,6 +176,7 @@ pub(crate) fn decide(exception: &Bound<'_, PyAny>, at_the_edge: bool) -> PyResul
                 return Ok(if stops {
                     Decision::Stop {
                         libraries: rule.libraries,
+                        rule: Some(rule.name.clone()),
                     }
                 } else {
                     Decision::Pass
@@ -184,6 +188,7 @@ pub(crate) fn decide(exception: &Bound<'_, PyAny>, at_the_edge: bool) -> PyResul
     Ok(if stops {
         Decision::Stop {
             libraries: !crate::libraries::on(),
+            rule: None,
         }
     } else {
         Decision::Pass

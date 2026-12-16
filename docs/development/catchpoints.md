@@ -385,6 +385,10 @@ a log record from a catchpoint names it — DAP prints the message, and MCP give
 `catchpoint` and `caught` where a breakpoint's has `breakpoint`, because the
 ids are numbered apart
 
+a stop names the catchpoints that made it, for the same reason: MCP's stop has
+`catchpoints` in its reason, or `catchpoint` for one whose expression raised, and
+DAP's `stopped` event has `bpdCatchpoints` rather than `hitBreakpointIds`
+
 **`after` is not offered.** a breakpoint's `after` names another breakpoint of
 the same set, and the two sets are replaced independently, so a link across
 them would dangle with nothing to resolve it again. a breakpoint whose `after`

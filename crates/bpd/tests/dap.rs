@@ -117,6 +117,7 @@ over_each_transport!(
     a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote,
     a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed,
     a_catchpoint_the_launch_carries_is_armed_before_the_program_runs_a_line,
+    a_catchpoint_whose_condition_raised_is_named_on_the_stop_it_made,
 );
 
 /// the scenarios about a signal: a `SIGTERM` is a unix thing, and so is the
@@ -1842,6 +1843,7 @@ fn a_catchpoint_set_before_the_launch_is_checked_when_the_program_starts_and_hol
         &serde_json::json!({ "catchpoints": [
             { "id": 1, "event": "open", "condition": "str(args[0]).endswith('made')" },
             { "id": 2, "event": "socket.conect" },
+            { "id": 3, "event": "open", "condition": "str(args[0]).endswith('made')" },
         ] }),
     );
     assert_eq!(set["success"], true, "{set}");
@@ -1865,6 +1867,15 @@ fn a_catchpoint_set_before_the_launch_is_checked_when_the_program_starts_and_hol
         .as_str()
         .expect("a stop is described");
     assert!(said.contains("`open(") && said.contains("made"), "{said}");
+    // which catchpoints made the stop, as data: a client acts on the one that
+    // fired — removing it once hit, counting it — and its ids are numbered apart
+    // from the breakpoints', so `hitBreakpointIds` cannot carry them. both of
+    // the two that matched, and not the one that was refused
+    assert_eq!(
+        stopped["body"]["bpdCatchpoints"],
+        serde_json::json!([1, 3]),
+        "{stopped}"
+    );
     assert!(
         !fixture.directory().join("made").exists(),
         "the file existed while the program was held at the event that opens it"
@@ -1883,6 +1894,41 @@ fn a_catchpoint_set_before_the_launch_is_checked_when_the_program_starts_and_hol
     client.event("exited");
     client.event("terminated");
     assert!(fixture.directory().join("made").exists());
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+fn a_catchpoint_whose_condition_raised_is_named_on_the_stop_it_made(transport: Transport) {
+    // the program is held because the condition could not say `false`, and the
+    // client is shown the catchpoint whose condition it was: the one to edit
+    let source = "import pathlib\n\
+                  target = pathlib.Path(__file__).with_name('made')\n\
+                  handle = open(target, 'w')\n\
+                  handle.close()\n";
+    let fixture = Fixture::new("opens", source);
+    let mut client = Client::start(transport);
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    let launched = client.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(),
+            "python": interpreter(),
+            "catchpoints": [
+                { "id": 4, "event": "open", "condition": "str(args[0]).endswith('made') and 1 / 0" },
+            ],
+        }),
+    );
+    assert_eq!(launched["success"], true, "{launched}");
+    client.event("initialized");
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    assert_eq!(stopped["body"]["reason"], "exception", "{stopped}");
+    assert_eq!(
+        stopped["body"]["bpdCatchpoints"],
+        serde_json::json!([4]),
+        "{stopped}"
+    );
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
 }
@@ -4045,10 +4091,23 @@ parse()
 raise RuntimeError("the end")  # uncaught
 "#;
 
-/// where a stop is, as the top frame's file and line
-fn stopped_at(client: &mut Client) -> (String, u64) {
+/// an exception stop's place, and the class rule that made it — `None` for
+/// one a filter made
+fn stopped_by(client: &mut Client) -> ((String, u64), Option<String>) {
+    let (place, rule, thread) = held_by(client);
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    (place, rule)
+}
+
+/// [`stopped_by`], with the program still held and the thread it is held on
+fn held_by(client: &mut Client) -> ((String, u64), Option<String>, serde_json::Value) {
     let stopped = client.event("stopped");
     assert_eq!(stopped["body"]["reason"], "exception", "{stopped}");
+    let rule = match &stopped["body"]["bpdExceptionClass"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(name) => Some(name.clone()),
+        other => panic!("a rule is named by its class's name, and this is {other}: {stopped}"),
+    };
     let thread = stopped["body"]["threadId"].clone();
     let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
     let top = &stack["body"]["stackFrames"][0];
@@ -4057,10 +4116,16 @@ fn stopped_at(client: &mut Client) -> (String, u64) {
         .unwrap_or_else(|| panic!("the top frame names its file: {stack}"))
         .to_string();
     let line = top["line"].as_u64().expect("the top frame has a line");
-    client.request("continue", &serde_json::json!({ "threadId": thread }));
-    (file, line)
+    ((file, line), rule, thread)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "it is one set of rules' whole life — launched with, stopped by \
+              and named, replaced while held and answered rule by rule, and \
+              outlived by the filters — and splitting it would split the \
+              program it drives"
+)]
 fn a_rule_per_class_comes_in_beside_the_filters_and_neither_replaces_the_other(
     transport: Transport,
 ) {
@@ -4099,7 +4164,7 @@ fn a_rule_per_class_comes_in_beside_the_filters_and_neither_replaces_the_other(
     // the `KeyError` by the rule for `LookupError`, and the `JSONDecodeError`
     // **inside json** although just-my-code is on: that rule said a library's
     // raise is a stop, which is the half DAP's own options cannot say
-    let (file, line) = stopped_at(&mut client);
+    let ((file, line), rule) = stopped_by(&mut client);
     assert_eq!(
         (file.as_str(), line),
         (
@@ -4107,6 +4172,10 @@ fn a_rule_per_class_comes_in_beside_the_filters_and_neither_replaces_the_other(
             u64::from(line_of(CLASSES, "# a KeyError"))
         )
     );
+    // and named by the rule that decided, which is the nearest class of the
+    // exception's that has one: a client applies that rule's settings to the
+    // stop rather than the filter's
+    assert_eq!(rule.as_deref(), Some("LookupError"));
     // nothing answers a launch's rules one by one, so a rule that will never
     // decide is said on the console, by the time the program has stopped
     let said = client.output();
@@ -4116,7 +4185,11 @@ fn a_rule_per_class_comes_in_beside_the_filters_and_neither_replaces_the_other(
         "a launch's alias is said, with the name that works: {said:?}"
     );
     // by path component, since windows names the same file `json\decoder.py`
-    let (file, _) = stopped_at(&mut client);
+    // held here while the rules are replaced: a program let go first raises
+    // its next `KeyError` before the replacement arrives, and the rule that
+    // decides it is still the old one
+    let ((file, _), rule, held) = held_by(&mut client);
+    assert_eq!(rule.as_deref(), Some("json.decoder.JSONDecodeError"));
     assert!(
         Path::new(&file).ends_with("json/decoder.py"),
         "the rule that takes library files stops where json raised, and stopped in {file}"
@@ -4164,11 +4237,12 @@ fn a_rule_per_class_comes_in_beside_the_filters_and_neither_replaces_the_other(
     // and the platform sends its filters again, as it does on any change. that
     // replaces its own half and not the rules
     client.request("setExceptionBreakpoints", &filters);
+    client.request("continue", &serde_json::json!({ "threadId": held }));
 
     // the `KeyError` by the rule that replaced the first two, nothing for the
     // `JSONDecodeError` the rules no longer name, and the uncaught one by the
     // platform's filter, which no rule touched
-    let (file, line) = stopped_at(&mut client);
+    let ((file, line), rule) = stopped_by(&mut client);
     assert_eq!(
         (file.as_str(), line),
         (
@@ -4176,11 +4250,13 @@ fn a_rule_per_class_comes_in_beside_the_filters_and_neither_replaces_the_other(
             u64::from(line_of(CLASSES, "# a KeyError"))
         )
     );
-    let (file, line) = stopped_at(&mut client);
+    assert_eq!(rule.as_deref(), Some("KeyError"));
+    let ((file, line), rule) = stopped_by(&mut client);
     assert_eq!(
         (file.as_str(), line),
         (program.as_str(), u64::from(line_of(CLASSES, "# uncaught")))
     );
+    assert_eq!(rule, None, "the filter made this stop, and no rule did");
     client.event("exited");
     client.event("terminated");
     client.request("disconnect", &serde_json::json!({}));

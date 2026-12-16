@@ -4470,19 +4470,10 @@ impl Adapter {
                 self.say(&format!("stop {}: {taken_off}\n", stop.stop))?;
             }
 
-            let (reason, description, breakpoints) = stopped_for(&stop.reason);
             let thread = self.threads.of(stop.thread);
             self.event(
                 "stopped",
-                &serde_json::json!({
-                    "reason": reason,
-                    "description": description,
-                    "text": description,
-                    "threadId": thread,
-                    "allThreadsStopped": whole_program,
-                    "hitBreakpointIds": breakpoints,
-                    "preserveFocusHint": false,
-                }),
+                &stopped_body(&stop.reason, thread, whole_program),
             )?;
         }
         Ok(())
@@ -5058,19 +5049,7 @@ fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
             ),
             Vec::new(),
         ),
-        StopReason::Raised { error, file, line } => (
-            "exception",
-            format!("{error} raised at {}", bpd_core::place(file, *line)),
-            Vec::new(),
-        ),
-        StopReason::Uncaught { error, file, line } => (
-            "exception",
-            format!(
-                "{error} is leaving the program at {}",
-                bpd_core::place(file, *line)
-            ),
-            Vec::new(),
-        ),
+        StopReason::Raised { .. } | StopReason::Uncaught { .. } => excepted(reason),
         // DAP has no reason of its own for it, and `entry` is what it is:
         // nothing of this process has run. that it is a **different process**
         // from the one the client launched is what the description is for — a
@@ -5140,6 +5119,85 @@ fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
         // been taught is reported as itself rather than as one it knows
         other => ("pause", format!("{other:?}"), Vec::new()),
     }
+}
+
+/// a `stopped` event's body, for a stop of `reason` on the client's `thread`
+fn stopped_body(reason: &StopReason, thread: i64, whole_program: bool) -> serde_json::Value {
+    let (said, description, breakpoints) = stopped_for(reason);
+    let mut body = serde_json::json!({
+        "reason": said,
+        "description": description,
+        "text": description,
+        "threadId": thread,
+        "allThreadsStopped": whole_program,
+        "hitBreakpointIds": breakpoints,
+        "preserveFocusHint": false,
+    });
+    if let Some(catchpoints) = catchpoints_of(reason) {
+        body[CATCHPOINTS_FIELD] = serde_json::json!(catchpoints);
+    }
+    if let StopReason::Raised {
+        rule: Some(rule), ..
+    }
+    | StopReason::Uncaught {
+        rule: Some(rule), ..
+    } = reason
+    {
+        body[EXCEPTION_CLASS_FIELD] = serde_json::json!(rule);
+    }
+    body
+}
+
+/// the field of a `stopped` event naming the catchpoints that made it
+///
+/// `hitBreakpointIds` is DAP's field for this and cannot carry them: a
+/// catchpoint's ids are numbered apart from the breakpoints', so an id there
+/// would name whichever breakpoint has the same number. MCP carries the same
+/// ids in the stop's reason
+const CATCHPOINTS_FIELD: &str = "bpdCatchpoints";
+
+/// the field of a `stopped` event naming the class rule that made an exception
+/// stop, by the name it was set with
+///
+/// absent for a stop a filter made. a client that holds settings per rule —
+/// conditions, a log message, a suspend policy of its own — applies that rule's
+/// to the stop rather than the filter's, and DAP has no field for it: the
+/// rules come in through `bpd/setExceptionClasses` and the launch's
+/// `exceptionClasses`, keyed by class, and `exceptionOptions` too. MCP carries
+/// it as `rule` in the stop's reason
+const EXCEPTION_CLASS_FIELD: &str = "bpdExceptionClass";
+
+/// the catchpoints a stop was made by, when a catchpoint made it
+///
+/// every one that matched the event for a catch, and the one whose expression
+/// raised for a stop that says so
+fn catchpoints_of(reason: &StopReason) -> Option<Vec<u32>> {
+    match reason {
+        StopReason::Caught { catchpoints, .. } => Some(catchpoints.clone()),
+        StopReason::CatchFailed { catchpoint, .. } => Some(vec![*catchpoint]),
+        _ => None,
+    }
+}
+
+/// what a client is told about an exception stop: where it was raised, or
+/// where it is leaving the program
+///
+/// the rule that made it is not in the description: it is a field of its own
+/// on the event, `bpdExceptionClass`, for a client to act on
+fn excepted(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
+    let description = match reason {
+        StopReason::Raised {
+            error, file, line, ..
+        } => format!("{error} raised at {}", bpd_core::place(file, *line)),
+        StopReason::Uncaught {
+            error, file, line, ..
+        } => format!(
+            "{error} is leaving the program at {}",
+            bpd_core::place(file, *line)
+        ),
+        other => unreachable!("`excepted` is only handed an exception stop, and got {other:?}"),
+    };
+    ("exception", description, Vec::new())
 }
 
 /// what a client is told about a stop a catchpoint made

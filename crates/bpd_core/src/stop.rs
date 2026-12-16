@@ -293,6 +293,10 @@ pub enum StopReason {
         file: String,
         /// the line it was raised on
         line: u32,
+        /// the class rule that made this a stop, by the name it was set with —
+        /// the nearest class of the exception's that has one — or none when
+        /// the `raised` filter did. see [`crate::ExceptionClass`]
+        rule: Option<String>,
     },
 
     /// an exception is leaving the program, and nothing will catch it
@@ -310,6 +314,9 @@ pub enum StopReason {
         file: String,
         /// the line of it the exception is leaving from
         line: u32,
+        /// the class rule that made this a stop, or none when the `uncaught`
+        /// filter did — as [`StopReason::Raised`]'s
+        rule: Option<String>,
     },
 
     /// this process is a forked child, and it has just become a session of its

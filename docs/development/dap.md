@@ -914,6 +914,15 @@ a rule of the same class decides in place of is `failed` and says so. a debugged
 child starts with the rules its parent holds when it forks, not the ones the
 parent was launched with
 
+**a stop names the rule that made it.** an exception stop a rule made carries
+`bpdExceptionClass` on its `stopped` event, the rule's `name` as it was set — a
+`KeyError` stopped by the rule for `LookupError` names `LookupError` — and one a
+filter made has no such field. a client that keeps settings per rule, a
+condition or a suspend policy of its own, applies that rule's to the stop rather
+than the filter's. DAP's `stopped` has nowhere for it: `hitBreakpointIds` names
+breakpoints, and a rule is keyed by its class. MCP's stop has the same name as
+`rule` in its reason, `null` for a filter's
+
 **finding out whether a bpd has it**: send `bpd/setExceptionClasses`. a bpd
 without it refuses it as `` bpd's DAP adapter does not implement
 `bpd/setExceptionClasses` ``, and ignores `exceptionClasses` in a launch —
@@ -1438,7 +1447,11 @@ request of its own in before `configurationDone` — see
 [catchpoints](catchpoints.md#over-dap-in-the-launch). a catch stops with
 `reason: "catchpoint"` and no `hitBreakpointIds`, because a catchpoint's id is
 not a breakpoint's — and a catchpoint whose condition raised with `exception`,
-which `exceptionInfo` answers. one whose `suspend` is `all` holds the program as
+which `exceptionInfo` answers. either carries `bpdCatchpoints`, the ids of the
+catchpoints that made it: every one that matched the event, or the one whose
+expression raised. that is the field a client acts on a catchpoint by — removing
+it once hit, say — where it would read `hitBreakpointIds` for a breakpoint, and
+MCP gives the same ids in the stop's reason. one whose `suspend` is `all` holds the program as
 a breakpoint's does. a catch on a thread with no python frame stops with no
 stack at all, and a `next` from it is refused. an event a catchpoint names and
 bpd did not stop at — a subinterpreter's, or one bpd failed deciding — is said

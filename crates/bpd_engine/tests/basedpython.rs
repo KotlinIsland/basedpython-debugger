@@ -562,7 +562,10 @@ fn an_exception_of_the_build_is_reported_in_by_lines_all_the_way_down() {
 
     let (reason, _) = run_to_stop(&mut debuggee);
 
-    let StopReason::Uncaught { error, file, line } = &reason else {
+    let StopReason::Uncaught {
+        error, file, line, ..
+    } = &reason
+    else {
         panic!("it was supposed to stop where the exception leaves: {reason:?}")
     };
     assert_eq!(Path::new(file), build.source);

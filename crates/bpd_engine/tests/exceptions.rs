@@ -276,6 +276,7 @@ fn raises_in(debuggee: &mut Debuggee, file: &Path) -> Vec<(String, u32)> {
                     error,
                     line,
                     file: raised_in,
+                    ..
                 } => {
                     if Path::new(&raised_in) == file {
                         raised.push((error.kind, line));
@@ -320,7 +321,10 @@ fn an_exception_caught_inside_a_library_is_not_an_uncaught_one() {
     // library doing its ordinary work looks like. a debugger that decided at
     // the raise would have stopped for it
     let reason = next_stop(&mut debuggee);
-    let StopReason::Uncaught { error, file, line } = &reason else {
+    let StopReason::Uncaught {
+        error, file, line, ..
+    } = &reason
+    else {
         panic!("expected an uncaught exception, got {reason:?}")
     };
     assert_eq!(error.kind, "ValueError");
@@ -377,7 +381,10 @@ fn a_raise_stops_in_the_frame_that_raised_it() {
     let mut debuggee = armed(&fixture, CAUGHT, true, false);
 
     let reason = next_stop(&mut debuggee);
-    let StopReason::Raised { error, file, line } = &reason else {
+    let StopReason::Raised {
+        error, file, line, ..
+    } = &reason
+    else {
         panic!("expected a raise, got {reason:?}")
     };
     assert_eq!(error.kind, "KeyError");

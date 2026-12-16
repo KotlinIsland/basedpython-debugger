@@ -304,7 +304,10 @@ fn an_exception_the_program_does_not_catch_stops_in_its_outermost_frame() {
             Running::Stopped { stop, .. } => stop.reason,
             other => panic!("expected the exception to stop the program, got {other:?}"),
         };
-        let StopReason::Uncaught { error, file, line } = &reason else {
+        let StopReason::Uncaught {
+            error, file, line, ..
+        } = &reason
+        else {
             panic!("expected an uncaught exception, got {reason:?}")
         };
         assert_eq!(error.kind, "ValueError");
@@ -361,7 +364,10 @@ fn an_exception_the_launchers_code_raises_into_the_program_stops_where_it_arrive
         Running::Stopped { stop, .. } => stop.reason,
         other => panic!("expected the import's failure to stop the program, got {other:?}"),
     };
-    let StopReason::Raised { error, file, line } = &reason else {
+    let StopReason::Raised {
+        error, file, line, ..
+    } = &reason
+    else {
         panic!("expected a raise, got {reason:?}")
     };
     assert_eq!(error.kind, "ImportError");
