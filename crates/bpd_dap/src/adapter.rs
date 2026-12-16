@@ -2937,6 +2937,16 @@ impl Adapter {
                         fields.remove("unbound");
                     }
                 }
+                if scope == Scope::Global {
+                    let shadowing = self.frame_names(frame)?;
+                    for variable in &mut listed {
+                        if let Some(name) = variable["name"].as_str()
+                            && !shadowing.iter().any(|bound| bound == name)
+                        {
+                            named_for_evaluation(variable);
+                        }
+                    }
+                }
                 listed
             }
             Handle::Locals { frame } => self.read_locals(frame)?,
@@ -3058,6 +3068,11 @@ impl Adapter {
             listed.extend(read);
             unbound.extend(names);
         }
+        // a frame's own names are evaluated against its `f_locals`, which is
+        // where these three were read from, so the name reads what was shown
+        for variable in &mut listed {
+            named_for_evaluation(variable);
+        }
         if !unbound.is_empty() {
             listed.push(serde_json::json!({
                 "name": "(not bound yet)",
@@ -3069,6 +3084,38 @@ impl Adapter {
             }));
         }
         Ok(listed)
+    }
+
+    /// the names a frame's local, cell and free scopes hold something under
+    ///
+    /// what shadows a module name in the frame: an expression evaluated there
+    /// reads `f_locals` first. read for the names alone, as [`Self::scope_holding`]
+    /// reads them
+    fn frame_names(&mut self, frame: FrameId) -> Result<Vec<String>, Aborted> {
+        let mut names = Vec::new();
+        for scope in [Scope::Local, Scope::Cell, Scope::Free] {
+            let read = match self.ask(Request::Variables {
+                frame,
+                scope,
+                detail: Detail {
+                    depth: 0,
+                    text: 0,
+                    budget: u32::MAX,
+                    attributes: false,
+                    repr: false,
+                    ..self.configuration().variables
+                },
+                selection: Selection {
+                    names: None,
+                    objects: None,
+                },
+            })? {
+                Response::Variables(read) => read,
+                other => unreachable!("a scope read was answered with {other:?}"),
+            };
+            names.extend(read.entries.into_iter().map(|entry| entry.name));
+        }
+        Ok(names)
     }
 
     /// which of a frame's local, cell and free scopes has this name
@@ -5567,6 +5614,41 @@ fn left_out(omitted: &bpd_core::Omitted) -> serde_json::Value {
         "value": omitted.to_string(),
         "variablesReference": 0,
     })
+}
+
+/// give a top-level variable its name as its `evaluateName`, when that name
+/// is one python reads back as the same key
+///
+/// only for a name the caller knows the frame resolves to this variable, and
+/// only an ascii identifier that is not a keyword. a module's namespace can
+/// hold any string as a key, and python normalises an identifier with NFKC as
+/// it reads one, so a name outside ascii could be read as another key. a value
+/// inside one is given none: bpd reads it out of the object's storage, and an
+/// expression like `items[0]` or `shape.name` asks the object, which can answer
+/// with something else
+fn named_for_evaluation(variable: &mut serde_json::Value) {
+    let Some(name) = variable["name"].as_str() else {
+        return;
+    };
+    if is_a_plain_name(name) {
+        variable["evaluateName"] = serde_json::Value::String(name.to_string());
+    }
+}
+
+/// an ascii python identifier that is not a keyword
+fn is_a_plain_name(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield",
+    ];
+    let mut characters = name.chars();
+    characters
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && characters.all(|rest| rest == '_' || rest.is_ascii_alphanumeric())
+        && !KEYWORDS.contains(&name)
 }
 
 /// one DAP variable

@@ -497,6 +497,27 @@ what `obj.name` reads without running anything. each class is read through
 `type`'s own `__mro__` and `__dict__` descriptors rather than by looking them up
 on it, which would go through a metaclass the program wrote
 
+**a name gets an `evaluateName` when evaluating it reads what was shown.** that
+field is what a client's "add to watches" and "copy as expression" put in front
+of the person, so it is given only where the expression and the line agree:
+
+- a name of `locals` has one. an expression is evaluated against the frame's
+    `f_locals`, which is where the three scopes were read from
+- a name of `global` has one unless the frame binds the same name itself —
+    a `shadow` of the module's in a frame that assigned its own `shadow` would
+    evaluate to the frame's. the frame's names are read for this with nothing
+    opened and no `repr`, as a write's scope is found
+- a module key that is not an ascii identifier, or is a keyword, has none: a
+    namespace holds any string, python normalises a non-ascii identifier with
+    NFKC as it reads it, and `class` does not parse
+- a value **inside** one has none. bpd reads an item or an attribute out of the
+    object's storage, and `items[0]` or `shape.name` asks the object, which can
+    answer with something else — the reason a read runs none of the program's
+    code is the reason the expression is not offered as its equal
+
+pinned by `a_name_a_client_can_evaluate_is_given_and_one_it_would_misread_is_not`,
+which evaluates every name it was given and compares the answer with the line
+
 a container's line is **what it holds**, written the way the program would
 print it — `[1.0, 3.5]`, `{'k': [1.0, 3.5]}`, `(1,)`, `set()`,
 `deque([1, 2])` — up to about a hundred characters, with what does not fit or

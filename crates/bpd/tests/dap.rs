@@ -118,6 +118,7 @@ over_each_transport!(
     a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed,
     a_catchpoint_the_launch_carries_is_armed_before_the_program_runs_a_line,
     a_catchpoint_whose_condition_raised_is_named_on_the_stop_it_made,
+    a_name_a_client_can_evaluate_is_given_and_one_it_would_misread_is_not,
 );
 
 /// the scenarios about a signal: a `SIGTERM` is a unix thing, and so is the
@@ -3495,6 +3496,132 @@ def total_area(shapes):
 
 total_area([Square(2.0), Square(3.0)])
 "#;
+
+/// a frame whose names a client could evaluate, and module keys it could not
+const NAMED: &str = r#"TOTAL = 3
+shadow = "the module's"
+globals()["not-a-name"] = 1
+globals()["class"] = 2
+
+
+def work(items):
+    shadow = "the frame's"
+
+    def inner():
+        return items
+
+    count = len(items)  # held here
+    return count, shadow, inner
+
+
+work([1, 2])
+"#;
+
+fn a_name_a_client_can_evaluate_is_given_and_one_it_would_misread_is_not(transport: Transport) {
+    // an `evaluateName` is what "add to watches" and "copy as expression" put
+    // in front of the person, and the value it evaluates to has to be the one
+    // the view showed. so a frame's own names have one — evaluated against the
+    // frame's `f_locals`, where they live — and a module name the frame shadows
+    // has none, because evaluating it would read the frame's. a key of the
+    // module's namespace that is not a name has none either
+    let fixture = Fixture::new("named", NAMED);
+    let mut client = Client::start(transport);
+    client.request("initialize", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": fixture.path() },
+            "breakpoints": [ { "line": line_of(NAMED, "# held here") } ],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    let thread = stopped["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    let frame = stack["body"]["stackFrames"][0]["id"].clone();
+    let scopes = client.request("scopes", &serde_json::json!({ "frameId": frame }));
+    let locals = client.request(
+        "variables",
+        &serde_json::json!({ "variablesReference": scopes["body"]["scopes"][0]["variablesReference"] }),
+    );
+    let module = client.request(
+        "variables",
+        &serde_json::json!({ "variablesReference": scopes["body"]["scopes"][1]["variablesReference"] }),
+    );
+
+    // every name given one evaluates, in the frame, to the value shown
+    let mut given = Vec::new();
+    for read in [&locals, &module] {
+        for shown in read["body"]["variables"]
+            .as_array()
+            .expect("variables are a list")
+        {
+            let Some(expression) = shown["evaluateName"].as_str() else {
+                continue;
+            };
+            let evaluated = client.request(
+                "evaluate",
+                &serde_json::json!({ "expression": expression, "frameId": frame, "context": "watch" }),
+            );
+            // the text for a plain value, and the type for one that opens: a
+            // container's line is rendered against the read's byte budget,
+            // which an evaluation spends differently
+            let (said, showed) = if shown["variablesReference"] == 0 {
+                (&evaluated["body"]["result"], &shown["value"])
+            } else {
+                (&evaluated["body"]["type"], &shown["type"])
+            };
+            assert_eq!(
+                said, showed,
+                "`{expression}` evaluates to something other than the value shown: \
+                 {evaluated} against {shown}"
+            );
+            given.push(expression.to_string());
+        }
+    }
+    for name in ["items", "shadow", "inner", "TOTAL"] {
+        assert!(
+            given.contains(&name.to_string()),
+            "`{name}` has an evaluateName: {given:?}"
+        );
+    }
+    assert_eq!(
+        variable(&locals, "shadow")["evaluateName"],
+        "shadow",
+        "the frame's own `shadow` is the one the name reads: {locals}"
+    );
+    for name in ["shadow", "not-a-name", "class"] {
+        assert!(
+            variable(&module, name)["evaluateName"].is_null(),
+            "the module's `{name}` cannot be evaluated by that name in this frame: {module}"
+        );
+    }
+
+    // and a value inside one has none: bpd read it out of the object's storage,
+    // and `items[0]` would ask the object for it
+    let items = client.request(
+        "variables",
+        &serde_json::json!({ "variablesReference": variable(&locals, "items")["variablesReference"] }),
+    );
+    for inside in items["body"]["variables"]
+        .as_array()
+        .expect("variables are a list")
+    {
+        assert!(inside["evaluateName"].is_null(), "{items}");
+    }
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
 
 fn a_frames_names_are_one_list_and_an_object_shows_what_its_class_gives_it(transport: Transport) {
     // measured on PyCharm 263.7607's own python debugger with the same frame:
