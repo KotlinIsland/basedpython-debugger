@@ -33,6 +33,50 @@ by name, and stops
 bpd doctor python3.14
 ```
 
+and `--json` gives the same report as one object on stdout, for a program to
+read — an IDE deciding which interpreters to offer an attach for asks bpd rather
+than comparing versions itself, which would miss `PYTHON_DISABLE_REMOTE_DEBUG`
+and a bpd that cannot attach on this machine:
+
+```sh
+bpd doctor --json python3.14
+```
+
+```json
+{
+  "interpreter": "python3.14",
+  "executable": "/usr/local/bin/python3.14",
+  "version": "3.14.2",
+  "minimum": "3.13.0",
+  "implementation": "cpython",
+  "free_threaded": false,
+  "debug_build": false,
+  "ext_suffix": ".cpython-314-darwin.so",
+  "monitoring": true,
+  "debuggable": true,
+  "refused": null,
+  "attach": {
+    "available": true,
+    "interpreter": "available",
+    "minimum": "3.14.0",
+    "unable": null,
+    "says": "attaching to an already running process is available: `bpd attach <pid>`"
+  }
+}
+```
+
+the verdict and the exit status are the text report's. `refused` is the
+sentence the text report prints on stderr, causes and all, and is `null` when
+the interpreter can be debugged; an interpreter that could not be run at all is
+reported as `interpreter`, `debuggable: false` and `refused` alone, since nothing
+else was learned. nothing goes to stderr. `attach` keeps the two halves apart:
+`interpreter` is PEP 768's state in it — `available`, `missing_api` or
+`disabled_by_environment` — and `unable` is what stands in the way of **this**
+bpd on this machine, `null` when nothing does. `available` is true only when the
+interpreter can be debugged and neither half stands in the way. whether one
+given process can be attached to is still known only by trying it, as
+[attaching to a running program](attach.md) says
+
 ## why 3.13 and not 3.12
 
 PEP 669 landed in **3.12**, so 3.12 is the version a compatibility-minded

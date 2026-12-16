@@ -120,6 +120,152 @@ fn an_unsupported_interpreter_is_reported_before_it_is_refused() {
     }
 }
 
+/// `bpd doctor --json <interpreter>`: its exit status and what it printed,
+/// parsed
+fn doctor_json(interpreter: &str) -> (std::process::ExitStatus, serde_json::Value, String) {
+    doctor_json_with(BPD.as_ref(), interpreter)
+}
+
+fn doctor_json_with(
+    bpd: &std::path::Path,
+    interpreter: &str,
+) -> (std::process::ExitStatus, serde_json::Value, String) {
+    let output = Command::new(bpd)
+        .args(["doctor", "--json", interpreter])
+        .output()
+        .expect("the binary was built by the same cargo invocation as this test");
+    let stdout = String::from_utf8(output.stdout).expect("bpd writes utf8");
+    let report = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("`--json` printed something that is not json ({error}):\n{stdout}")
+    });
+    (
+        output.status,
+        report,
+        String::from_utf8(output.stderr).expect("bpd writes utf8"),
+    )
+}
+
+#[test]
+fn the_json_report_says_what_the_text_one_does_for_every_interpreter_present() {
+    // what a program reads instead of the prose: the same probe, the same
+    // verdict, the same exit status, and the attach answer that names both the
+    // interpreter's half and this bpd's
+    let entitled = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    for (bpd, capabilities) in [std::path::Path::new(BPD), &entitled]
+        .into_iter()
+        .flat_map(|bpd| {
+            bpd_test::discovered()
+                .all()
+                .iter()
+                .map(move |capabilities| (bpd, capabilities))
+        })
+    {
+        let path = capabilities.executable.display().to_string();
+        let (status, report, stderr) = doctor_json_with(bpd, &path);
+        // probed by the path doctor was given, which is what its refusal names
+        let debuggable = bpd_core::python::Capabilities::probe(std::path::Path::new(&path))
+            .expect("an interpreter that was discovered can be probed again")
+            .require_debuggable();
+
+        assert_eq!(status.success(), debuggable.is_ok(), "{report}");
+        assert!(stderr.is_empty(), "everything goes in the report: {stderr}");
+        assert_eq!(report["executable"], path, "{report}");
+        assert_eq!(
+            report["version"],
+            capabilities.version.to_string(),
+            "{report}"
+        );
+        assert_eq!(
+            report["implementation"],
+            capabilities.implementation.to_string(),
+            "{report}"
+        );
+        assert_eq!(
+            report["free_threaded"], capabilities.free_threaded,
+            "{report}"
+        );
+        assert_eq!(report["monitoring"], capabilities.monitoring, "{report}");
+        assert_eq!(report["debuggable"], debuggable.is_ok(), "{report}");
+        match &debuggable {
+            Ok(()) => assert!(report["refused"].is_null(), "{report}"),
+            Err(error) => assert_eq!(report["refused"], error.to_string(), "{report}"),
+        }
+
+        let attach = &report["attach"];
+        let interpreter = match capabilities.remote_debug {
+            bpd_core::python::RemoteDebug::Available => "available",
+            bpd_core::python::RemoteDebug::MissingApi => "missing_api",
+            bpd_core::python::RemoteDebug::DisabledByEnvironment => "disabled_by_environment",
+        };
+        assert_eq!(attach["interpreter"], interpreter, "{report}");
+        // on macos what stands in the way is the binary's own signature, so the
+        // copy signed with the entitlement has nothing and the one cargo linked
+        // is named. elsewhere it is the machine's, the same for both
+        #[cfg(target_os = "macos")]
+        let unable = (bpd != entitled).then(|| {
+            let said = attach["unable"].as_str().expect("a reason is a sentence");
+            assert!(said.contains(&bpd.display().to_string()), "{report}");
+            said.to_string()
+        });
+        #[cfg(not(target_os = "macos"))]
+        let unable = bpd_engine::attach::unable();
+        assert_eq!(attach["unable"], serde_json::json!(unable), "{report}");
+        assert_eq!(
+            attach["available"],
+            debuggable.is_ok() && interpreter == "available" && unable.is_none(),
+            "{report}"
+        );
+        assert!(
+            attach["says"].as_str().is_some_and(|says| !says.is_empty()),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn the_json_report_says_an_environment_that_disables_attaching() {
+    // the one thing a version check cannot see: a program started from an
+    // environment with `PYTHON_DISABLE_REMOTE_DEBUG` set refuses every attach
+    let discovered = bpd_test::discovered();
+    let Some(capabilities) = discovered.require().into_iter().find(|capabilities| {
+        capabilities.remote_debug != bpd_core::python::RemoteDebug::MissingApi
+    }) else {
+        panic!("no interpreter here has PEP 768, so this cannot be measured")
+    };
+    let output = Command::new(BPD)
+        .args(["doctor", "--json"])
+        .arg(&capabilities.executable)
+        .env("PYTHON_DISABLE_REMOTE_DEBUG", "1")
+        .output()
+        .expect("the binary was built by the same cargo invocation as this test");
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("`--json` prints json");
+    assert!(
+        output.status.success(),
+        "the interpreter is still debuggable: {report}"
+    );
+    assert_eq!(
+        report["attach"]["interpreter"], "disabled_by_environment",
+        "{report}"
+    );
+    assert_eq!(report["attach"]["available"], false, "{report}");
+}
+
+#[test]
+fn the_json_report_of_an_interpreter_that_is_not_there_is_json() {
+    let (status, report, stderr) = doctor_json("/nonexistent/python");
+    assert!(!status.success());
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(report["interpreter"], "/nonexistent/python", "{report}");
+    assert_eq!(report["debuggable"], false, "{report}");
+    let refused = report["refused"].as_str().expect("a refusal is a sentence");
+    assert!(
+        refused.contains("/nonexistent/python") && refused.contains("caused by"),
+        "the refusal names what could not run and why, as the text report does: {refused}"
+    );
+    assert!(report["version"].is_null(), "nothing was probed: {report}");
+}
+
 #[test]
 fn the_binary_reports_its_own_version() {
     let output = Command::new(BPD)
