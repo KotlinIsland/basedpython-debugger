@@ -1190,6 +1190,24 @@ fn on_py_throw<'py>(
     Ok(python.None().into_bound(python))
 }
 
+/// whether this process is running its program rather than still starting
+///
+/// only an `exec`'d child can be starting: see [`children::begun`]
+#[cfg(unix)]
+fn program_begun() -> bool {
+    children::begun()
+}
+
+/// the same where there is no `fork`
+///
+/// not a stand-in for unwritten work: `Request::DebugChildren` is **refused** on
+/// a platform with no `fork`, so the agent is only ever in the process bpd
+/// launched or attached to, which is running its program from the first event
+#[cfg(not(unix))]
+const fn program_begun() -> bool {
+    true
+}
+
 /// the `PY_UNWIND` callback, armed for the program while anything needs it
 ///
 /// two things do, and they are unrelated: a step whose frame is being left by
@@ -1241,8 +1259,8 @@ fn on_py_unwind<'py>(
     }
 
     // an `exec`'d child that has not begun its program is the interpreter
-    // starting, and it catches what it raises: see [`children::begun`]
-    if exceptions::uncaught_armed() && children::begun() {
+    // starting, and it catches what it raises: see [`program_begun`]
+    if exceptions::uncaught_armed() && program_begun() {
         let frame = events::current_frame(python)?;
         let caller = frame.getattr("f_back")?;
         // no frame above this one that bpd would ever report, so nothing left

@@ -388,6 +388,9 @@ unsafe extern "C" fn saw(
         SEEN_OURS.store(true, Ordering::SeqCst);
         return 0;
     }
+    // there is no child to be starting where there is no `fork`: see
+    // `program_begun` in the crate root
+    #[cfg(unix)]
     crate::children::audited(name);
     let watched = WATCHED
         .get()
