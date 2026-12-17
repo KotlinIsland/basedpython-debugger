@@ -32,8 +32,14 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: python
         with:
           python-version: "3.14"
+      # the agent's restored build names the interpreter it was built against,
+      # which goes when setup-python moves to a new patch release: see the
+      # `test` job
+      - name: pin pyo3's configuration to this interpreter
+        run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: true
@@ -178,7 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           for python in python3.13 python3.14; do
-            PYO3_PYTHON=$python cargo build -p bpd_agent
+            PYO3_PYTHON=$python PYO3_ENVIRONMENT_SIGNATURE=$(command -v "$python") cargo build -p bpd_agent
             tag=$("$python" -c 'import sys, sysconfig; print("%d.%d%s" % (sys.version_info[0], sys.version_info[1], "t" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""))')
             mkdir -p "target/debug/agents/$tag"
             cp target/debug/libbpd_agent.so "target/debug/agents/$tag/"
@@ -291,8 +297,14 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: python
         with:
           python-version: "3.14"
+      # the agent's restored build names the interpreter it was built against,
+      # which goes when setup-python moves to a new patch release: see the
+      # `test` job
+      - name: pin pyo3's configuration to this interpreter
+        run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
       # `@vscode/test-electron` declares node 22 or newer
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -333,8 +345,14 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: python
         with:
           python-version: "3.14"
+      # the agent's restored build names the interpreter it was built against,
+      # which goes when setup-python moves to a new patch release: see the
+      # `test` job
+      - name: pin pyo3's configuration to this interpreter
+        run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
       # the IntelliJ Platform 2026.2 is compiled for java 25, and `product-info.json`
       # refuses anything older. the jetbrains distribution lists its releases
       # through the github api, authenticated only by `GITHUB_TOKEN` in the
@@ -387,8 +405,14 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: python
         with:
           python-version: "3.14"
+      # the agent's restored build names the interpreter it was built against,
+      # which goes when setup-python moves to a new patch release: see the
+      # `test` job
+      - name: pin pyo3's configuration to this interpreter
+        run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
       # `bpd_test::django` installs django 6.1 with `uv pip install` — the
       # django tests refuse to run rather than skip when it is missing, which
       # is how six of them failed here on the first push. it is not in the
@@ -432,8 +456,14 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        id: python
         with:
           python-version: "3.14"
+      # the agent's restored build names the interpreter it was built against,
+      # which goes when setup-python moves to a new patch release: see the
+      # `test` job
+      - name: pin pyo3's configuration to this interpreter
+        run: echo "PYO3_ENVIRONMENT_SIGNATURE=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"
       # the overhead benchmark runs real programs under bpd, so it needs the
       # agent — and `cargo bench` builds in the release profile, where a plain
       # `cargo build` leaves nothing
