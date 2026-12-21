@@ -136,9 +136,9 @@ pub fn serve(
             Err(error) => break Err(error),
             // a notification carries no id, so JSON-RPC allows no answer to
             // one and there is nothing to say about an unknown one. nothing is
-            // gated on `notifications/initialized` either: MCP lets a client
-            // send requests before the handshake finishes, and a server that
-            // refused them would be refusing a conforming client
+            // gated on `notifications/initialized`: what the handshake
+            // revisions ask a client to wait for is the answer to its
+            // `initialize`, and that is what [`Server::handshaken`] records
             Ok(Some(Incoming::Notification { .. })) => {}
             Ok(Some(Incoming::Unusable { id, reason })) => {
                 // answered under a null id when there was none, which is what
@@ -202,6 +202,12 @@ struct Server<'a> {
     catching: Vec<bpd_core::Catchpoint>,
     /// the data breakpoints last asked for, for the same reason
     requested_data: Vec<DataBreakpoint>,
+    /// whether an `initialize` has been answered
+    ///
+    /// the one thing this server remembers about the protocol between
+    /// requests, and it is the client's own declaration that it speaks a
+    /// handshake revision. a 2026-07-28 request never consults it
+    handshaken: bool,
 }
 
 impl<'a> Server<'a> {
@@ -214,6 +220,7 @@ impl<'a> Server<'a> {
             requested: Vec::new(),
             catching: Vec::new(),
             requested_data: Vec::new(),
+            handshaken: false,
         }
     }
 
@@ -222,7 +229,7 @@ impl<'a> Server<'a> {
         method: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, Refused> {
-        let era = era_of(method, params)?;
+        let era = era_of(method, params, self.handshaken)?;
         if !era.methods().contains(&method) {
             return Err(Refused::new(
                 code::METHOD_NOT_FOUND,
@@ -230,7 +237,10 @@ impl<'a> Server<'a> {
             ));
         }
         let (answered, cached) = match method {
-            "initialize" => (initialize(params), Cached::Not),
+            "initialize" => {
+                self.handshaken = true;
+                (initialize(params), Cached::Not)
+            }
             "ping" => (serde_json::json!({}), Cached::Not),
             "server/discover" => (discover(), Cached::Public),
             "tools/list" => {
@@ -1291,32 +1301,53 @@ impl<'a> Server<'a> {
 
     /// ask one session for something, rendering a failure as a tool failure
     ///
-    /// the address comes from two places and they are not equals. a request
-    /// that is about a **stop** belongs to the session that stop was reported
-    /// from, and the stop carries it — which is unforgeable, because the engine
-    /// names a stop on the connection it arrived on. the `session` argument
-    /// every such tool takes is what a request about the *program* is addressed
-    /// by, and what a stop number is unique within
+    /// every such tool names its session, and that is the whole of the address.
+    /// a stop number counts within one session — every agent counts its stops
+    /// from one — so the stop a request is about is looked for among the named
+    /// session's own stops, never resolved across all of them first. a number
+    /// the named session does not hold is refused naming that session, even
+    /// when another session holds a stop with that number: that stop is another
+    /// program's, and answering about it, or saying the call is about it, would
+    /// be reading the number as unique where it is not
     ///
-    /// so the two are checked against each other rather than one overriding the
-    /// other. an argument that disagrees with the stop is a caller that believes
-    /// something false about which program it is looking at, and answering
-    /// either way would confirm half of it
+    /// a program that has ended is the engine's to answer, since how it ended is
+    /// what the caller has to be told
     fn ask_in(&mut self, handle: &str, request: Request) -> Result<Response, String> {
         let wanted = request.name();
         let named = self.session_named(handle, wanted)?;
-        let asked = Addressed::of(request, &self.held_stops());
-        if let Some(by_stop) = asked.session
-            && by_stop != named
+        if let Some(stop) = request.stop()
+            && self.ended(Some(named)).is_none()
         {
-            return Err(format!(
-                "{wanted} names {named} and is about a stop that was reported \
-                 from {by_stop}. a stop belongs to the session it arrived on \
-                 and that is not something an argument can change — name \
-                 {by_stop}, or a stop of {named}"
-            ));
+            let held = self.held_stops();
+            let its: Vec<u64> = held
+                .iter()
+                .filter(|held| held.session == named)
+                .map(|held| held.stop)
+                .collect();
+            if !its.contains(&stop) {
+                let others: Vec<String> = held
+                    .iter()
+                    .filter(|held| held.stop == stop)
+                    .map(|held| held.session.to_string())
+                    .collect();
+                let elsewhere = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " — the stop {stop} that is held is {}'s, which is \
+                         another program's",
+                        others.join(" and ")
+                    )
+                };
+                return Err(format!(
+                    "{named} holds no stop {stop}: the stops it holds now are \
+                     {its:?}. a stop number counts within the session that \
+                     reported it{elsewhere}. a stop ends when its thread is \
+                     resumed, and the thread has run on since"
+                ));
+            }
         }
-        let asked = Addressed::to(named, asked.request);
+        let asked = Addressed::to(named, request);
         let Self { session, said, .. } = self;
         let session = session.as_mut().ok_or_else(|| NO_PROGRAM.to_string())?;
         session
@@ -1329,9 +1360,11 @@ impl<'a> Server<'a> {
     /// every tool that is about a program names its session, because MCP's
     /// 2026-07-28 revision keeps no state between requests that a request does
     /// not name — and because a stop number alone is unique in one session and
-    /// no further. a handle another process minted, or one of a session that has
-    /// ended, is refused here rather than resolved to the nearest, for the
-    /// reason [`bpd_core::only_session`] refuses an id nothing holds
+    /// no further. a handle another process minted, or one of a session this
+    /// server has let go of, is refused here rather than resolved to the
+    /// nearest, for the reason [`bpd_core::only_session`] refuses an id nothing
+    /// holds. a session whose program has ended is not let go of until
+    /// `terminate` or `detach`, and is answered with how it ended
     fn session_named(&self, handle: &str, wanted: &'static str) -> Result<SessionId, String> {
         let named = SessionId::from_handle(handle).map_err(|error| error.to_string())?;
         if self.session.is_none() {
@@ -1488,8 +1521,8 @@ fn initialize(params: &serde_json::Value) -> serde_json::Value {
 
 /// the answer to `server/discover`
 ///
-/// what `initialize` said, said in 2026-07-28's shape: every revision this
-/// server speaks rather than the one picked, and the identity in `_meta`, which
+/// what `initialize` said, said in 2026-07-28's shape: the revisions a request
+/// may name rather than the one picked, and the identity in `_meta`, which
 /// [`finish`] puts on every answer of the revision
 fn discover() -> serde_json::Value {
     serde_json::json!({
@@ -2629,6 +2662,12 @@ mod tests {
         // "method not found" would be reading a manifest that is a lie
         let mut nothing = Nothing;
         let mut server = Server::new(&mut nothing);
+        server
+            .answer(
+                "initialize",
+                &serde_json::json!({ "protocolVersion": LEGACY_VERSION }),
+            )
+            .expect("a handshake revision is answered");
         for (capability, method) in [
             ("tools", "tools/list"),
             ("resources", "resources/list"),
@@ -2658,7 +2697,7 @@ mod tests {
             .expect("discover is the one method every 2026-07-28 server answers");
         assert_eq!(
             discovered["supportedVersions"],
-            serde_json::json!(SUPPORTED)
+            serde_json::json!([crate::PROTOCOL_VERSION])
         );
         let declared = &discovered["capabilities"];
         for (declared, method) in [
@@ -2710,6 +2749,161 @@ mod tests {
         fn attach(&mut self, pid: u32) -> Result<Box<dyn Session>, crate::session::Failed> {
             panic!("nothing here attaches to a program, and one asked for pid {pid}")
         }
+    }
+
+    /// two sessions of one debuggee, each holding the stops it is given
+    ///
+    /// it answers a stack with no frames and records which session each
+    /// request was addressed to, which is the thing under test
+    struct Two {
+        held: Vec<Stop>,
+        asked: Arc<Mutex<Vec<Addressed>>>,
+    }
+
+    impl Session for Two {
+        fn dispatch(
+            &mut self,
+            asked: Addressed,
+            _reporting: &mut dyn Reporting,
+        ) -> Result<Response, crate::session::Failed> {
+            self.asked
+                .lock()
+                .expect("nothing panics while holding it")
+                .push(asked);
+            Ok(Response::Stack(bpd_core::Stack {
+                in_a_task: false,
+                scheduling_cut: false,
+                scheduled_by: Vec::new(),
+                frames: Vec::new(),
+                depth: 0,
+                mode: bpd_core::Mode::NonStop,
+            }))
+        }
+
+        fn held(&self) -> Vec<Stop> {
+            self.held.clone()
+        }
+
+        fn sessions(&self) -> Vec<bpd_core::Joined> {
+            [session(1), session(2)]
+                .into_iter()
+                .map(|session| bpd_core::Joined {
+                    session,
+                    ours: true,
+                    held: self
+                        .held
+                        .iter()
+                        .filter(|held| held.session == session)
+                        .cloned()
+                        .collect(),
+                    exit: None,
+                })
+                .collect()
+        }
+
+        fn ended(&self, _session: Option<SessionId>) -> Option<Exit> {
+            None
+        }
+
+        fn terminate(&mut self, session: Option<SessionId>) -> Result<(), crate::session::Failed> {
+            Err(format!("this fake ends nothing, and was asked to end {session:?}").into())
+        }
+
+        fn ask_to_end(&mut self, session: Option<SessionId>) -> Result<(), crate::session::Failed> {
+            Err(format!("this fake ends nothing, and was asked to end {session:?}").into())
+        }
+    }
+
+    fn session(number: u64) -> SessionId {
+        SessionId::new(
+            std::num::NonZeroU64::new(number).expect("the fake's sessions count from one"),
+        )
+    }
+
+    fn stop(session: SessionId, stop: u64) -> Stop {
+        bpd_core::Reported {
+            stop,
+            thread: stop,
+            reason: bpd_core::StopReason::Entry,
+            holding: Vec::new(),
+            taken_off: None,
+        }
+        .in_session(session)
+    }
+
+    #[test]
+    fn a_stop_number_is_looked_for_among_the_named_sessions_own_stops() {
+        let (first, second) = (session(1), session(2));
+        let stack = |stop| Request::Stack { stop, top: None };
+        let mut nothing = Nothing;
+        let mut server = Server::new(&mut nothing);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        server.session = Some(Box::new(Two {
+            held: vec![stop(first, 1), stop(second, 2)],
+            asked: Arc::clone(&asked),
+        }));
+
+        // the second session holds no stop 1, and the stop 1 that is held is
+        // the first's, which is another program's rather than what was asked
+        let refused = server
+            .ask_in(&second.handle(), stack(1))
+            .expect_err("the second session holds no stop 1");
+        assert!(
+            refused.starts_with(&format!(
+                "{second} holds no stop 1: the stops it holds now are [2]"
+            )) && refused.contains(&format!("the stop 1 that is held is {first}'s")),
+            "{refused}"
+        );
+        assert!(
+            asked
+                .lock()
+                .expect("nothing panics while holding it")
+                .is_empty(),
+            "a refused request reached the engine"
+        );
+
+        // each session's own stop is answered, addressed to that session
+        server
+            .ask_in(&second.handle(), stack(2))
+            .expect("the second session holds stop 2");
+        server
+            .ask_in(&first.handle(), stack(1))
+            .expect("the first session holds stop 1");
+
+        // and when both hold a stop 1, the number names the named session's
+        server.session = Some(Box::new(Two {
+            held: vec![stop(first, 1), stop(second, 1)],
+            asked: Arc::clone(&asked),
+        }));
+        server
+            .ask_in(&second.handle(), stack(1))
+            .expect("the second session holds a stop 1 of its own");
+
+        let addressed: Vec<(Option<SessionId>, Option<u64>)> = asked
+            .lock()
+            .expect("nothing panics while holding it")
+            .iter()
+            .map(|asked| (asked.session, asked.request.stop()))
+            .collect();
+        assert_eq!(
+            addressed,
+            [
+                (Some(second), Some(2)),
+                (Some(first), Some(1)),
+                (Some(second), Some(1))
+            ]
+        );
+
+        // and a number neither holds is refused naming only the session asked
+        let neither = server
+            .ask_in(&first.handle(), stack(9))
+            .expect_err("no session holds stop 9");
+        assert!(
+            neither.starts_with(&format!(
+                "{first} holds no stop 9: the stops it holds now are [1]"
+            )) && !neither.contains("another program"),
+            "{neither}"
+        );
     }
 
     #[test]

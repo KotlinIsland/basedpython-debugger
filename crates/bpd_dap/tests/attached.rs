@@ -142,8 +142,8 @@ impl Launcher for Attaches {
         Err("this fake only attaches".into())
     }
 
-    fn attach(&self, session: u64) -> Result<Started, Failed> {
-        Err(format!("this fake holds no session {session}").into())
+    fn attach(&self, session: SessionId) -> Result<Started, Failed> {
+        Err(format!("this fake holds no {session}").into())
     }
 }
 

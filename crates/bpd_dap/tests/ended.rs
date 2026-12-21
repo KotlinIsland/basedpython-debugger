@@ -157,8 +157,8 @@ impl Launcher for Fake {
     /// a second session only exists when a program forked under a debugger, and
     /// this fake has no program at all — so an `attach` naming one is a request
     /// for something that was never there
-    fn attach(&self, session: u64) -> Result<Started, Failed> {
-        Err(format!("this fake holds no session {session}").into())
+    fn attach(&self, session: SessionId) -> Result<Started, Failed> {
+        Err(format!("this fake holds no {session}").into())
     }
 }
 

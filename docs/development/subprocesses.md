@@ -718,9 +718,15 @@ deadlocks meeting in the middle. what a person sees is three lines:
 
 ```text
 bpd: the program started a python child, running the interpreter this program is running. bpd was asked to debug this program's children, so the child is entered at its own interpreter's startup and held before it runs a line of its program. the session that joins is what says it arrived. a child that reaches the agent and cannot be debugged says so on its own stderr and runs as it would have without bpd, and one started with `-E`, `-I` or `-S` reads neither `PYTHONPATH` nor `site` and so never reaches the agent at all (_posixsubprocess.fork_exec: …)
-bpd: session 2 joined — a child of this program is being debugged, and is held before it has run anything
-bpd: session 2 is held — started by pid 2306, at its own interpreter startup — none of its program has been compiled yet, so it has no line and no stack. `bpd launch` has nothing to hold a program in, so it is let go
+bpd: session `3f9a0c12-2` joined — a child of this program is being debugged, and is held before it has run anything
+bpd: session `3f9a0c12-2` is held — started by pid 2306, at its own interpreter startup — none of its program has been compiled yet, so it has no line and no stack. `bpd launch` has nothing to hold a program in, so it is let go
 ```
+
+the session is named by its handle, as everywhere a session is shown. `bpd
+launch` takes no session as input — there is nothing on the command line to
+pass one back to — so here it is only a name, and it is the same name the DAP
+adapter's `bpdSession` and the MCP server's `session` take: a person reading
+this line and an agent holding the handle mean one session by it
 
 the three agree, and that is the point of the first one carrying `taking_up`
 rather than each front end patching the words on the way out. it used to end

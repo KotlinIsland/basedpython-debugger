@@ -1148,7 +1148,21 @@ impl Adapter {
     fn attach(&mut self, launcher: &dyn Launcher, message: &Incoming) -> Answered {
         let process = &message.arguments[PROCESS_FIELD];
         let named = &message.arguments[SESSION_FIELD];
-        match (process.is_null(), named.as_u64()) {
+        let named = if named.is_null() {
+            None
+        } else {
+            let handle = named.as_str().ok_or_else(|| {
+                Aborted::Refuse(format!(
+                    "`{SESSION_FIELD}` is {named}, and it is the session's handle as the \
+                     `startDebugging` configuration gave it — a string, passed back as it was"
+                ))
+            })?;
+            Some(
+                SessionId::from_handle(handle)
+                    .map_err(|error| Aborted::Refuse(error.to_string()))?,
+            )
+        };
+        match (process.is_null(), named) {
             (false, Some(_)) => Err(Aborted::Refuse(format!(
                 "this `attach` names both `{PROCESS_FIELD}` and `{SESSION_FIELD}`, and they are \
                  two different things: `{PROCESS_FIELD}` attaches to a python process that is \
@@ -1227,7 +1241,12 @@ impl Adapter {
     }
 
     /// take up a session this adapter's debuggee already holds
-    fn take_up(&mut self, launcher: &dyn Launcher, message: &Incoming, named: u64) -> Answered {
+    fn take_up(
+        &mut self,
+        launcher: &dyn Launcher,
+        message: &Incoming,
+        named: SessionId,
+    ) -> Answered {
         if self.session.is_some() {
             return Err("this connection already has a program".into());
         }
@@ -4716,7 +4735,11 @@ impl Adapter {
                 "name": format!("bpd: forked child ({session})"),
                 "type": "bpd",
                 "request": "attach",
-                SESSION_FIELD: session.get(),
+                // the handle rather than the number: the same spelling every
+                // front end shows a session by and the MCP adapter takes, so a
+                // client that hands this session to an agent hands it the
+                // name that agent's calls would carry
+                SESSION_FIELD: session.handle(),
                 // how to reach this adapter. one listener and one token for
                 // every session of a debuggee: the connection being asked for
                 // is asked for by an adapter this client is already

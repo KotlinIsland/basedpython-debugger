@@ -1105,10 +1105,36 @@ fn an_attach_to_a_running_program_refuses_every_field_that_says_how_to_start_one
 }
 
 #[test]
+fn a_session_named_by_anything_but_its_handle_is_refused_naming_the_field() {
+    // the number alone is what the field used to carry, and it is unique in one
+    // process only. a client that sent it, or one that sent another process's
+    // handle, is told what the field takes rather than having it resolved
+    for named in [serde_json::json!(2), serde_json::json!("00000000-2")] {
+        let arguments = serde_json::json!({ "bpdSession": named });
+        let refused = converse(
+            &Asked::default(),
+            &[
+                ("initialize", serde_json::json!({})),
+                ("attach", arguments.clone()),
+            ],
+        )
+        .refusal_of("attach")
+        .unwrap_or_else(|| panic!("an attach of {arguments} was not refused"));
+        assert!(
+            refused.contains("bpdSession") || refused.contains("another bpd process"),
+            "{arguments}: said {refused}"
+        );
+    }
+}
+
+#[test]
 fn an_attach_naming_both_or_neither_of_its_two_targets_is_refused_naming_both() {
     for arguments in [
         serde_json::json!({}),
-        serde_json::json!({ "processId": ATTACHED_PID, "bpdSession": 2 }),
+        serde_json::json!({
+            "processId": ATTACHED_PID,
+            "bpdSession": SessionId::new(std::num::NonZeroU64::MIN.saturating_add(1)).handle(),
+        }),
     ] {
         let refused = converse(
             &Asked::default(),
@@ -2086,8 +2112,8 @@ impl Launcher for Fake {
     /// a second session only exists when a program forked under a debugger, and
     /// this fake has no program at all — so an `attach` naming one is a request
     /// for something that was never there
-    fn attach(&self, session: u64) -> Result<Started, Failed> {
-        Err(format!("this fake holds no session {session}").into())
+    fn attach(&self, session: SessionId) -> Result<Started, Failed> {
+        Err(format!("this fake holds no {session}").into())
     }
 }
 

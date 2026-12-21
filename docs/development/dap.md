@@ -378,7 +378,7 @@ taken up, and that it joins only if it reaches bpd:
 
 ```text
 the program started a python child, and bpd was asked to debug this program's children, so it is held at its own startup and joins as a session of its own if it reaches bpd's agent (_posixsubprocess.fork_exec: /usr/bin/python3.14 worker.py)
-session 2 joined, a child of this program held until it is resumed, and this adapter asked the client to start a debug session for it
+session `3f9a0c12-2` joined, a child of this program held until it is resumed, and this adapter asked the client to start a debug session for it
 ```
 
 a child that is **not** taken up keeps the whole sentence, because nothing joins
@@ -395,7 +395,7 @@ fork debugged too. two fields are bpd's own, because DAP has none for either:
 
 ```json
 {
-  "bpdSession": 2,
+  "bpdSession": "3f9a0c12-2",
   "bpdConnect": {
     "host": "127.0.0.1",
     "port": 4711,
@@ -406,7 +406,14 @@ fork debugged too. two fields are bpd's own, because DAP has none for either:
 ```
 
 the client connects to that endpoint with that header and sends `attach` with
-that `bpdSession`. it is **not** PEP 768 attaching and nothing is injected into
+that `bpdSession`, passed back exactly as it was given. it is the session's
+**handle** — the same string the console line names it by and the MCP server
+gives out, the engine's number after this process's random instance — so a
+child is named one way on every surface that shows it. an `attach` naming it any
+other way, a bare number included, is refused naming the field, and one minted
+by another bpd process is refused as that, because a number alone would resolve
+to whichever session of this process has it — see
+[what a client is given to name one by](sessions.md#what-a-client-is-given-to-name-one-by). it is **not** PEP 768 attaching and nothing is injected into
 anything: the process is already there and already held, and what the second
 connection takes up is a session the engine already holds. an `attach` naming
 `processId` is the other one — below — and one naming both, or neither, is

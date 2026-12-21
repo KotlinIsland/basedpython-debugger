@@ -10,7 +10,7 @@
 //! checks a resource: every backticked name in it that looks like one of bpd's
 //! own has to still be one. the file is markdown rather than a rust `const`
 //! because a client reads it off disk, so the check is over the text on disk —
-//! and the copy the server serves is checked to be that text, byte for byte
+//! and every skill on disk is checked to be one the server serves
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -150,16 +150,36 @@ fn every_resource_and_prompt_the_skill_points_at_exists() {
 }
 
 #[test]
-fn the_skill_the_server_serves_is_the_file_on_disk() {
-    // two copies that could come to differ would be two skills under one name,
-    // and a host reading one and a client reading the other would be taught
-    // different things. so the served one is compiled from this file, and this
-    // is what fails if that ever stops being true
-    let on_disk = std::fs::read(skill()).expect("the shipped skill is in the checkout");
-    let served = bpd_mcp::skills();
-    let [only] = served.as_slice() else {
-        panic!("bpd ships one skill and serves {}", served.len())
-    };
-    assert_eq!(only.text.as_bytes(), on_disk.as_slice());
-    assert_eq!(only.uri(), "skill://bpd/SKILL.md");
+fn every_skill_on_disk_is_served_at_its_own_path() {
+    // a skill directory added beside this one and not compiled into the server
+    // is one a client reading the directory has and one reading over MCP does
+    // not. and the extension names a skill by its path, whose last segment has
+    // to be the frontmatter's name — which the agent skills format also asks of
+    // the directory — so a directory renamed without its name is a skill one of
+    // the two cannot load. the bytes themselves are compared over a real
+    // `bpd mcp` in `crates/bpd/tests/mcp.rs`
+    let root = skill()
+        .parent()
+        .and_then(Path::parent)
+        .expect("the skill is at skills/<name>/SKILL.md")
+        .to_path_buf();
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&root)
+        .unwrap_or_else(|error| panic!("{} is the skills directory: {error}", root.display()))
+        .map(|entry| entry.expect("a directory entry can be read").path())
+        .filter(|path| path.join("SKILL.md").is_file())
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a skill directory is named in utf-8");
+            format!("skill://{name}/SKILL.md")
+        })
+        .collect();
+    let served: BTreeSet<String> = bpd_mcp::skills().iter().map(bpd_mcp::Skill::uri).collect();
+    assert_eq!(
+        served,
+        on_disk,
+        "what the server serves is not what {} holds",
+        root.display()
+    );
 }

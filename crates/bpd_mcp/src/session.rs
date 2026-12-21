@@ -49,8 +49,8 @@ pub trait Session {
     /// a stop holds one thread and the rest of the program keeps running, so
     /// several can be outstanding at once. a tool that names no stop is answered
     /// against this through [`bpd_core::only_stop`], and every stop carries the
-    /// session it was reported from — which is how a tool that names one is
-    /// addressed without an argument
+    /// session it was reported from — which is how a stop number is looked for
+    /// among the named session's own, the only ones it is unique among
     fn held(&self) -> Vec<Stop>;
 
     /// every session this debuggee holds, and what an agent has to know about

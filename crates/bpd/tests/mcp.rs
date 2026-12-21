@@ -199,7 +199,24 @@ sys.exit(0)
 /// the rest of this file. this is what is different about the wrapping
 #[test]
 fn a_handshake_client_is_answered_in_its_own_revision() {
+    let fixture = Fixture::new("handshake", PROGRAM);
     let mut client = Client::start();
+
+    // before any `initialize`, a request naming no revision is a 2026-07-28
+    // one missing its `_meta` rather than a handshake one, since no client has
+    // said it speaks a handshake revision. a `ping` is the one request those
+    // revisions allow before the answer to `initialize`
+    let early = client.ask("tools/list", &serde_json::json!({}));
+    assert_eq!(early["error"]["code"], -32602, "{early}");
+    let reason = early["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("io.modelcontextprotocol/protocolVersion")
+            && reason.contains("`initialize`"),
+        "the refusal names both ways in: {early}"
+    );
+    let early_ping = client.ask("ping", &serde_json::json!({}));
+    assert_eq!(early_ping["result"], serde_json::json!({}), "{early_ping}");
+
     let ready = client.ask(
         "initialize",
         &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
@@ -235,6 +252,31 @@ fn a_handshake_client_is_answered_in_its_own_revision() {
         missing["error"]["code"], -32002,
         "a handshake client expects MCP's own code for a uri nothing is at: {missing}"
     );
+
+    // a program tool names its session in this era too. the call is made raw,
+    // since `Client::call` fills in the session it was given
+    let launched = client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    assert_eq!(launched["outcome"], "stopped", "launch gave {launched}");
+    let bare = client.ask(
+        "tools/call",
+        &serde_json::json!({ "name": "stack", "arguments": {} }),
+    );
+    assert_eq!(bare["result"]["isError"], true, "{bare}");
+    let text = Client::text_of("stack", &bare);
+    assert!(
+        text.contains("missing field `session`"),
+        "a call about a program that names none is refused in every era: {text}"
+    );
+    assert!(bare["result"].get("resultType").is_none(), "{bare}");
+    let named = client.call("stack", &serde_json::json!({}));
+    assert!(
+        named["frames"].is_array(),
+        "the same call naming it: {named}"
+    );
+
     client.finish();
 }
 
@@ -260,7 +302,7 @@ fn a_2026_07_28_client_reads_the_skill_and_debugs_with_no_handshake() {
     assert_eq!(found["resultType"], "complete", "{discovered}");
     assert_eq!(
         found["supportedVersions"],
-        serde_json::json!(["2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05"]),
+        serde_json::json!(["2026-07-28"]),
     );
     assert_eq!(
         found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],

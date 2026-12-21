@@ -80,10 +80,11 @@ arrives in the `launch` tool call:
     its own branching and returns the transcript of every one of them. a
     `while` loop over `step_over` with a python predicate is one call
 - **a handle is passed back exactly as it was given.** a debugged child is a
-    second session with its own handle — `sessions` lists them — and a handle
-    from a server that has since restarted, or from a session that has ended, is
-    refused rather than resolved to whatever has its number now. `launch` again
-    and use the new one
+    second session with its own handle — `sessions` lists them. a session whose
+    program has ended still answers, with how it ended, until `terminate` lets
+    it go; after that its handle is refused, and so is one from a server that
+    has since restarted, rather than resolved to whatever has its number now.
+    `launch` again and use the new one
 - **an expression that raises is an answer, not a failure.** it comes back
     carrying the exception, because the interpreter is the authority on what an
     expression is. so is one that does not compile

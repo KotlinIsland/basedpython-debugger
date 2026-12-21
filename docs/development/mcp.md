@@ -48,15 +48,20 @@ each answered in its own, because nothing this server says differs between
 them. an `initialize` asking for anything else is answered with `2025-06-18`,
 which is the client's cue to decide whether it can go on
 
-the era is read off **each request** rather than remembered from an earlier
-one, which 2026-07-28 forbids a server to rely on. the two tell themselves
-apart without it: a request in the new one names its revision, and one in an
-old one never does. `crates/bpd_mcp/src/revision.rs` is the whole of it
+a request that names its revision is in 2026-07-28 and is taken entirely on
+its own, which is that revision's rule for its own requests. one that names
+none is in a handshake revision only once an `initialize` has been answered —
+the one thing bpd remembers between requests, and it is the client's own
+declaration of which era it speaks. before that, such a request is a 2026-07-28
+one missing its `_meta`, and it is refused `-32602` naming the keys rather than
+served under a handshake its client never made. `ping` is the exception the
+handshake revisions make themselves, the one request they allow before an
+`initialize` is answered. `crates/bpd_mcp/src/revision.rs` is the whole of it
 
 | what                            | 2026-07-28                                                                      | the handshake revisions                          |
 | ------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------ |
 | opening                         | none. `server/discover` answers what an `initialize` would, for every revision  | `initialize`, then `notifications/initialized`   |
-| what each request carries       | `_meta` with the revision and the capabilities, refused `-32602` by key without | nothing                                          |
+| what each request carries       | `_meta` with the revision and the capabilities, refused `-32602` by key without | nothing, once `initialize` is answered           |
 | a revision bpd does not speak   | `-32022`, with `data.supported` and `data.requested`                            | answered with `2025-06-18`                       |
 | every result                    | `resultType: "complete"`, and the server's identity in `_meta`                  | as it was                                        |
 | lists, pages, `server/discover` | `ttlMs` and `cacheScope`                                                        | as it was                                        |
@@ -65,15 +70,26 @@ old one never does. `crates/bpd_mcp/src/revision.rs` is the whole of it
 | the skills extension            | declared, with `skills/list` and `skills/get`                                   | absent — those capabilities have no field for it |
 
 `server/discover` is the probe a client of both eras sends first on stdio, so
-its answer is what tells such a client this server is modern: every revision
-bpd speaks under `supportedVersions`, newest first, with the handshake ones in
-it because a client reading the list can reach them with an `initialize`.
+its answer is what tells such a client this server is modern, and
+`supportedVersions` holds only `2026-07-28` — as does a `-32022`'s
+`data.supported`. a client holding either answer picks from that list and must
+not fall back to an `initialize`, so a handshake revision listed there would be
+one it is told it may speak and cannot reach. those revisions are reached the
+way they always were, by a client that opens with `initialize`
+
 `clientInfo` and `logLevel` are checked for shape and then not acted on, and
 that is the revision's own rule rather than an argument ignored: a client's
 identity is self reported and must not change what a server does, and this
-server emits no log messages at any level. the capabilities are checked and not
-consulted for a kind of the same reason — this server makes no request of a
-client, so it relies on no capability of one
+server emits no log messages at any level. a `clientInfo` that is not an
+`Implementation` — a string `name` and a string `version` — refuses the request
+naming the key, rather than being dropped: the field is optional, so a client
+that sends none is served the same as any, and one that sends a malformed one
+has broken its own request's schema and is told so where dropping it would let
+it go on not knowing. no well-formed identity is answered differently from
+another, so the refusal is about shape and not about who asks. the
+capabilities are checked and not consulted for a kind of the same reason as the
+rest — this server makes no request of a client, so it relies on no capability
+of one
 
 every list and every page is compiled into the binary, the same for everyone,
 so each is `cacheScope: "public"` with an hour of `ttlMs`: it cannot change
@@ -243,17 +259,24 @@ and the instance is there because a client keeps handles across more than one
 process. 2026-07-28 has a client restart a stdio server that died and retry what
 was in flight, and the restarted server mints a first session again; an editor
 fronting several debuggers holds a first session from each. so a handle is
-refused when another process minted it, by name, and one of a session that has
-ended is refused as an id nothing holds — neither is resolved to whatever has
-that number now. `SessionId::handle` and `SessionId::from_handle` are the whole
-rule, in the core, because the DAP adapter is the other front end that will have
-to spell one
+refused when another process minted it, by name. one whose program has ended is
+still answered, with how it ended — `sessions` lists it as exited, and `stack`
+says what it exited with — for as long as the server holds the session; once
+`terminate` or `detach` lets it go, the handle is refused as an id nothing
+holds. neither refusal resolves it to whatever has that number now. `SessionId::handle` and `SessionId::from_handle` are the whole
+rule, in the core, because the DAP adapter is the other front end that spells
+one: its `startDebugging` configuration carries the handle as `bpdSession`, and
+its `attach` takes it back in that form and no other
 
-what the server does with the handle is address the request: one that is about a
-stop goes to the session that stop was reported from, which the `Stop`
-carries, and a `session` that disagrees with it is **refused** rather than
-believed. the handshake revisions take the same argument, because the reason
-for it is the stop numbers and not the revision. see [sessions](sessions.md)
+what the server does with the handle is address the request, and it is the
+whole of the address. a stop number counts within one session, so the stop a
+call is about is looked for among **the named session's own** stops — never
+resolved across every session first. a number the named session does not hold
+is refused as `session … holds no stop N`, with the stops it does hold, even when
+another session holds a stop with that number: that one is another program's,
+and the refusal says whose. the handshake revisions take the same argument,
+because the reason for it is the stop numbers and not the revision. see
+[sessions](sessions.md)
 
 ### a breakpoint id is its position in the set
 
@@ -638,12 +661,10 @@ writes nothing else — so a second session, which appears while the program is
     [every tool about a program names its session](#every-tool-about-a-program-names-its-session).
     one nothing open holds is refused with the list — `bpd_core::only_session`,
     which is `only_stop`'s rule one level up
-- a tool that is about a **stop** is addressed by the stop as well. the stop
-    carries the session it was reported from, and that is unforgeable: the
-    engine names a stop on the connection it arrived on. a `session` argument
-    that disagrees with it is **refused** rather than believed, because a caller
-    that believes something false about which program it is looking at would
-    have half of it confirmed
+- a tool that is about a **stop** has it looked for among the named session's
+    own stops. one that session does not hold is **refused** naming the session
+    and what it holds, and the session whose stop has that number when another
+    has one, rather than answered about another program's stop
 
 so an agent is never left to infer a session from a stop number. every rendered
 stop carries `session`, which matters the moment there are two: both agents

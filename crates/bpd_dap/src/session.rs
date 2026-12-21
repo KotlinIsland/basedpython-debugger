@@ -245,7 +245,7 @@ pub trait Launcher: Sync {
     /// when nothing has been launched yet, and when the id names no session this
     /// debuggee holds. an id that resolved to the nearest session would be a
     /// connection driving a program nobody named
-    fn attach(&self, session: u64) -> Result<Started, Failed>;
+    fn attach(&self, session: bpd_core::SessionId) -> Result<Started, Failed>;
 
     /// attach to a python process that is already running, through PEP 768
     ///

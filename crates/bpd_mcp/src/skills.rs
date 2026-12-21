@@ -66,6 +66,7 @@ const BPD_MENTIONS: &[&str] = &[
     "pause",
     "stop_the_world",
     "sessions",
+    "terminate",
 ];
 
 impl Skill {
@@ -239,13 +240,73 @@ fn field(line: &str) -> Result<(&str, &str), String> {
         '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@',
         '`',
     ]);
-    if starts_as_syntax || value.contains(": ") || value.contains(" #") || value.contains('\t') {
+    let syntax =
+        starts_as_syntax || value.contains(": ") || value.contains(" #") || value.contains('\t');
+    if syntax || value.ends_with(':') || resolves_as_other_than_a_string(value) {
         return Err(refused(
-            "has a value YAML would read as something other than its text — \
-             served frontmatter has to equal what a host's YAML parser reads",
+            "has a value YAML may read as something other than its text — \
+             served frontmatter has to equal what a host's YAML parser reads, \
+             so a value that is a null, a boolean, a number or a date to one \
+             is refused rather than served as a string",
         ));
     }
     Ok((key, value))
+}
+
+/// whether a plain scalar is one a YAML parser resolves to something that is
+/// not a string
+///
+/// the union of YAML 1.2's core schema and YAML 1.1's types, because hosts
+/// read frontmatter with both — `PyYAML` is 1.1, where `yes`, `on`, `1:20` and a
+/// bare date are not strings, and most others are 1.2. a value either reads as
+/// its text in every one of them or it is not served
+fn resolves_as_other_than_a_string(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let unsigned = lower.trim_start_matches(['+', '-']);
+    let digits = unsigned.replace('_', "");
+    let word = [
+        "null", "~", "true", "false", "yes", "no", "on", "off", "y", "n", "=",
+    ]
+    .contains(&lower.as_str());
+    let special = [".inf", ".nan"].contains(&unsigned);
+    // rust's float grammar is a superset of both YAMLs' decimal ints and
+    // floats once `_` is gone, so what it parses some YAML may read as a number
+    let decimal = digits.parse::<f64>().is_ok();
+    let radix = [("0x", 16), ("0o", 8), ("0b", 2)]
+        .iter()
+        .any(|(prefix, radix)| {
+            digits
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_digit(*radix)))
+        });
+    // YAML 1.1's base 60: `1:20` is 80, and `1:20.5` a float
+    let sexagesimal = digits.contains(':')
+        && digits
+            .split(':')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    word || special || decimal || radix || sexagesimal || dated(value)
+}
+
+/// whether a value is a YAML timestamp: a date, alone or followed by a time
+fn dated(value: &str) -> bool {
+    let mut parts = value.splitn(3, '-');
+    let (Some(year), Some(month), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let day_len = rest.chars().take_while(char::is_ascii_digit).count();
+    let digits = |part: &str, lengths: &[usize]| {
+        lengths.contains(&part.len()) && part.chars().all(|c| c.is_ascii_digit())
+    };
+    if !(digits(year, &[4]) && digits(month, &[1, 2]) && [1, 2].contains(&day_len)) {
+        return false;
+    }
+    let after = &rest[day_len..];
+    // a date alone, or one a time follows: `T`, `t` or spaces, then a digit
+    after.is_empty()
+        || after
+            .trim_start_matches(['T', 't', ' '])
+            .starts_with(|c: char| c.is_ascii_digit())
+            && after.len() > after.trim_start_matches(['T', 't', ' ']).len()
 }
 
 /// the agent skills format's rule for a name
@@ -322,6 +383,69 @@ mod tests {
                 refused.contains(expected),
                 "{text:?} was refused as {refused}"
             );
+        }
+    }
+
+    #[test]
+    fn a_value_some_yaml_reads_as_other_than_a_string_is_refused() {
+        for value in [
+            "null",
+            "Null",
+            "~",
+            "true",
+            "False",
+            "yes",
+            "No",
+            "on",
+            "OFF",
+            "y",
+            "n",
+            "=",
+            "1",
+            "+1",
+            "1.0",
+            "1e3",
+            "1_000",
+            "0x10",
+            "0o17",
+            "0b101",
+            "0755",
+            ".inf",
+            "+.inf",
+            ".NaN",
+            "1:20",
+            "1:20.5",
+            "2026-01-01",
+            "2026-1-1",
+            "2026-01-01T10:00:00Z",
+            "2026-01-01 10:00:00",
+            "a:",
+        ] {
+            let text = format!("---\nname: a\ndescription: {value}\n---\n");
+            let refused = read(Box::leak(text.into_boxed_str()))
+                .expect_err("a value that is not a string to some YAML");
+            assert!(
+                refused.contains(&format!("`description: {value}`"))
+                    && refused.contains("something other than its text"),
+                "{value:?} was refused as {refused}"
+            );
+        }
+        // and what reads as its text in every YAML is served as it is
+        for value in [
+            "a debugger for python",
+            "3 things to know",
+            "2026 notes",
+            "version 1.0 of it",
+            "x:y",
+            "on the stack",
+            "yesterday",
+            "2026-01-01 was a thursday",
+            "null and void",
+        ] {
+            let text = format!("---\nname: a\ndescription: {value}\n---\n");
+            let skill = read(Box::leak(text.into_boxed_str()))
+                .unwrap_or_else(|refused| panic!("{value:?} was refused as {refused}"));
+            assert_eq!(skill.field("description"), Some(value));
         }
     }
 

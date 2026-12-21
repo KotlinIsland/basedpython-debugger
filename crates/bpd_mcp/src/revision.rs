@@ -7,11 +7,13 @@
 //! still in the second, so a server that spoke only the first would be one they
 //! could not start
 //!
-//! the era is read off each request rather than remembered from the last one.
-//! 2026-07-28 forbids a server from relying on an earlier request for a
-//! revision or a capability, and the two eras can tell themselves apart
-//! without it: a request in the new one names its revision, and one in an old
-//! one never does
+//! a request that names its revision in `_meta` is in 2026-07-28 and is taken
+//! entirely on its own: that revision forbids a request of its own from relying
+//! on an earlier one. a request that names none is in a handshake revision only
+//! once this server has answered an `initialize`, which is what a client of
+//! those revisions opens with. before then it is a 2026-07-28 request missing
+//! the `_meta` every one of them carries, and it is refused as one rather than
+//! served under the terms of a handshake its client never made
 //!
 //! what differs between the two is the wrapping and not the answer. a tool
 //! call means the same thing in both; 2026-07-28 adds `resultType`, the
@@ -34,13 +36,15 @@ pub const LEGACY_VERSION: &str = "2025-06-18";
 /// nothing this server says differs between them
 pub const LEGACY: [&str; 3] = [LEGACY_VERSION, "2025-03-26", "2024-11-05"];
 
-/// every revision, newest first, as `server/discover` and a refused version name
-/// them
+/// the revisions a request may name in `_meta`, as `server/discover` and a
+/// refused version list them
 ///
-/// the handshake revisions are in it because a client that reads this list can
-/// speak them: it opens with an `initialize` naming one, which is how those
-/// revisions are reached
-pub const SUPPORTED: [&str; 4] = [PROTOCOL_VERSION, LEGACY[0], LEGACY[1], LEGACY[2]];
+/// the handshake revisions are not in it. a client holding either answer picks
+/// a revision from this list and, over stdio, must not fall back to an
+/// `initialize`, so a handshake revision listed here would be one it is told to
+/// speak and has no way to reach. they are reached the way they always were,
+/// by a client that opens with `initialize` and never asks `server/discover`
+pub const SUPPORTED: [&str; 1] = [PROTOCOL_VERSION];
 
 /// the `_meta` key a 2026-07-28 request names its revision in
 pub const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -214,7 +218,20 @@ const STATELESS_ONLY: [&str; 3] = ["server/discover", "skills/list", "skills/get
 /// messages at any level. the capabilities are checked and not consulted for
 /// the same kind of reason — this server makes no request of a client and so
 /// relies on no capability of one
-pub fn era_of(method: &str, params: &serde_json::Value) -> Result<Era, Refused> {
+///
+/// `handshaken` is whether this server has answered an `initialize`. a request
+/// naming no revision is a handshake one only after that, with the one
+/// exception those revisions make themselves: a `ping` may be sent before the
+/// handshake is done
+///
+/// a malformed `clientInfo` refuses the request rather than being dropped. it
+/// is optional, and a client that sends none is served the same as any other;
+/// one that sends something that is not an `Implementation` has broken the
+/// request's schema, and a refusal naming the key is how it finds out, where
+/// dropping it would leave a client that is wrong about its own requests never
+/// hearing so. no well-formed identity is treated differently from another, so
+/// the refusal is about the shape and not about who is asking
+pub fn era_of(method: &str, params: &serde_json::Value, handshaken: bool) -> Result<Era, Refused> {
     let invalid = |reason: String| Refused::new(crate::wire::code::INVALID_PARAMS, reason);
 
     let meta = match params.get("_meta") {
@@ -234,7 +251,16 @@ pub fn era_of(method: &str, params: &serde_json::Value) -> Result<Era, Refused> 
                  the client's capabilities as `{CAPABILITIES_KEY}`"
             )));
         }
-        return Ok(Era::Handshake);
+        if handshaken || method == "initialize" || method == "ping" {
+            return Ok(Era::Handshake);
+        }
+        return Err(invalid(format!(
+            "`{method}` names no revision, and no `initialize` has been answered \
+             here. a 2026-07-28 request names its revision in `_meta` as \
+             `{VERSION_KEY}` and declares the client's capabilities as \
+             `{CAPABILITIES_KEY}`; a client of an older revision opens with \
+             `initialize`"
+        )));
     };
     let meta = meta.expect("a revision was read out of the `_meta` it is in");
 
@@ -405,15 +431,40 @@ mod tests {
             (VERSION_KEY): PROTOCOL_VERSION,
             (CAPABILITIES_KEY): {},
         }));
-        assert_eq!(era_of("tools/list", &named), Ok(Era::Stateless));
+        for handshaken in [false, true] {
+            assert_eq!(era_of("tools/list", &named, handshaken), Ok(Era::Stateless));
+        }
         assert_eq!(
-            era_of("tools/list", &serde_json::json!({})),
+            era_of("tools/list", &serde_json::json!({}), true),
             Ok(Era::Handshake)
         );
         assert_eq!(
-            era_of("tools/list", &serde_json::Value::Null),
+            era_of("tools/list", &serde_json::Value::Null, true),
             Ok(Era::Handshake)
         );
+    }
+
+    #[test]
+    fn a_request_naming_no_revision_before_any_initialize_is_refused() {
+        for params in [serde_json::json!({}), serde_json::Value::Null] {
+            let refused = era_of("tools/list", &params, false)
+                .expect_err("no handshake has been made and no revision is named");
+            assert_eq!(refused.code, crate::wire::code::INVALID_PARAMS);
+            assert!(refused.reason.contains(VERSION_KEY), "{}", refused.reason);
+            assert!(
+                refused.reason.contains("`initialize`"),
+                "{}",
+                refused.reason
+            );
+        }
+        // what opens a handshake, and the one request those revisions allow
+        // before it, are still taken in it
+        for method in ["initialize", "ping"] {
+            assert_eq!(
+                era_of(method, &serde_json::json!({}), false),
+                Ok(Era::Handshake)
+            );
+        }
     }
 
     #[test]
@@ -424,12 +475,17 @@ mod tests {
                 &stateless(
                     &serde_json::json!({ (VERSION_KEY): requested, (CAPABILITIES_KEY): {} }),
                 ),
+                true,
             )
             .expect_err("a revision this server does not speak in `_meta`");
             assert_eq!(refused.code, UNSUPPORTED_VERSION);
+            // only what may be named in `_meta`: a client holding this list
+            // must not fall back to `initialize`
             assert_eq!(
                 refused.data,
-                Some(serde_json::json!({ "supported": SUPPORTED, "requested": requested }))
+                Some(
+                    serde_json::json!({ "supported": [PROTOCOL_VERSION], "requested": requested })
+                )
             );
         }
     }
@@ -467,7 +523,7 @@ mod tests {
             ),
             ("tools/list", serde_json::json!({ "_meta": 1 }), "`_meta`"),
         ] {
-            let refused = era_of(method, &params).expect_err("the request is malformed");
+            let refused = era_of(method, &params, true).expect_err("the request is malformed");
             assert_eq!(refused.code, crate::wire::code::INVALID_PARAMS, "{params}");
             assert!(
                 refused.reason.contains(expected),

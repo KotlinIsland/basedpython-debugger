@@ -3031,7 +3031,7 @@ fn a_disconnect_keeping_the_debuggee_holds_nothing_up_for_another_session() {
 
     let asked = client.reverse_request("startDebugging");
     let session = asked["arguments"]["configuration"]["bpdSession"]
-        .as_u64()
+        .as_str()
         .unwrap_or_else(|| panic!("the configuration names the session: {asked}"));
     let (endpoint, token) = client.listening_at();
 
@@ -3045,7 +3045,7 @@ fn a_disconnect_keeping_the_debuggee_holds_nothing_up_for_another_session() {
     second.send(
         &format!("X-Bpd-Token: {token}\r\n"),
         &format!(
-            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":{session},"program":"{}"}}}}"#,
+            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":"{session}","program":"{}"}}}}"#,
             fixture.path().display()
         ),
     );
@@ -6197,7 +6197,7 @@ fn a_forked_child_reaches_a_second_client_through_the_start_debugging_request() 
     );
     let configuration = asked["arguments"]["configuration"].clone();
     let session = configuration["bpdSession"]
-        .as_u64()
+        .as_str()
         .unwrap_or_else(|| panic!("the configuration names the session: {configuration}"));
 
     // the settings the parent's session was launched with come with it, which
@@ -6228,7 +6228,7 @@ fn a_forked_child_reaches_a_second_client_through_the_start_debugging_request() 
     second.send(
         &format!("X-Bpd-Token: {token}\r\n"),
         &format!(
-            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":{session},"program":"{}"}}}}"#,
+            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":"{session}","program":"{}"}}}}"#,
             fixture.path().display()
         ),
     );
@@ -6282,7 +6282,7 @@ fn a_forked_child_reaches_a_second_client_through_the_start_debugging_request() 
 /// paragraphs on every start and every reload of the server. the detail they
 /// held is the docs' and a refusal's, and what the console needs is which child
 /// and what is being done with it
-fn a_child_the_client_took_up_is_one_line_each_way(console: &str, session: u64) {
+fn a_child_the_client_took_up_is_one_line_each_way(console: &str, session: &str) {
     let about: Vec<&str> = console
         .lines()
         .filter(|line| line.contains("child"))
@@ -6304,9 +6304,9 @@ fn a_child_the_client_took_up_is_one_line_each_way(console: &str, session: u64) 
         "it still says the child is being taken up: {reported}"
     );
     assert!(
-        // a session is named by its handle, which is the number after the
-        // instance of the bpd process that minted it
-        joined.contains(&format!("-{session}` joined")) && joined.contains("held"),
+        // the console names a session by the handle the configuration carries,
+        // which is the spelling the `attach` takes back
+        joined.contains(&format!("session `{session}` joined")) && joined.contains("held"),
         "the join names the session and that it is held: {joined}"
     );
 }
@@ -6351,7 +6351,7 @@ fn a_held_child_is_answered_at_once_while_its_parent_waits_for_it() {
     let asked = client.reverse_request("startDebugging");
     let configuration = asked["arguments"]["configuration"].clone();
     let session = configuration["bpdSession"]
-        .as_u64()
+        .as_str()
         .unwrap_or_else(|| panic!("the configuration names the session: {configuration}"));
     let (endpoint, token) = client.listening_at();
 
@@ -6361,7 +6361,7 @@ fn a_held_child_is_answered_at_once_while_its_parent_waits_for_it() {
     second.send(
         &format!("X-Bpd-Token: {token}\r\n"),
         &format!(
-            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":{session},"program":"{}"}}}}"#,
+            r#"{{"seq":1,"type":"request","command":"attach","arguments":{{"bpdSession":"{session}","program":"{}"}}}}"#,
             fixture.path().display()
         ),
     );

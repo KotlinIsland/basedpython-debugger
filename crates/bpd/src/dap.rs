@@ -315,11 +315,8 @@ impl Launcher for Engine {
         self.hold(launched)
     }
 
-    fn attach(&self, session: u64) -> Result<Started, Failed> {
+    fn attach(&self, named: SessionId) -> Result<Started, Failed> {
         let held = self.held()?;
-        let named = std::num::NonZeroU64::new(session)
-            .map(SessionId::new)
-            .ok_or_else(|| Failed::from("sessions are numbered from one, and 0 is not one"))?;
         {
             let debuggee = held.take();
             // refused rather than resolved to the nearest, which is the rule

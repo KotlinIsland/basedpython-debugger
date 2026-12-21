@@ -62,10 +62,11 @@ const SESSION: &str = "the handle of the session this is about, exactly as \
     `launch`, `attach` or `sessions` gave it — every stop carries the one it is \
     of. required, because a stop number is unique in one session and no \
     further: a debugged fork is a second session counting its stops from one \
-    too, and so is the next program launched. a handle another bpd process \
-    gave out, or one of a session that has ended, is refused rather than \
-    resolved to whatever holds that number now, and a `session` that \
-    disagrees with the stop a call is about is refused rather than believed";
+    too, and so is the next program launched. a stop is looked for among this \
+    session's own. a session whose program has ended is still answered, with \
+    how it ended, until `terminate` or `detach` lets it go; after that its \
+    handle is refused, as one another bpd process gave out is, rather than \
+    resolved to whatever holds that number now";
 
 /// what a tool that is about one frame says about naming it
 const FRAME: &str = "how far down that stop's stack, with 0 the frame the \

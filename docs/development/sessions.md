@@ -115,6 +115,11 @@ handle another process minted; whether the session it names is still open is
 `only_session`'s to say. a `SessionId`'s `Display` is its handle, so every
 refusal that names a session names it in the form a client passes back
 
+both front ends take it in that form and no other: MCP's `session` argument,
+and the `bpdSession` a DAP `startDebugging` configuration carries and its
+`attach` sends back. the CLI shows it and takes none, since nothing on a
+command line names a session
+
 the instance is drawn once per process from the operating system's randomness,
 not taken from the pid, which an operating system hands out again. it is not a
 secret and grants nothing — the listener's token is what admits a connection
@@ -123,10 +128,12 @@ secret and grants nothing — the listener's token is what admits a connection
 
 on MCP every rendered stop carries `session`, and it is not decoration: two
 agents both count their stops from one, so a number alone stops naming one thing
-the moment a program has forked into a debugged child. a `session` argument that
-disagrees with the stop a call is about is **refused** rather than believed — the
-stop was named by the connection it arrived on, which is unforgeable, and an
-argument cannot change it
+the moment a program has forked into a debugged child. so a call names its
+`session`, and the stop it is about is looked for among that session's own: a
+number the named session does not hold is **refused** naming the session, and
+never read as another session's stop with the same number. the stop was named by
+the connection it arrived on, which is what lets a number be checked against the
+session it is of
 
 ## a second session
 
