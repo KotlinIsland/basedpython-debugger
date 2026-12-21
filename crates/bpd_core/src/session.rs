@@ -63,12 +63,133 @@ impl SessionId {
     pub const fn get(self) -> u64 {
         self.0.get()
     }
+
+    /// what a client names this session by, from outside this process
+    ///
+    /// the number is unique in the process that minted it and nowhere else: a
+    /// server that was restarted mints a first session again, and two bpd
+    /// processes on one machine both have one. a client keeps what it was told
+    /// across both — MCP's 2026-07-28 revision has it restart a stdio server
+    /// that died and retry what was in flight, and an editor fronting several
+    /// debuggers holds handles from all of them — so the number alone would
+    /// let an old answer's session resolve to a new program
+    ///
+    /// so a handle is the number under this process's own [`instance`], which
+    /// is random. one that another process minted is refused by
+    /// [`Self::from_handle`] by name rather than resolved here
+    #[must_use]
+    pub fn handle(self) -> String {
+        format!("{}-{}", instance(), self.0)
+    }
+
+    /// the session a handle names, refused when it is not one of this process's
+    ///
+    /// it does not say the session is **open** — [`only_session`] is the rule
+    /// for that, and an id this process minted for a session that has ended is
+    /// refused there
+    pub fn from_handle(handle: &str) -> Result<Self, HandleError> {
+        let malformed = || HandleError::Malformed {
+            handle: handle.to_string(),
+        };
+        let (minted_by, number) = handle.rsplit_once('-').ok_or_else(malformed)?;
+        let number = number
+            .parse::<NonZeroU64>()
+            .ok()
+            // a number that does not round trip — `01`, `+1` — is not one this
+            // process wrote, so it is not a spelling of one it holds
+            .filter(|parsed| parsed.to_string() == number)
+            .ok_or_else(malformed)?;
+        let valid = minted_by.len() == INSTANCE_LEN
+            && minted_by
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if !valid {
+            return Err(malformed());
+        }
+        if minted_by != instance() {
+            return Err(HandleError::ElsewhereMinted {
+                handle: handle.to_string(),
+                here: instance().to_string(),
+            });
+        }
+        Ok(Self(number))
+    }
 }
 
 impl std::fmt::Display for SessionId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "session {}", self.0)
+        write!(formatter, "session `{}`", self.handle())
     }
+}
+
+/// how many hex digits an [`instance`] is
+const INSTANCE_LEN: usize = 8;
+
+/// the name of this process among every bpd process a client may hear from
+///
+/// minted once, at random, the first time a session is named. random rather
+/// than the pid: an operating system hands a pid out again, and a restarted
+/// server that drew its predecessor's would be the collision this exists to
+/// remove. it is not a secret and grants nothing — a handle is a name, and the
+/// listener's token is what admits a connection
+///
+/// thirty two bits, because it only has to tell apart the processes one client
+/// is talking to at once, and an agent copies it into every call
+///
+/// # panics
+///
+/// when the operating system has no randomness to give. a session named by
+/// something predictable is one a restarted process could name again, and
+/// every handle this process hands out would carry the flaw
+pub fn instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let mut bytes = [0_u8; INSTANCE_LEN / 2];
+        if let Err(error) = getrandom::fill(&mut bytes) {
+            panic!(
+                "a session handle is named by a random instance so that a \
+                 restarted bpd cannot mint one its predecessor did, and the \
+                 operating system gave no randomness: {error}"
+            )
+        }
+        let mut written = String::with_capacity(INSTANCE_LEN);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            write!(written, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        written
+    })
+}
+
+/// a session handle that names nothing in this process
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HandleError {
+    /// it is not the shape a handle has
+    #[error(
+        "`{handle}` is not a session handle. a handle is what `launch`, \
+         `attach` and `sessions` answer with — eight hex digits, a `-`, and \
+         the session's number — and is passed back exactly as it was given"
+    )]
+    Malformed {
+        /// what was given
+        handle: String,
+    },
+
+    /// another bpd process minted it
+    #[error(
+        "`{handle}` names a session of another bpd process: this one's handles \
+         begin `{here}-`. a server that was restarted holds none of the \
+         sessions its predecessor did, and none of their stops, so nothing \
+         from an answer it gave can be asked of this one. `launch` or `attach` \
+         again, and use the handle that answer carries"
+    )]
+    ElsewhereMinted {
+        /// what was given
+        handle: String,
+        /// how this process's own begin
+        here: String,
+    },
 }
 
 /// one session of a debuggee, as a front end lists it
@@ -1786,6 +1907,56 @@ mod tests {
         SessionId::new(NonZeroU64::new(number).expect("a session is numbered from one"))
     }
 
+    #[test]
+    fn a_handle_names_its_session_in_this_process_and_round_trips() {
+        let named = session(12);
+        let handle = named.handle();
+        assert_eq!(SessionId::from_handle(&handle), Ok(named));
+        assert!(
+            named.to_string().contains(&handle),
+            "a refusal names a session by what a client passes back, and said {named}"
+        );
+    }
+
+    #[test]
+    fn a_handle_another_process_minted_is_refused_by_name() {
+        let here = instance();
+        // the same shape and a different instance, which is what a restarted
+        // server is handed by a client that kept the old answer
+        let elsewhere: String = here
+            .chars()
+            .map(|digit| if digit == '0' { '1' } else { '0' })
+            .collect();
+        let refused = SessionId::from_handle(&format!("{elsewhere}-1"))
+            .expect_err("another process's handle names nothing here");
+        assert!(
+            matches!(refused, HandleError::ElsewhereMinted { .. }),
+            "refused as {refused:?}"
+        );
+        assert!(refused.to_string().contains(here), "said {refused}");
+    }
+
+    #[test]
+    fn a_handle_that_is_not_one_is_refused_rather_than_read_loosely() {
+        let here = instance();
+        for given in [
+            String::new(),
+            "1".to_string(),
+            format!("{here}-0"),
+            format!("{here}-01"),
+            format!("{here}-+1"),
+            format!("{here}-"),
+            "ABCDEF12-1".to_string(),
+            format!("{here}0-1"),
+        ] {
+            let refused = SessionId::from_handle(&given);
+            assert!(
+                matches!(refused, Err(HandleError::Malformed { .. })),
+                "`{given}` was read as {refused:?}"
+            );
+        }
+    }
+
     fn held_at(stop: u64) -> Stop {
         held_in(first(), stop)
     }
@@ -1868,7 +2039,7 @@ mod tests {
             only_session(&[session(1), session(2)], None, "the stack").expect_err("two are open");
         let said = several.to_string();
         assert!(
-            said.contains("session 1") && said.contains("session 2"),
+            said.contains(&session(1).to_string()) && said.contains(&session(2).to_string()),
             "the refusal has to name what is open, and said {said}"
         );
         assert!(
@@ -1889,7 +2060,7 @@ mod tests {
             .expect_err("no session of this debugger is 9");
         let said = gone.to_string();
         assert!(
-            said.contains("session 9") && said.contains("session 1"),
+            said.contains(&session(9).to_string()) && said.contains(&session(1).to_string()),
             "the refusal has to name what was asked for and what is open, and \
              said {said}"
         );

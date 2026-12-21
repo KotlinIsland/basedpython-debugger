@@ -39,20 +39,14 @@ use bpd_core::{
 use crate::prompts::prompts;
 use crate::render;
 use crate::resources::resources;
+use crate::revision::{
+    Cached, Era, LEGACY, LEGACY_VERSION, Refused, SUPPORTED, capabilities, era_of, finish,
+    no_cursor, server_info,
+};
 use crate::session::{Configuration, Launcher, ProgramOutput, Session, Started, Stream, describe};
+use crate::skills::{Skill, skills};
 use crate::tools::tools;
 use crate::wire::{Incoming, Reader, Writer, code};
-
-/// the MCP revision this server implements
-///
-/// a client that asks for a revision this server understands is answered with
-/// its own, since nothing in what this server speaks differs between them.
-/// anything else is answered with this, which is the client's cue to decide
-/// whether it can go on
-pub const PROTOCOL_VERSION: &str = "2025-06-18";
-
-/// the MCP revisions this server can be spoken to in
-const UNDERSTOOD: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// what an agent is told before it has read any tool description
 ///
@@ -65,7 +59,10 @@ const INSTRUCTIONS: &str = "bpd is a python debugger. every control tool — \
     events to correlate. each of them requires a `deadline_ms`, and when it \
     passes the answer says the program is still running rather than inventing a \
     location for it.\n\n\
-    start with `launch`, which holds the program before its first statement. \
+    start with `launch`, which holds the program before its first statement \
+    and answers with the `session` handle: every other tool but `attach` and \
+    `sessions` requires it, because what a call is about is named in the call \
+    rather than remembered from the one before. \
     breakpoints, `threads`, `trail` and `replace_code` are about the process \
     and are answered while the program runs; a stack, a variable or an \
     expression needs a thread held.\n\n\
@@ -156,7 +153,9 @@ pub fn serve(
             Ok(Some(Incoming::Request { id, method, params })) => {
                 let answered = match server.answer(&method, &params) {
                     Ok(result) => writer.result(&id, result),
-                    Err(Refused { code, reason }) => writer.failure(&id, code, &reason),
+                    Err(Refused { code, reason, data }) => {
+                        writer.failure_carrying(&id, code, &reason, data)
+                    }
                 };
                 if let Err(error) = answered {
                     break Err(error);
@@ -169,21 +168,16 @@ pub fn serve(
     served
 }
 
-/// a request this server will not answer, as JSON-RPC carries one
-///
-/// distinct from a **tool** that failed, which is a successful call whose
-/// content says what went wrong — that is the shape an agent actually reads. a
-/// `Refused` is for the protocol going wrong: a method that does not exist, a
-/// `tools/call` with no `name`, a tool nobody offers
-///
-/// arguments that are not the shape the schema says are deliberately **not**
-/// here. they are the client's own mistake and the model is the one that has to
-/// correct it, so they are answered as a tool failure that the model is certain
-/// to see rather than down a channel a host is entitled to hide from it
-struct Refused {
-    code: i64,
-    reason: String,
-}
+// a request this server will not answer is a [`Refused`], which is for the
+// protocol going wrong: a method that does not exist, a `tools/call` with no
+// `name`, a tool nobody offers. it is distinct from a **tool** that failed,
+// which is a successful call whose content says what went wrong — that is the
+// shape an agent actually reads
+//
+// arguments that are not the shape the schema says are deliberately **not** a
+// `Refused`. they are the client's own mistake and the model is the one that
+// has to correct it, so they are answered as a tool failure that the model is
+// certain to see rather than down a channel a host is entitled to hide from it
 
 /// what a tool call answered: json, or the reason it could not
 type Answered = Result<serde_json::Value, String>;
@@ -228,46 +222,76 @@ impl<'a> Server<'a> {
         method: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, Refused> {
-        match method {
-            "initialize" => Ok(initialize(params)),
-            "ping" => Ok(serde_json::json!({})),
-            "tools/list" => Ok(serde_json::json!({
-                "tools": tools().iter().map(crate::tools::Tool::listing).collect::<Vec<_>>(),
-            })),
-            "tools/call" => self.call(params),
-            "resources/list" => Ok(serde_json::json!({
-                "resources": resources()
+        let era = era_of(method, params)?;
+        if !era.methods().contains(&method) {
+            return Err(Refused::new(
+                code::METHOD_NOT_FOUND,
+                era.no_such_method(method),
+            ));
+        }
+        let (answered, cached) = match method {
+            "initialize" => (initialize(params), Cached::Not),
+            "ping" => (serde_json::json!({}), Cached::Not),
+            "server/discover" => (discover(), Cached::Public),
+            "tools/list" => {
+                no_cursor(method, params)?;
+                (
+                    serde_json::json!({
+                        "tools": tools().iter().map(crate::tools::Tool::listing).collect::<Vec<_>>(),
+                    }),
+                    Cached::Public,
+                )
+            }
+            "tools/call" => (self.call(params)?, Cached::Not),
+            "resources/list" => {
+                no_cursor(method, params)?;
+                let mut listed: Vec<serde_json::Value> = resources()
                     .iter()
                     .map(crate::resources::Resource::listing)
-                    .collect::<Vec<_>>(),
-            })),
-            "resources/read" => read_resource(params),
-            "prompts/list" => Ok(serde_json::json!({
-                "prompts": prompts()
-                    .iter()
-                    .map(crate::prompts::Prompt::listing)
-                    .collect::<Vec<_>>(),
-            })),
-            "prompts/get" => get_prompt(params),
-            other => Err(Refused {
-                code: code::METHOD_NOT_FOUND,
-                reason: format!(
-                    "bpd's MCP server does not implement `{other}`. it offers \
-                     `initialize`, `ping`, `tools/list`, `tools/call`, \
-                     `resources/list`, `resources/read`, `prompts/list` and \
-                     `prompts/get`"
-                ),
-            }),
-        }
+                    .collect();
+                listed.extend(skills().iter().map(Skill::listing));
+                (serde_json::json!({ "resources": listed }), Cached::Public)
+            }
+            "resources/read" => (read_resource(params, era)?, Cached::Public),
+            "prompts/list" => {
+                no_cursor(method, params)?;
+                (
+                    serde_json::json!({
+                        "prompts": prompts()
+                            .iter()
+                            .map(crate::prompts::Prompt::listing)
+                            .collect::<Vec<_>>(),
+                    }),
+                    Cached::Public,
+                )
+            }
+            // a prompt filled in with its arguments is not one of the results
+            // the revision names as cacheable, and it is not kept as one
+            "prompts/get" => (get_prompt(params)?, Cached::Not),
+            "skills/list" => {
+                no_cursor(method, params)?;
+                (
+                    serde_json::json!({
+                        "skills": skills().iter().map(Skill::entry).collect::<Vec<_>>(),
+                    }),
+                    Cached::Public,
+                )
+            }
+            "skills/get" => (get_skill(params)?, Cached::Public),
+            other => unreachable!("`{other}` is listed as a method of {era:?} and has no answer"),
+        };
+        Ok(finish(era, answered, cached))
     }
 
     fn call(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, Refused> {
         let name = params
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| Refused {
-                code: code::INVALID_PARAMS,
-                reason: "a `tools/call` arrived with no `name`".to_string(),
+            .ok_or_else(|| {
+                Refused::new(
+                    code::INVALID_PARAMS,
+                    "a `tools/call` arrived with no `name`",
+                )
             })?;
         let arguments = params
             .get("arguments")
@@ -281,10 +305,10 @@ impl<'a> Server<'a> {
 
         let known: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
         if !known.contains(&name) {
-            return Err(Refused {
-                code: code::INVALID_PARAMS,
-                reason: format!("`{name}` is not a tool bpd offers. it offers: {known:?}"),
-            });
+            return Err(Refused::new(
+                code::INVALID_PARAMS,
+                format!("`{name}` is not a tool bpd offers. it offers: {known:?}"),
+            ));
         }
 
         let answered = self.perform(name, &arguments);
@@ -317,7 +341,7 @@ impl<'a> Server<'a> {
             }
             "detach" => {
                 let args: SessionOnly = parse(name, arguments)?;
-                match self.ask_in(args.session, Request::Detach)? {
+                match self.ask_in(&args.session, Request::Detach)? {
                     Response::Detached => {}
                     other => unreachable!("a detach was answered with {other:?}"),
                 }
@@ -342,11 +366,11 @@ impl<'a> Server<'a> {
                 let target = args.target()?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "what a data breakpoint could watch",
                 )?;
-                match self.ask_in(args.session, Request::DataBreakpointInfo { frame, target })? {
+                match self.ask_in(&args.session, Request::DataBreakpointInfo { frame, target })? {
                     Response::DataBreakpointInfo(Watchable::Place { place }) => {
                         Ok(serde_json::json!({
                             "watchable": true,
@@ -377,7 +401,7 @@ impl<'a> Server<'a> {
             "set_exception_breakpoints" => {
                 let args: ExceptionArgs = parse(name, arguments)?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::SetExceptionBreakpoints {
                         raised: args.raised,
                         uncaught: args.uncaught,
@@ -398,7 +422,7 @@ impl<'a> Server<'a> {
                 let args: CatchpointArgs = parse(name, arguments)?;
                 let asked = args.catchpoints.clone();
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::SetCatchpoints {
                         catchpoints: args.catchpoints,
                     },
@@ -414,7 +438,7 @@ impl<'a> Server<'a> {
             }
             "debug_children" => {
                 let args: DebugChildrenArgs = parse(name, arguments)?;
-                match self.ask_in(args.session, Request::DebugChildren { on: args.on })? {
+                match self.ask_in(&args.session, Request::DebugChildren { on: args.on })? {
                     Response::DebuggingChildren { on } => Ok(serde_json::json!({
                         // read back off the agent rather than echoed from the
                         // request: what is set is what the process that will
@@ -448,12 +472,12 @@ impl<'a> Server<'a> {
             "continue_" => {
                 let args: Waiting = parse(name, arguments)?;
                 let ran = self.ran_in(
-                    args.session,
+                    &args.session,
                     Request::Run {
                         deadline: Some(args.deadline()),
                     },
                 )?;
-                self.outcome(ran, args.session, args.frames)
+                self.outcome(ran, &args.session, args.frames)
             }
             "step_over" => self.step(name, arguments, StepKind::Over),
             "step_in" => self.step(name, arguments, StepKind::In),
@@ -461,11 +485,11 @@ impl<'a> Server<'a> {
                 let args: FrameOnly = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "the calls a step in can choose between",
                 )?;
-                match self.ask_in(args.session, Request::StepInTargets { frame })? {
+                match self.ask_in(&args.session, Request::StepInTargets { frame })? {
                     Response::StepInTargets(targets) => {
                         Ok(serde_json::json!({ "targets": targets }))
                     }
@@ -476,26 +500,26 @@ impl<'a> Server<'a> {
             "wait" => {
                 let args: Waiting = parse(name, arguments)?;
                 let ran = self.ran_in(
-                    args.session,
+                    &args.session,
                     Request::Wait {
                         deadline: Some(args.deadline()),
                     },
                 )?;
-                self.outcome(ran, args.session, args.frames)
+                self.outcome(ran, &args.session, args.frames)
             }
             "pause" => {
                 let args: Waiting = parse(name, arguments)?;
-                let running = match self.ask_in(args.session, Request::Pause)? {
+                let running = match self.ask_in(&args.session, Request::Pause)? {
                     Response::Pausing { running } => running,
                     other => unreachable!("a pause was answered with {other:?}"),
                 };
                 let ran = self.ran_in(
-                    args.session,
+                    &args.session,
                     Request::Wait {
                         deadline: Some(args.deadline()),
                     },
                 )?;
-                let mut answer = self.outcome(ran, args.session, args.frames)?;
+                let mut answer = self.outcome(ran, &args.session, args.frames)?;
                 answer["running"] = serde_json::json!(running);
                 if running.is_empty() {
                     // `running` is what the agent saw *excluding* what it is
@@ -531,7 +555,7 @@ impl<'a> Server<'a> {
                     Some(threads) => Which::Named { threads },
                     None => Which::All,
                 };
-                match self.ask_in(args.session, Request::Resume { which })? {
+                match self.ask_in(&args.session, Request::Resume { which })? {
                     Response::Resumed { threads } => Ok(serde_json::json!({
                         "resumed": threads,
                         "held": self.held_now(),
@@ -541,9 +565,9 @@ impl<'a> Server<'a> {
             }
             "stack" => {
                 let args: StackArgs = parse(name, arguments)?;
-                let stop = self.stop_of(args.stop, args.session, "the stack")?;
+                let stop = self.stop_of(args.stop, &args.session, "the stack")?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Stack {
                         stop,
                         top: args.top,
@@ -557,12 +581,12 @@ impl<'a> Server<'a> {
                 let args: VariablesArgs = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "the variables of a scope",
                 )?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Variables {
                         frame,
                         scope: args.scope,
@@ -581,12 +605,12 @@ impl<'a> Server<'a> {
                 let args: FactsArgs = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "what is provable about a frame's names",
                 )?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Facts {
                         frame,
                         names: args.names,
@@ -601,12 +625,12 @@ impl<'a> Server<'a> {
                 let args: TemplateContextArgs = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "the template context of a frame",
                 )?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::TemplateContext {
                         frame,
                         detail: args.detail,
@@ -620,12 +644,12 @@ impl<'a> Server<'a> {
                 let args: EvaluateArgs = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "evaluating an expression",
                 )?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Evaluate {
                         frame,
                         expression: args.expression,
@@ -640,9 +664,9 @@ impl<'a> Server<'a> {
             "set_variable" => {
                 let args: SetVariableArgs = parse(name, arguments)?;
                 let frame =
-                    self.frame_of(args.stop, args.session, args.frame, "writing a variable")?;
+                    self.frame_of(args.stop, &args.session, args.frame, "writing a variable")?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::SetVariable {
                         frame,
                         scope: args.scope,
@@ -659,12 +683,12 @@ impl<'a> Server<'a> {
                 let args: SetNextStatementArgs = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "setting the next statement",
                 )?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::SetNextStatement {
                         frame,
                         line: args.line,
@@ -677,9 +701,9 @@ impl<'a> Server<'a> {
             "restart_frame" => {
                 let args: RestartFrameArgs = parse(name, arguments)?;
                 let frame =
-                    self.frame_of(args.stop, args.session, args.frame, "restarting a frame")?;
+                    self.frame_of(args.stop, &args.session, args.frame, "restarting a frame")?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::RestartFrame {
                         frame,
                         again: args.again,
@@ -692,7 +716,7 @@ impl<'a> Server<'a> {
             "record" => {
                 let args: RecordArgs = parse(name, arguments)?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Record {
                         on: args.on,
                         depth: args.depth,
@@ -706,21 +730,21 @@ impl<'a> Server<'a> {
             }
             "trail" => {
                 let args: SessionOnly = parse(name, arguments)?;
-                match self.ask_in(args.session, Request::Trail)? {
+                match self.ask_in(&args.session, Request::Trail)? {
                     Response::Trail(trail) => Ok(render::trail(&trail)),
                     other => unreachable!("a trail was answered with {other:?}"),
                 }
             }
             "recompositions" => {
                 let args: SessionOnly = parse(name, arguments)?;
-                match self.ask_in(args.session, Request::Recompositions)? {
+                match self.ask_in(&args.session, Request::Recompositions)? {
                     Response::Recompositions(ring) => Ok(render::recompositions(&ring)),
                     other => unreachable!("the trace ring was answered with {other:?}"),
                 }
             }
             "just_my_code" => {
                 let args: JustMyCodeArgs = parse(name, arguments)?;
-                match self.ask_in(args.session, Request::JustMyCode { on: args.on })? {
+                match self.ask_in(&args.session, Request::JustMyCode { on: args.on })? {
                     Response::JustMyCode(set) => Ok(serde_json::json!({
                         // read back off the agent rather than echoed
                         "just_my_code": set.on,
@@ -731,7 +755,7 @@ impl<'a> Server<'a> {
             }
             "watch_recompositions" => {
                 let args: WatchRecompositionsArgs = parse(name, arguments)?;
-                match self.ask_in(args.session, Request::WatchRecompositions { on: args.on })? {
+                match self.ask_in(&args.session, Request::WatchRecompositions { on: args.on })? {
                     Response::WatchingRecompositions { on } => Ok(render::watching(on)),
                     other => unreachable!("the recomposition watch was answered with {other:?}"),
                 }
@@ -740,12 +764,12 @@ impl<'a> Server<'a> {
                 let args: RetainersArgs = parse(name, arguments)?;
                 let frame = self.frame_of(
                     args.stop,
-                    args.session,
+                    &args.session,
                     args.frame,
                     "what is holding an object",
                 )?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Retainers {
                         frame,
                         expression: args.expression,
@@ -771,7 +795,7 @@ impl<'a> Server<'a> {
                     );
                 }
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::ReplaceCode {
                         files: args.files(),
                         remap: args.remap,
@@ -786,7 +810,7 @@ impl<'a> Server<'a> {
             "threads" => {
                 let args: ThreadsArgs = parse(name, arguments)?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Threads {
                         settle: args.settle(),
                     },
@@ -797,9 +821,9 @@ impl<'a> Server<'a> {
             }
             "stop_the_world" => {
                 let args: WorldArgs = parse(name, arguments)?;
-                let stop = self.stop_of(args.stop, args.session, "stopping the world")?;
+                let stop = self.stop_of(args.stop, &args.session, "stopping the world")?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::StopTheWorld {
                         stop,
                         settle: args.settle(),
@@ -811,9 +835,9 @@ impl<'a> Server<'a> {
             }
             "run_script" => {
                 let args: RunScript = parse(name, arguments)?;
-                let stop = self.stop_of(args.stop, args.session, "running a debug script")?;
+                let stop = self.stop_of(args.stop, &args.session, "running a debug script")?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::RunScript {
                         stop,
                         script: bpd_core::Script {
@@ -828,10 +852,10 @@ impl<'a> Server<'a> {
             }
             "state" => {
                 let args: StateArgs = parse(name, arguments)?;
-                let session = args.session;
-                let stop = self.stop_of(args.stop, session, "the state of a stop")?;
+                let session = args.session.clone();
+                let stop = self.stop_of(args.stop, &session, "the state of a stop")?;
                 match self.ask_in(
-                    session,
+                    &session,
                     Request::Query {
                         stop,
                         query: args.query(),
@@ -844,7 +868,7 @@ impl<'a> Server<'a> {
             "diff" => {
                 let args: DiffArgs = parse(name, arguments)?;
                 match self.ask_in(
-                    args.session,
+                    &args.session,
                     Request::Diff {
                         before: args.before,
                         after: args.after,
@@ -856,16 +880,16 @@ impl<'a> Server<'a> {
             }
             "terminate" => {
                 let args: TerminateArgs = parse(name, arguments)?;
-                let named = self.session_named(args.session, "ending the program")?;
+                let named = self.session_named(&args.session, "ending the program")?;
                 if args.graceful {
-                    return self.ask_to_end(args.session, named);
+                    return self.ask_to_end(&args.session, named);
                 }
                 let last = self.session_ids().len() <= 1;
                 let held = self
                     .session
                     .as_mut()
                     .ok_or_else(|| NO_PROGRAM.to_string())?;
-                held.terminate(named)
+                held.terminate(Some(named))
                     .map_err(|error| describe(error.as_ref()))?;
                 // the debuggee goes when its last session does. ending one of
                 // several leaves the others, and a server that forgot the whole
@@ -886,19 +910,16 @@ impl<'a> Server<'a> {
     /// a thread held at a stop runs no python, the program's handler among it.
     /// the session goes on and the agent is the one that waits, because a tool
     /// call is not somewhere a program's cleanup can take as long as it takes
-    fn ask_to_end(&mut self, given: Option<u64>, named: Option<SessionId>) -> Answered {
+    fn ask_to_end(&mut self, handle: &str, named: SessionId) -> Answered {
         let held = self
             .session
             .as_mut()
             .ok_or_else(|| NO_PROGRAM.to_string())?;
-        held.ask_to_end(named)
+        held.ask_to_end(Some(named))
             .map_err(|error| describe(error.as_ref()))?;
-        let holding = held
-            .held()
-            .iter()
-            .any(|stop| named.is_none_or(|named| stop.session == named));
+        let holding = held.held().iter().any(|stop| stop.session == named);
         if holding {
-            match self.ask_in(given, Request::Resume { which: Which::All })? {
+            match self.ask_in(handle, Request::Resume { which: Which::All })? {
                 Response::Resumed { .. } => {}
                 other => unreachable!("a resume was answered with {other:?}"),
             }
@@ -908,9 +929,15 @@ impl<'a> Server<'a> {
 
     fn launch(&mut self, args: Launch) -> Answered {
         if self.session.is_some() {
-            return Err("this session already has a program. `terminate` it \
-                        before launching another"
-                .to_string());
+            return Err(format!(
+                "this server already holds a program, as {}. `terminate` it \
+                 before launching another",
+                self.session_ids()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
 
         let configuration = Configuration {
@@ -938,7 +965,12 @@ impl<'a> Server<'a> {
                 })?;
                 let mut answer = render::stop(&entry);
                 answer["outcome"] = "stopped".into();
-                self.with_frames(&mut answer, None, entry.stop, args.frames)?;
+                self.with_frames(
+                    &mut answer,
+                    &entry.session.handle(),
+                    entry.stop,
+                    args.frames,
+                )?;
                 Ok(answer)
             }
             Started::ExitedBeforeStopping { code } => Ok(serde_json::json!({
@@ -955,7 +987,7 @@ impl<'a> Server<'a> {
     fn attach_to(&mut self, args: &AttachArgs) -> Answered {
         if self.session.is_some() {
             return Err(
-                "this session already has a program. `terminate` or `detach` \
+                "this server already holds a program. `terminate` or `detach` \
                         it before attaching to another"
                     .to_string(),
             );
@@ -965,9 +997,13 @@ impl<'a> Server<'a> {
             .attach(args.pid)
             .map_err(|error| describe(error.as_ref()))?;
         self.session = Some(session);
+        let open = self.session_ids();
+        let [attached] = open.as_slice() else {
+            unreachable!("a program bpd has just attached to holds one session, and held {open:?}")
+        };
         Ok(serde_json::json!({
             "outcome": "attached",
-            "sessions": self.session_ids().iter().map(|id| id.get()).collect::<Vec<_>>(),
+            "session": attached.handle(),
             "note": "the program is **running** and nothing is held: it was \
                      running before bpd arrived and goes on running. set \
                      breakpoints on it now, or `pause` it. a breakpoint on a line \
@@ -979,7 +1015,7 @@ impl<'a> Server<'a> {
     }
 
     fn set_breakpoints(&mut self, args: SetBreakpoints) -> Answered {
-        let session = args.session;
+        let session = &args.session;
         // the id is the position in the set, counting from one. there is nothing
         // to remember: the request replaces the whole set, so an id means the
         // same thing to the client and to the agent without a table in between
@@ -1037,7 +1073,7 @@ impl<'a> Server<'a> {
             .collect();
         self.requested_data.clone_from(&breakpoints);
         match self.ask_in(
-            args.session,
+            &args.session,
             Request::SetDataBreakpoints {
                 breakpoints: breakpoints.clone(),
             },
@@ -1057,9 +1093,9 @@ impl<'a> Server<'a> {
         } else {
             parse(name, arguments)?
         };
-        let stop = self.stop_of(args.stop, args.session, "stepping a thread")?;
+        let stop = self.stop_of(args.stop, &args.session, "stepping a thread")?;
         match self.ask_in(
-            args.session,
+            &args.session,
             Request::Step {
                 stop,
                 kind,
@@ -1070,17 +1106,17 @@ impl<'a> Server<'a> {
             other => unreachable!("a step was answered with {other:?}"),
         }
         let ran = self.ran_in(
-            args.session,
+            &args.session,
             Request::Wait {
                 deadline: Some(args.deadline()),
             },
         )?;
-        self.outcome(ran, args.session, args.frames)
+        self.outcome(ran, &args.session, args.frames)
     }
 
     // ---- what the program did --------------------------------------------
 
-    fn ran_in(&mut self, session: Option<u64>, request: Request) -> Result<Running, String> {
+    fn ran_in(&mut self, session: &str, request: Request) -> Result<Running, String> {
         match self.ask_in(session, request)? {
             Response::Ran(running) => Ok(running),
             other => unreachable!("a wait was answered with {other:?}"),
@@ -1088,7 +1124,7 @@ impl<'a> Server<'a> {
     }
 
     /// what a control tool answers: the stop it produced, or why there is none
-    fn outcome(&mut self, running: Running, session: Option<u64>, frames: u32) -> Answered {
+    fn outcome(&mut self, running: Running, session: &str, frames: u32) -> Answered {
         let rebound = match &running {
             Running::Stopped { rebound, .. }
             | Running::Exited { rebound, .. }
@@ -1222,7 +1258,7 @@ impl<'a> Server<'a> {
     fn with_frames(
         &mut self,
         answer: &mut serde_json::Value,
-        session: Option<u64>,
+        session: &str,
         stop: u64,
         frames: u32,
     ) -> Result<(), String> {
@@ -1253,43 +1289,34 @@ impl<'a> Server<'a> {
 
     // ---- the plumbing -----------------------------------------------------
 
-    /// ask the session for something, rendering a failure as a tool failure
-    ///
-    /// the request is addressed before it is sent, and the rule for what to
-    /// address it to is [`bpd_core::Addressed::of`] — in the core, because both
-    /// front ends have to apply it. a tool that is about a stop goes to the
-    /// session that stop was reported from, and one that is about the program
-    /// names none, which is this server's only session
     /// ask one session for something, rendering a failure as a tool failure
     ///
     /// the address comes from two places and they are not equals. a request
     /// that is about a **stop** belongs to the session that stop was reported
     /// from, and the stop carries it — which is unforgeable, because the engine
-    /// names a stop on the connection it arrived on. a `session` argument is
-    /// what a request about the *program* has instead, and it is the only thing
-    /// there is when there are two sessions and nothing else says which
+    /// names a stop on the connection it arrived on. the `session` argument
+    /// every such tool takes is what a request about the *program* is addressed
+    /// by, and what a stop number is unique within
     ///
     /// so the two are checked against each other rather than one overriding the
     /// other. an argument that disagrees with the stop is a caller that believes
     /// something false about which program it is looking at, and answering
     /// either way would confirm half of it
-    fn ask_in(&mut self, named: Option<u64>, request: Request) -> Result<Response, String> {
+    fn ask_in(&mut self, handle: &str, request: Request) -> Result<Response, String> {
         let wanted = request.name();
-        let named = self.session_named(named, wanted)?;
+        let named = self.session_named(handle, wanted)?;
         let asked = Addressed::of(request, &self.held_stops());
-        let asked = match (asked.session, named) {
-            (Some(by_stop), Some(named)) if by_stop != named => {
-                return Err(format!(
-                    "{wanted} names {named} and is about a stop that was \
-                     reported from {by_stop}. a stop belongs to the session it \
-                     arrived on and that is not something an argument can \
-                     change — drop the `session`, or name the stop of {named}"
-                ));
-            }
-            (Some(by_stop), _) => Addressed::to(by_stop, asked.request),
-            (None, Some(named)) => Addressed::to(named, asked.request),
-            (None, None) => asked,
-        };
+        if let Some(by_stop) = asked.session
+            && by_stop != named
+        {
+            return Err(format!(
+                "{wanted} names {named} and is about a stop that was reported \
+                 from {by_stop}. a stop belongs to the session it arrived on \
+                 and that is not something an argument can change — name \
+                 {by_stop}, or a stop of {named}"
+            ));
+        }
+        let asked = Addressed::to(named, asked.request);
         let Self { session, said, .. } = self;
         let session = session.as_mut().ok_or_else(|| NO_PROGRAM.to_string())?;
         session
@@ -1297,31 +1324,20 @@ impl<'a> Server<'a> {
             .map_err(|error| describe(error.as_ref()))
     }
 
-    /// the session a tool named, refused when this debuggee holds no such one
+    /// the session a handle names, refused when this debuggee holds no such one
     ///
-    /// naming none is the ordinary case and stays `None`, which is what
-    /// [`bpd_core::only_session`] answers against — refusing rather than picking
-    /// when there is more than one. an id nothing holds is refused here rather
-    /// than resolved to the nearest, for the reason that rule refuses one
-    fn session_named(
-        &self,
-        given: Option<u64>,
-        wanted: &'static str,
-    ) -> Result<Option<SessionId>, String> {
-        let Some(given) = given else {
-            return Ok(None);
-        };
-        let open = self.session_ids();
-        let named = std::num::NonZeroU64::new(given)
-            .map(SessionId::new)
-            .ok_or_else(|| {
-                format!(
-                    "session 0 is not a session — they are numbered from one. \
-                     what is open: {open:?}"
-                )
-            })?;
-        bpd_core::only_session(&open, Some(named), wanted)
-            .map(Some)
+    /// every tool that is about a program names its session, because MCP's
+    /// 2026-07-28 revision keeps no state between requests that a request does
+    /// not name — and because a stop number alone is unique in one session and
+    /// no further. a handle another process minted, or one of a session that has
+    /// ended, is refused here rather than resolved to the nearest, for the
+    /// reason [`bpd_core::only_session`] refuses an id nothing holds
+    fn session_named(&self, handle: &str, wanted: &'static str) -> Result<SessionId, String> {
+        let named = SessionId::from_handle(handle).map_err(|error| error.to_string())?;
+        if self.session.is_none() {
+            return Err(format!("{named} is not open: {NO_PROGRAM}"));
+        }
+        bpd_core::only_session(&self.session_ids(), Some(named), wanted)
             .map_err(|error| error.to_string())
     }
 
@@ -1364,28 +1380,25 @@ impl<'a> Server<'a> {
     fn stop_of(
         &self,
         given: Option<u64>,
-        session: Option<u64>,
+        session: &str,
         wanted: &'static str,
     ) -> Result<u64, String> {
+        let named = self.session_named(session, wanted)?;
         if let Some(stop) = given {
             return Ok(stop);
         }
-        let named = self.session_named(session, wanted)?;
-        let held: Vec<Stop> = match named {
-            Some(named) => self
-                .held_stops()
-                .into_iter()
-                .filter(|stop| stop.session == named)
-                .collect(),
-            None => self.held_stops(),
-        };
-        only_stop(&held, self.ended(named), wanted).map_err(|error| error.to_string())
+        let held: Vec<Stop> = self
+            .held_stops()
+            .into_iter()
+            .filter(|stop| stop.session == named)
+            .collect();
+        only_stop(&held, self.ended(Some(named)), wanted).map_err(|error| error.to_string())
     }
 
     fn frame_of(
         &self,
         stop: Option<u64>,
-        session: Option<u64>,
+        session: &str,
         depth: u32,
         wanted: &'static str,
     ) -> Result<bpd_core::FrameId, String> {
@@ -1450,36 +1463,38 @@ impl<'a> Server<'a> {
 const NO_PROGRAM: &str = "no program is running. `launch` one first, or `attach` \
     to one that is already running";
 
-/// the answer to `initialize`
+/// the answer to `initialize`, in the revision the client asked for
 fn initialize(params: &serde_json::Value) -> serde_json::Value {
     let asked = params
         .get("protocolVersion")
         .and_then(serde_json::Value::as_str);
     // a version this server understands is echoed; anything else is answered
-    // with the one it speaks, which is the client's cue to decide
+    // with the newest handshake revision, which is the client's cue to decide.
+    // 2026-07-28 is not echoed: it has no handshake, and a client that names it
+    // here is about to speak a revision whose requests carry what this answer
+    // would be settling
     let version = match asked {
-        Some(asked) if UNDERSTOOD.contains(&asked) => asked,
-        _ => PROTOCOL_VERSION,
+        Some(asked) if LEGACY.contains(&asked) => asked,
+        _ => LEGACY_VERSION,
     };
 
     serde_json::json!({
         "protocolVersion": version,
-        // resources are pulled at the host's discretion and prompts are invoked
-        // by the user, so neither is a surface an agent can be relied on to
-        // see. they carry the deeper model and the canonical investigations,
-        // and nothing that is only said there — an agent that never receives
-        // one still has the tool schemas and the errors, which is where the
-        // semantics live
-        "capabilities": {
-            "tools": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false },
-            "prompts": { "listChanged": false },
-        },
-        "serverInfo": {
-            "name": "bpd",
-            "title": "bpd — a debugger for python",
-            "version": env!("CARGO_PKG_VERSION"),
-        },
+        "capabilities": capabilities(Era::Handshake),
+        "serverInfo": server_info(),
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+/// the answer to `server/discover`
+///
+/// what `initialize` said, said in 2026-07-28's shape: every revision this
+/// server speaks rather than the one picked, and the identity in `_meta`, which
+/// [`finish`] puts on every answer of the revision
+fn discover() -> serde_json::Value {
+    serde_json::json!({
+        "supportedVersions": SUPPORTED,
+        "capabilities": capabilities(Era::Stateless),
         "instructions": INSTRUCTIONS,
     })
 }
@@ -1489,31 +1504,64 @@ fn initialize(params: &serde_json::Value) -> serde_json::Value {
 /// a uri nobody offers is a JSON-RPC failure rather than a document saying so:
 /// the host chose the uri, the model never sees it, and a page of prose in place
 /// of the page that was asked for is a thing an agent could read as true
-fn read_resource(params: &serde_json::Value) -> Result<serde_json::Value, Refused> {
+fn read_resource(params: &serde_json::Value, era: Era) -> Result<serde_json::Value, Refused> {
     let uri = params
         .get("uri")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| Refused {
-            code: code::INVALID_PARAMS,
-            reason: "a `resources/read` arrived with no `uri`".to_string(),
+        .ok_or_else(|| {
+            Refused::new(
+                code::INVALID_PARAMS,
+                "a `resources/read` arrived with no `uri`",
+            )
         })?;
 
-    let offered = resources();
-    let found = offered
+    if let Some(found) = resources().iter().find(|resource| resource.uri == uri) {
+        return Ok(serde_json::json!({ "contents": [found.contents()] }));
+    }
+    if let Some(found) = skills().iter().find(|skill| skill.uri() == uri) {
+        return Ok(serde_json::json!({ "contents": [found.contents()] }));
+    }
+
+    let mut offered: Vec<String> = resources()
         .iter()
-        .find(|resource| resource.uri == uri)
-        .ok_or_else(|| Refused {
-            code: code::RESOURCE_NOT_FOUND,
-            reason: format!(
-                "bpd offers no resource at `{uri}`. it offers: {:?}",
-                offered
-                    .iter()
-                    .map(|resource| resource.uri)
-                    .collect::<Vec<_>>()
-            ),
-        })?;
+        .map(|resource| resource.uri.to_string())
+        .collect();
+    offered.extend(skills().iter().map(Skill::uri));
+    Err(Refused::new(
+        era.not_found(),
+        format!("bpd offers no resource at `{uri}`. it offers: {offered:?}"),
+    ))
+}
 
-    Ok(serde_json::json!({ "contents": [found.contents()] }))
+/// answer a `skills/get`
+///
+/// a uri that is not one of this server's SKILL.md files is invalid params, as
+/// the extension says: the same answer `resources/read` gives a uri nothing is
+/// at, and never a manifest of something nearby
+fn get_skill(params: &serde_json::Value) -> Result<serde_json::Value, Refused> {
+    let uri = params
+        .get("uri")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            Refused::new(
+                code::INVALID_PARAMS,
+                "a `skills/get` names the uri of a SKILL.md, and this one names none",
+            )
+        })?;
+    let served = skills();
+    let found = served
+        .iter()
+        .find(|skill| skill.uri() == uri)
+        .ok_or_else(|| {
+            Refused::new(
+                code::INVALID_PARAMS,
+                format!(
+                    "bpd serves no skill at `{uri}`. the skills it serves are at: {:?}",
+                    served.iter().map(Skill::uri).collect::<Vec<_>>()
+                ),
+            )
+        })?;
+    Ok(serde_json::json!({ "skill": found.entry() }))
 }
 
 /// answer a `prompts/get`
@@ -1521,21 +1569,25 @@ fn get_prompt(params: &serde_json::Value) -> Result<serde_json::Value, Refused> 
     let name = params
         .get("name")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| Refused {
-            code: code::INVALID_PARAMS,
-            reason: "a `prompts/get` arrived with no `name`".to_string(),
+        .ok_or_else(|| {
+            Refused::new(
+                code::INVALID_PARAMS,
+                "a `prompts/get` arrived with no `name`",
+            )
         })?;
 
     let offered = prompts();
     let found = offered
         .iter()
         .find(|prompt| prompt.name == name)
-        .ok_or_else(|| Refused {
-            code: code::INVALID_PARAMS,
-            reason: format!(
-                "bpd offers no prompt called `{name}`. it offers: {:?}",
-                offered.iter().map(|prompt| prompt.name).collect::<Vec<_>>()
-            ),
+        .ok_or_else(|| {
+            Refused::new(
+                code::INVALID_PARAMS,
+                format!(
+                    "bpd offers no prompt called `{name}`. it offers: {:?}",
+                    offered.iter().map(|prompt| prompt.name).collect::<Vec<_>>()
+                ),
+            )
         })?;
 
     // an argument that is not a string is refused rather than rendered through
@@ -1545,23 +1597,26 @@ fn get_prompt(params: &serde_json::Value) -> Result<serde_json::Value, Refused> 
     if let Some(arguments) = params.get("arguments")
         && !arguments.is_null()
     {
-        let arguments = arguments.as_object().ok_or_else(|| Refused {
-            code: code::INVALID_PARAMS,
-            reason: "the `arguments` of a `prompts/get` are an object of strings".to_string(),
+        let arguments = arguments.as_object().ok_or_else(|| {
+            Refused::new(
+                code::INVALID_PARAMS,
+                "the `arguments` of a `prompts/get` are an object of strings",
+            )
         })?;
         for (key, value) in arguments {
-            let value = value.as_str().ok_or_else(|| Refused {
-                code: code::INVALID_PARAMS,
-                reason: format!("`{key}` is not a string, and a prompt argument is text"),
+            let value = value.as_str().ok_or_else(|| {
+                Refused::new(
+                    code::INVALID_PARAMS,
+                    format!("`{key}` is not a string, and a prompt argument is text"),
+                )
             })?;
             given.insert(key.clone(), value.to_string());
         }
     }
 
-    found.filled(&given).map_err(|reason| Refused {
-        code: code::INVALID_PARAMS,
-        reason,
-    })
+    found
+        .filled(&given)
+        .map_err(|reason| Refused::new(code::INVALID_PARAMS, reason))
 }
 
 /// one tool result, as MCP carries it
@@ -1828,9 +1883,9 @@ impl Said {
         if self.joined.is_empty() {
             return None;
         }
-        let sessions: Vec<u64> = std::mem::take(&mut self.joined)
+        let sessions: Vec<String> = std::mem::take(&mut self.joined)
             .iter()
-            .map(|session| session.get())
+            .map(|session| session.handle())
             .collect();
         Some(serde_json::json!({
             "sessions": sessions,
@@ -1976,8 +2031,8 @@ struct Empty {}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionOnly {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
 }
 
 /// the process to attach to
@@ -1990,8 +2045,8 @@ struct AttachArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TerminateArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     graceful: bool,
 }
@@ -2000,8 +2055,8 @@ struct TerminateArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DebugChildrenArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     on: bool,
 }
 
@@ -2030,16 +2085,16 @@ const fn frames() -> u32 {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetBreakpoints {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     breakpoints: Vec<Wanted>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DataBreakpointInfoArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2081,8 +2136,8 @@ impl DataBreakpointInfoArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetDataBreakpoints {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     breakpoints: Vec<WantedWatch>,
 }
 
@@ -2124,8 +2179,8 @@ struct Wanted {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExceptionArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     raised: bool,
     #[serde(default)]
@@ -2137,16 +2192,16 @@ struct ExceptionArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatchpointArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     catchpoints: Vec<bpd_core::Catchpoint>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Waiting {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     deadline_ms: u64,
     #[serde(default = "frames")]
     frames: u32,
@@ -2161,8 +2216,8 @@ impl Waiting {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stepping {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     deadline_ms: u64,
     #[serde(default = "frames")]
     frames: u32,
@@ -2177,8 +2232,8 @@ struct Stepping {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SteppingIn {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     deadline_ms: u64,
     #[serde(default = "frames")]
     frames: u32,
@@ -2203,8 +2258,8 @@ impl From<SteppingIn> for Stepping {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FrameOnly {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2220,8 +2275,8 @@ impl Stepping {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Resume {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     threads: Option<Vec<u64>>,
 }
@@ -2229,8 +2284,8 @@ struct Resume {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StackArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2240,8 +2295,8 @@ struct StackArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VariablesArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2258,8 +2313,8 @@ struct VariablesArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FactsArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2272,8 +2327,8 @@ struct FactsArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TemplateContextArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2285,8 +2340,8 @@ struct TemplateContextArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EvaluateArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2301,8 +2356,8 @@ struct EvaluateArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetVariableArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2317,8 +2372,8 @@ struct SetVariableArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetNextStatementArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2329,8 +2384,8 @@ struct SetNextStatementArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestartFrameArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2347,8 +2402,8 @@ struct RestartFrameArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchRecompositionsArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     /// whether to forward the ui runtime's records
     on: bool,
 }
@@ -2356,8 +2411,8 @@ struct WatchRecompositionsArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JustMyCodeArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     /// whether to stop and step only in the program's own code
     on: bool,
 }
@@ -2365,8 +2420,8 @@ struct JustMyCodeArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     /// whether to record
     on: bool,
     /// how much of each step to keep
@@ -2381,8 +2436,8 @@ struct RecordArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetainersArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2393,8 +2448,8 @@ struct RetainersArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplaceCodeArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     /// the one file whose code to replace
     ///
     /// kept beside `files` because one file is what this is nearly always about,
@@ -2458,8 +2513,8 @@ impl ReplaceCodeArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunScript {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     steps: Vec<bpd_core::Step>,
@@ -2475,8 +2530,8 @@ struct RunScript {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default = "one_frame")]
@@ -2511,8 +2566,8 @@ impl StateArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiffArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     before: bpd_core::SnapshotId,
     after: bpd_core::SnapshotId,
 }
@@ -2520,8 +2575,8 @@ struct DiffArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThreadsArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     settle_ms: Option<u64>,
 }
@@ -2536,8 +2591,8 @@ impl ThreadsArgs {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorldArgs {
-    #[serde(default)]
-    session: Option<u64>,
+    /// the handle of the session it is about
+    session: String,
     #[serde(default)]
     stop: Option<u64>,
     #[serde(default)]
@@ -2565,7 +2620,10 @@ mod tests {
         // and one it has never heard of is answered with what this server
         // speaks, rather than agreed to
         let unknown = initialize(&serde_json::json!({ "protocolVersion": "1999-01-01" }));
-        assert_eq!(unknown["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(unknown["protocolVersion"], LEGACY_VERSION);
+        // and 2026-07-28, which has no handshake, is not agreed to by one
+        let stateless = initialize(&serde_json::json!({ "protocolVersion": "2026-07-28" }));
+        assert_eq!(stateless["protocolVersion"], LEGACY_VERSION);
         // a capability is declared because it is implemented, and for no other
         // reason. an agent that asked for something advertised and got a
         // "method not found" would be reading a manifest that is a lie
@@ -2585,6 +2643,56 @@ mod tests {
                 "`{capability}` is declared and `{method}` is not answered"
             );
         }
+    }
+
+    #[test]
+    fn every_capability_discover_declares_is_answered_in_2026_07_28() {
+        let mut nothing = Nothing;
+        let mut server = Server::new(&mut nothing);
+        let stateless = serde_json::json!({ "_meta": {
+            (crate::revision::VERSION_KEY): crate::PROTOCOL_VERSION,
+            (crate::revision::CAPABILITIES_KEY): {},
+        }});
+        let discovered = server
+            .answer("server/discover", &stateless)
+            .expect("discover is the one method every 2026-07-28 server answers");
+        assert_eq!(
+            discovered["supportedVersions"],
+            serde_json::json!(SUPPORTED)
+        );
+        let declared = &discovered["capabilities"];
+        for (declared, method) in [
+            (&declared["tools"], "tools/list"),
+            (&declared["resources"], "resources/list"),
+            (&declared["prompts"], "prompts/list"),
+            (
+                &declared["extensions"][crate::skills::EXTENSION],
+                "skills/list",
+            ),
+        ] {
+            assert!(
+                declared.is_object(),
+                "`{method}` is answered and its capability is not declared: {discovered}"
+            );
+            let answered = server.answer(method, &stateless).unwrap_or_else(|refused| {
+                panic!("`{method}` is declared and refused: {refused:?}")
+            });
+            assert_eq!(answered["resultType"], "complete", "{answered}");
+            assert!(
+                answered["ttlMs"].is_u64(),
+                "a list carries how long it is fresh: {answered}"
+            );
+        }
+
+        // and none of it is a method of a revision that opened with a handshake
+        let refused = server
+            .answer("skills/list", &serde_json::json!({}))
+            .expect_err("the extension needs 2026-07-28");
+        assert_eq!(refused.code, code::INVALID_PARAMS);
+        let ping = server
+            .answer("ping", &stateless)
+            .expect_err("2026-07-28 removed ping");
+        assert_eq!(ping.code, code::METHOD_NOT_FOUND);
     }
 
     /// a launcher that is never asked to launch anything
@@ -2763,8 +2871,11 @@ mod tests {
         // `deadlineMs` instead of `deadline_ms` would otherwise be a call with
         // no deadline at all, which is the one thing this interface promises
         // cannot happen
-        let refused = parse::<Waiting>("continue_", &serde_json::json!({ "deadlineMs": 100 }))
-            .expect_err("`deadlineMs` is not an argument of this tool");
+        let refused = parse::<Waiting>(
+            "continue_",
+            &serde_json::json!({ "session": "00000000-1", "deadlineMs": 100 }),
+        )
+        .expect_err("`deadlineMs` is not an argument of this tool");
         assert!(refused.contains("deadlineMs"), "said {refused}");
         assert!(
             refused.contains("`continue_`"),
@@ -2772,8 +2883,11 @@ mod tests {
              was about, and it said {refused}"
         );
 
-        let taken: Waiting = parse("continue_", &serde_json::json!({ "deadline_ms": 100 }))
-            .expect("that is what it is called");
+        let taken: Waiting = parse(
+            "continue_",
+            &serde_json::json!({ "session": "00000000-1", "deadline_ms": 100 }),
+        )
+        .expect("that is what it is called");
         assert_eq!(taken.deadline(), Duration::from_millis(100));
         assert_eq!(taken.frames, FRAMES_BY_DEFAULT);
     }

@@ -145,6 +145,7 @@ name = "bpd_core"
 version = "0.0.1-a8"
 dependencies = [
  "bpd_test",
+ "getrandom",
  "serde",
  "serde_json",
  "sha2",
@@ -188,6 +189,7 @@ dependencies = [
  "bpd_core",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

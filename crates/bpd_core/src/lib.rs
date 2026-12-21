@@ -85,9 +85,9 @@ pub use script::{
 };
 pub use session::{
     Addressed, ArmedClass, ClassFound, ContextLayer, ExceptionBreakpoints, ExceptionClass, Exit,
-    Forwarded, Joined, JustMyCode, Reporting, Request, Response, Running, SessionId, Shadowed,
-    Stack, StepInTarget, TemplateContext, Threads, Variables, WorldStopped, exit_code,
-    only_session, only_stop,
+    Forwarded, HandleError, Joined, JustMyCode, Reporting, Request, Response, Running, SessionId,
+    Shadowed, Stack, StepInTarget, TemplateContext, Threads, Variables, WorldStopped, exit_code,
+    instance, only_session, only_stop,
 };
 pub use source_map::{Located, MapError, MappedFile, Mapping, Run, SourceMap, Unmapped};
 pub use spawn::{Blindspot, Brief, Spawn, Verdict};

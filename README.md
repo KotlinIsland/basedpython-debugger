@@ -87,9 +87,10 @@ asked — nothing prunes either on its own, and
 
 design docs live in `docs/`, built with [zensical](https://zensical.org)
 
-`skills/bpd/SKILL.md` is for ai clients that read skills — a client feature and
-no part of MCP, so copy or symlink it where yours looks for one. what it says is
-not load bearing: a client without skills gets everything that matters from the
+`skills/bpd/SKILL.md` is for ai clients that read skills. a host that speaks
+MCP's skills extension gets it from `bpd mcp` itself, as `skill://bpd/SKILL.md`;
+for any other, copy or symlink it where yours looks for one. what it says is not
+load bearing: a client without skills gets everything that matters from the
 tool descriptions and the errors, which is where
 [the MCP adapter](docs/development/mcp.md) keeps the semantics
 

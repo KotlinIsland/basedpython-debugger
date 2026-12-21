@@ -202,7 +202,7 @@ pub fn prompts() -> Vec<Prompt> {
                  is one submitted script",
             arguments: STEP_UNTIL_ARGS,
             body: STEP_UNTIL,
-            mentions: &["run_script", "stack", "state"],
+            mentions: &["launch", "run_script", "stack", "state"],
         },
         Prompt {
             name: "what_changed",
@@ -241,7 +241,8 @@ do it like this, and not by counting resumes:
 2. call `set_breakpoints` with the whole set, this breakpoint included:
 
    ```json
-   {"breakpoints": [{
+   {"session": "<the handle `launch` answered with>",
+    "breakpoints": [{
      "file": "{file}",
      "line": {line},
      "condition": "<the condition above, as python, or leave this field out>",
@@ -280,6 +281,7 @@ evaluating in turn:
 
 ```json
 {
+  "session": "<the handle `launch` answered with>",
   "steps": [
     {"step": "run_to", "file": "{file}", "line": {line}},
     {"step": "log", "note": "reached the line, stepping while: {predicate}"},
@@ -327,13 +329,13 @@ const WHAT_CHANGED: &str = r#"compare two visits to `{file}` line {line}, evalua
 2. call `state` there, asking for what you want compared:
 
    ```json
-   {"frames": 1, "scopes": ["local"], "expressions": [{"expression": "<one per expression above>"}]}
+   {"session": "<the handle>", "frames": 1, "scopes": ["local"], "expressions": [{"expression": "<one per expression above>"}]}
    ```
 
    the answer carries a `snapshot` id. keep it
 3. `continue_` again to the same line, and call `state` again with **exactly the
    same arguments**. keep the second `snapshot` id
-4. call `diff` with `{"before": "<the first id>", "after": "<the second id>"}`
+4. call `diff` with `{"session": "<the handle>", "before": "<the first id>", "after": "<the second id>"}`
 
 the difference is the answer; the two states are raw material. asking for both
 and comparing them yourself spends the context twice and gets the hard part
@@ -371,7 +373,7 @@ do this instead:
    `settle_ms` apart, a thread marked `still` when it was in the same place both
    times, and where each one was. that is often the whole answer
 2. to read more than where a thread is, call `pause` with
-   `{"deadline_ms": {deadline_ms}}`. it arms a line event for the whole program
+   `{"session": "<the handle>", "deadline_ms": {deadline_ms}}`. it arms a line event for the whole program
    and holds whichever thread reaches one first, which is a **real stop** and
    makes everything askable again. `wait` is the alternative when you would
    rather not touch the program at all, but it only helps if the program was

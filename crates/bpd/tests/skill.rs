@@ -1,14 +1,16 @@
-//! the shipped skill names nothing that has gone away
+//! the shipped skill names nothing that has gone away, and is one file
 //!
-//! `skills/bpd/SKILL.md` is for clients that have skills, which is a **client**
-//! feature and no part of MCP. that makes it the surface with nothing else
-//! checking it: no schema validates it, no host parses it, and a tool it names
-//! after that tool is renamed reads exactly as well as one that is true
+//! `skills/bpd/SKILL.md` reaches a client two ways: off disk, for one that
+//! reads skills from a directory, and over MCP's skills extension, where
+//! `bpd mcp` serves it as `skill://bpd/SKILL.md`. no schema validates either,
+//! and a tool it names after that tool is renamed reads exactly as well as one
+//! that is true
 //!
 //! so it is checked here, the same way `crates/bpd_mcp/tests/teaching.rs`
 //! checks a resource: every backticked name in it that looks like one of bpd's
 //! own has to still be one. the file is markdown rather than a rust `const`
-//! because a client reads it off disk, so the check is over the text on disk
+//! because a client reads it off disk, so the check is over the text on disk —
+//! and the copy the server serves is checked to be that text, byte for byte
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -145,4 +147,19 @@ fn every_resource_and_prompt_the_skill_points_at_exists() {
              offer. what it offers: {uris:?}"
         );
     }
+}
+
+#[test]
+fn the_skill_the_server_serves_is_the_file_on_disk() {
+    // two copies that could come to differ would be two skills under one name,
+    // and a host reading one and a client reading the other would be taught
+    // different things. so the served one is compiled from this file, and this
+    // is what fails if that ever stops being true
+    let on_disk = std::fs::read(skill()).expect("the shipped skill is in the checkout");
+    let served = bpd_mcp::skills();
+    let [only] = served.as_slice() else {
+        panic!("bpd ships one skill and serves {}", served.len())
+    };
+    assert_eq!(only.text.as_bytes(), on_disk.as_slice());
+    assert_eq!(only.uri(), "skill://bpd/SKILL.md");
 }

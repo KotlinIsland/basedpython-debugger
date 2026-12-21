@@ -5,10 +5,11 @@ description: debug a running python program with bpd instead of adding print sta
 
 # debugging python with bpd
 
-`bpd` is a debugger for cpython 3.13 and newer, driven over MCP. it is not part
-of MCP that a client reads a skill — this file is a **client** feature. a client
-that has skills should be given it; one that does not still gets everything that
-matters from the tool schemas and the errors, which is where the semantics live
+`bpd` is a debugger for cpython 3.13 and newer, driven over MCP. this file
+reaches a client two ways: off disk, for one that reads skills from a directory,
+and from the server itself as `skill://bpd/SKILL.md`, for a host that speaks
+MCP's skills extension. a client with neither still gets everything that matters
+from the tool schemas and the errors, which is where the semantics live
 
 ## when this is the right tool
 
@@ -39,7 +40,9 @@ arrives in the `launch` tool call:
 1. **`launch`** the program. it is held **before its first statement**, which is
     where a breakpoint binds against a real interpreter rather than a guess about
     one. name the `python` explicitly: the default is `python3`, which on a great
-    many machines is older than 3.13 and is refused
+    many machines is older than 3.13 and is refused. the answer's `session` is a
+    handle like `3f9a0c12-1`, and **every call after it names that handle** —
+    nothing about the program is inferred from the call before
 2. **`set_breakpoints`** while something is held. it replaces the **whole** set,
     so everything that should stay set goes in the same array. read the answer —
     it says the line each one really bound to, and a breakpoint that did not bind
@@ -57,7 +60,7 @@ arrives in the `launch` tool call:
     state write, argument or parent that made it — and **`watch_recompositions`**
     streams the records onto the answers that follow while it is on
 
-## the five things that are easy to get wrong
+## the six things that are easy to get wrong
 
 - **a timeout is not a location.** `outcome: "timed_out"` carries no thread, no
     frames and no reason, because a frame belongs to a thread that has to be
@@ -76,6 +79,11 @@ arrives in the `launch` tool call:
 - **do not step and evaluate in turn.** `run_script` takes a tree of steps with
     its own branching and returns the transcript of every one of them. a
     `while` loop over `step_over` with a python predicate is one call
+- **a handle is passed back exactly as it was given.** a debugged child is a
+    second session with its own handle — `sessions` lists them — and a handle
+    from a server that has since restarted, or from a session that has ended, is
+    refused rather than resolved to whatever has its number now. `launch` again
+    and use the new one
 - **an expression that raises is an answer, not a failure.** it comes back
     carrying the exception, because the interpreter is the authority on what an
     expression is. so is one that does not compile

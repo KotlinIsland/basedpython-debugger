@@ -387,32 +387,23 @@ fn every_capability_carried_inside_a_request_reaches_the_session() {
         client.result_of("stack")
     );
 
-    // and the capability the server reaches on its own: no tool takes a session
-    // argument, because there is one session — so the server addresses every
-    // request it makes, and one about a stop goes to the session that stop was
-    // reported from
+    // and the session: every tool that is about a program names one, so every
+    // request the server makes is addressed — to the session its handle named,
+    // which is the session the fake's stops came from. a request naming none
+    // would be one answered from whatever the server holds, and one naming
+    // another would be the server inventing a session
     assert!(
-        recorded
-            .addressed
-            .iter()
-            .any(|(_, addressed)| *addressed == Some(session())),
-        "nothing the server asked for named the session its stops came from: \
-         {:?}",
-        recorded.addressed
+        !recorded.addressed.is_empty(),
+        "the conversation asked the session nothing"
     );
-
-    // and nothing was ever addressed anywhere else. this fake holds one
-    // session, so a request naming another would be the server inventing one
     for (name, addressed) in &recorded.addressed {
-        if let Some(named) = addressed {
-            assert_eq!(
-                *named,
-                session(),
-                "`{name}` was addressed to {named}, and the only session there \
-                 is is {}",
-                session()
-            );
-        }
+        assert_eq!(
+            *addressed,
+            Some(session()),
+            "`{name}` was addressed to {addressed:?}, and the session every call \
+             named is {}",
+            session()
+        );
     }
 }
 
@@ -566,11 +557,10 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
         seq: 0,
     };
 
-    client.ask(
-        "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
-    );
-    client.notify("notifications/initialized");
+    // in 2026-07-28, which has no handshake: the discovery a client probes
+    // with, and then every request carrying its own revision. the handshake
+    // revisions are driven through the same server by `ended.rs`
+    client.ask("server/discover", &serde_json::json!({}));
     client.ask("tools/list", &serde_json::json!({}));
 
     client.call(
@@ -628,7 +618,7 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
     // leaving it to a test that needs a real fork
     client.call(
         "debug_children",
-        &serde_json::json!({ "on": true, "session": session().get() }),
+        &serde_json::json!({ "on": true, "session": session().handle() }),
     );
     client.call("sessions", &serde_json::json!({}));
     client.call("threads", &serde_json::json!({ "settle_ms": 10 }));
@@ -842,6 +832,17 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
     }
 }
 
+/// `params`, as a 2026-07-28 request carries them
+fn stateless(params: &serde_json::Value) -> serde_json::Value {
+    let mut params = params.clone();
+    params["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": bpd_mcp::PROTOCOL_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { "name": "coverage", "version": "0" },
+    });
+    params
+}
+
 /// an MCP client, talking to the server over a pipe
 struct Client {
     writes: std::io::PipeWriter,
@@ -855,13 +856,24 @@ impl Client {
         self.seq += 1;
         let id = serde_json::json!(self.seq);
         self.write(&serde_json::json!({
-            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+            "jsonrpc": "2.0", "id": id, "method": method, "params": stateless(params),
         }));
         self.reads.answer_to(&id)
     }
 
-    /// call one tool
+    /// call one tool, naming the session the way an agent copies it
+    ///
+    /// every tool but the ones that make or list a session requires the handle,
+    /// and the fake's one session is the handle `launch` answered with
     fn call(&mut self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let mut arguments = arguments.clone();
+        if !["launch", "attach", "sessions"].contains(&tool)
+            && let Some(given) = arguments.as_object_mut()
+        {
+            given
+                .entry("session")
+                .or_insert_with(|| session().handle().into());
+        }
         self.ask(
             "tools/call",
             &serde_json::json!({ "name": tool, "arguments": arguments }),
@@ -871,14 +883,9 @@ impl Client {
     /// send a request under an id of the caller's choosing
     fn under(&mut self, id: &serde_json::Value, method: &str) -> serde_json::Value {
         self.write(&serde_json::json!({
-            "jsonrpc": "2.0", "id": id, "method": method, "params": {},
+            "jsonrpc": "2.0", "id": id, "method": method, "params": stateless(&serde_json::json!({})),
         }));
         self.reads.answer_to(id)
-    }
-
-    /// send something that is not answered
-    fn notify(&mut self, method: &str) {
-        self.write(&serde_json::json!({ "jsonrpc": "2.0", "method": method }));
     }
 
     fn write(&mut self, message: &serde_json::Value) {

@@ -6304,7 +6304,9 @@ fn a_child_the_client_took_up_is_one_line_each_way(console: &str, session: u64) 
         "it still says the child is being taken up: {reported}"
     );
     assert!(
-        joined.contains(&format!("session {session}")) && joined.contains("held"),
+        // a session is named by its handle, which is the number after the
+        // instance of the bpd process that minted it
+        joined.contains(&format!("-{session}` joined")) && joined.contains("held"),
         "the join names the session and that it is held: {joined}"
     );
 }

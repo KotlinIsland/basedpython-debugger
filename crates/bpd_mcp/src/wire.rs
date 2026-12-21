@@ -199,10 +199,12 @@ pub mod code {
     pub const INVALID_PARAMS: i64 = -32602;
     /// the message is not a valid JSON-RPC request
     pub const INVALID_REQUEST: i64 = -32600;
-    /// no resource is served at that uri
+    /// no resource is served at that uri, in a revision that opened with
+    /// `initialize`
     ///
     /// MCP's own code rather than a generic one, so that a host can tell a uri
-    /// it should stop asking for from a request it got wrong
+    /// it should stop asking for from a request it got wrong. 2026-07-28 moved
+    /// it to [`INVALID_PARAMS`], and forbids sending this
     pub const RESOURCE_NOT_FOUND: i64 = -32002;
 }
 
@@ -236,11 +238,22 @@ impl<W: Write> Writer<W> {
         code: i64,
         message: &str,
     ) -> Result<(), Error> {
-        self.send(&serde_json::json!({
-            "jsonrpc": JSONRPC,
-            "id": id,
-            "error": { "code": code, "message": message },
-        }))
+        self.failure_carrying(id, code, message, None)
+    }
+
+    /// refuse a request with a code whose definition says what it carries
+    pub fn failure_carrying(
+        &mut self,
+        id: &serde_json::Value,
+        code: i64,
+        message: &str,
+        data: Option<serde_json::Value>,
+    ) -> Result<(), Error> {
+        let mut error = serde_json::json!({ "code": code, "message": message });
+        if let Some(data) = data {
+            error["data"] = data;
+        }
+        self.send(&serde_json::json!({ "jsonrpc": JSONRPC, "id": id, "error": error }))
     }
 
     fn send(&mut self, message: &serde_json::Value) -> Result<(), Error> {

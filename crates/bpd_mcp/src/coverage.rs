@@ -208,12 +208,13 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         // MCP has no push, so a second session has to be **learnable**: the
         // `sessions` tool is how an agent finds out one exists, and the
         // `session` argument is how it says which one a call is for. it is
-        // optional everywhere, because naming none still means the only session
-        // there is
+        // required everywhere: 2026-07-28 keeps no state a request does not
+        // name, and a stop number is unique in one session and no further
         Facet::Session => Reach::Direct(
-            "sessions, which lists them, and the optional `session` argument of \
-             every tool that is about one. a tool that is about a stop needs \
-             neither: the stop carries the session it was reported from",
+            "sessions, which lists them, and the `session` handle every tool \
+             that is about a program requires. a stop carries the handle of \
+             the session it was reported from, and a `session` that disagrees \
+             with it is refused",
         ),
 
         // an MCP answer is JSON, so both locations go on the frame as

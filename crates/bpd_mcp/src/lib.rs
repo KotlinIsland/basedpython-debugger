@@ -45,16 +45,20 @@ pub mod coverage;
 pub mod prompts;
 pub mod render;
 pub mod resources;
+pub mod revision;
 pub mod server;
 pub mod session;
+pub mod skills;
 pub mod tools;
 pub mod wire;
 
 pub use coverage::{carriage_of, reach_of, reach_of_facet, surface};
 pub use prompts::{Prompt, prompts};
 pub use resources::{Resource, resources};
-pub use server::{PROTOCOL_VERSION, serve};
+pub use revision::{LEGACY_VERSION, PROTOCOL_VERSION};
+pub use server::serve;
 pub use session::{
     Configuration, Failed, Launcher, ProgramOutput, Session, Started, Stream, describe,
 };
+pub use skills::{Skill, skills};
 pub use tools::{Tool, tools};

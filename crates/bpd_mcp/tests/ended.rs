@@ -133,17 +133,25 @@ impl Launcher for Fake {
 #[test]
 fn a_session_whose_exit_bpd_cannot_read_is_never_rendered_as_an_exit_code() {
     let mut client = Client::start();
+    // in a handshake revision, which most clients in use still speak. the
+    // conversation in `coverage.rs` is the same server in 2026-07-28
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     client.notify("notifications/initialized");
-    client.call(
+    let launched = client.call(
         "launch",
         &serde_json::json!({ "program": "/tmp/fake.py", "python": "python3" }),
     );
+    // the handle an agent names the session by is the one the answer carries
+    let handle = launched["session"].clone();
+    assert_eq!(handle, session().handle(), "launch answered {launched}");
 
-    let ended = client.call("continue_", &serde_json::json!({ "deadline_ms": 1000 }));
+    let ended = client.call(
+        "continue_",
+        &serde_json::json!({ "session": handle, "deadline_ms": 1000 }),
+    );
     assert_eq!(
         ended["outcome"], "ended",
         "a program whose exit bpd cannot read is its own outcome, and got {ended}"
@@ -161,7 +169,7 @@ fn a_session_whose_exit_bpd_cannot_read_is_never_rendered_as_an_exit_code() {
 
     // and the refusal afterwards is the one that says the program is over, not
     // the one that invites holding a thread
-    let refused = client.failure("stack", &serde_json::json!({}));
+    let refused = client.failure("stack", &serde_json::json!({ "session": handle }));
     assert!(
         refused.contains("the program is over"),
         "the refusal has to say the program ended, and said {refused}"

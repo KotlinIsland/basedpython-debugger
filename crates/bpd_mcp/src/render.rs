@@ -27,7 +27,7 @@ pub fn sessions(joined: &[bpd_core::Joined]) -> Vec<serde_json::Value> {
         .iter()
         .map(|session| {
             let mut rendered = serde_json::json!({
-                "session": session.session.get(),
+                "session": session.session.handle(),
                 // whether bpd started this process. `false` is a debugged fork,
                 // and it is not a detail: bpd is not its parent, so it cannot be
                 // terminated and its exit code is not bpd's to read
@@ -60,7 +60,7 @@ pub fn stop(stopped: &Stop) -> serde_json::Value {
         // which debugged process this stop is of. two agents both count their
         // stops from one, so the number alone does not name a stop once a
         // program has forked into a debugged child
-        "session": stopped.session.get(),
+        "session": stopped.session.handle(),
         "stop": stopped.stop,
         "thread": stopped.thread,
         "reason": stopped.reason,

@@ -58,12 +58,14 @@ const STOP: &str = "which stop this is about. a stop holds one thread and the \
     lists them";
 
 /// what a tool that is about one session says about naming it
-const SESSION: &str = "which session this is about. a debuggee holds one \
-    ordinarily, and a **debugged fork** is a second — `sessions` lists them. \
-    omit it when there is one; when there are several, a call that names none \
-    is refused and the refusal lists them. a call that is about a stop needs \
-    none either way: the stop carries the session it was reported from, and a \
-    `session` that disagrees with it is refused rather than believed";
+const SESSION: &str = "the handle of the session this is about, exactly as \
+    `launch`, `attach` or `sessions` gave it — every stop carries the one it is \
+    of. required, because a stop number is unique in one session and no \
+    further: a debugged fork is a second session counting its stops from one \
+    too, and so is the next program launched. a handle another bpd process \
+    gave out, or one of a session that has ended, is refused rather than \
+    resolved to whatever holds that number now, and a `session` that \
+    disagrees with the stop a call is about is refused rather than believed";
 
 /// what a tool that is about one frame says about naming it
 const FRAME: &str = "how far down that stop's stack, with 0 the frame the \
@@ -71,7 +73,17 @@ const FRAME: &str = "how far down that stop's stack, with 0 the frame the \
     that thread has run on, asking about it is refused rather than answered \
     about whatever is at that depth now";
 
+/// an object schema, requiring `session` wherever it is a property
+///
+/// a tool that is about a program names the session, always: it is the
+/// explicit handle MCP's 2026-07-28 revision has state carried by, and the
+/// thing a stop number is unique within. requiring it here rather than at each
+/// tool is what keeps one from being added that forgets
 fn object(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+    let mut required: Vec<&str> = required.to_vec();
+    if properties.get("session").is_some() && !required.contains(&"session") {
+        required.insert(0, "session");
+    }
     let mut schema = serde_json::json!({
         "type": "object",
         "required": required,
@@ -79,6 +91,15 @@ fn object(properties: serde_json::Value, required: &[&str]) -> serde_json::Value
     });
     schema["properties"] = properties;
     schema
+}
+
+/// a session handle, as a schema
+fn handle(description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[1-9][0-9]*$",
+        "description": description,
+    })
 }
 
 fn integer(description: &str) -> serde_json::Value {
@@ -120,7 +141,7 @@ pub(crate) fn detail() -> serde_json::Value {
 /// the arguments a tool about one frame's value shares
 fn frame_properties() -> serde_json::Value {
     serde_json::json!({
-        "session": integer(SESSION),
+        "session": handle(SESSION),
         "stop": integer(STOP),
         "frame": integer(FRAME),
         "detail": detail(),
@@ -315,7 +336,7 @@ fn step(name: &'static str, title: &'static str, what: &str) -> Tool {
         ),
         schema: object(
             serde_json::json!({
-                "session": integer(SESSION),
+                "session": handle(SESSION),
                 "stop": integer(STOP),
                 "deadline_ms": integer(DEADLINE),
                 "frames": integer(FRAMES),
@@ -369,8 +390,9 @@ pub fn tools() -> Vec<Tool> {
             description: "start a python program with bpd's agent attached and \
                 hold it **before its first statement**, which is where a \
                 breakpoint binds against a real interpreter rather than against \
-                a guess about one. returns the entry stop. set breakpoints \
-                after this and before `continue_`."
+                a guess about one. returns the entry stop, whose `session` is \
+                the handle every later call about this program names. set \
+                breakpoints after this and before `continue_`."
                 .to_string(),
             schema: object(
                 serde_json::json!({
@@ -412,7 +434,9 @@ pub fn tools() -> Vec<Tool> {
                 holds is refused, because that code ran before bpd attached. \
                 every refusal says what stood in the way — remote debugging \
                 switched off, a macos signature, linux's ptrace scope, an \
-                interpreter too old. `detach` gives the program back."
+                interpreter too old. the answer's `session` is the handle \
+                every later call about this program names. `detach` gives the \
+                program back."
                 .to_string(),
             schema: object(
                 serde_json::json!({
@@ -433,7 +457,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                 }),
                 &[],
             ),
@@ -459,7 +483,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "breakpoints": {
                         "type": "array",
                         "description": "the whole set. an empty array clears them all",
@@ -547,7 +571,7 @@ pub fn tools() -> Vec<Tool> {
                 // no `detail`: a place is a key and a dict, and nothing of a
                 // value is read to answer one
                 let mut properties = serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                 });
@@ -622,7 +646,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "breakpoints": {
                         "type": "array",
                         "description": "the whole set. an empty array clears them all",
@@ -674,7 +698,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "raised": { "type": "boolean", "description":
                         "stop where an exception is raised, caught or not" },
                     "uncaught": { "type": "boolean", "description":
@@ -728,7 +752,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "catchpoints": {
                         "type": "array",
                         "items": object(
@@ -820,7 +844,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "on": { "type": "boolean", "description":
                         "whether a child of this session's program opens a \
                          session of its own" },
@@ -841,8 +865,8 @@ pub fn tools() -> Vec<Tool> {
                 code to read: bpd is not its parent, so what it exited with is \
                 not bpd's to give, and both are refused by name rather than \
                 invented.\n\n\
-                every other tool takes the `session` of one of these. a call \
-                that is about a stop needs none."
+                every tool but `launch`, `attach` and this one requires the \
+                `session` of one of these, as the handle given here."
                 .to_string(),
             schema: object(serde_json::json!({}), &[]),
         },
@@ -860,7 +884,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "deadline_ms": integer(DEADLINE),
                     "frames": integer(FRAMES),
                 }),
@@ -909,7 +933,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                 }),
@@ -934,7 +958,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "deadline_ms": integer(DEADLINE),
                     "frames": integer(FRAMES),
                 }),
@@ -959,7 +983,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "deadline_ms": integer(DEADLINE),
                     "frames": integer(FRAMES),
                 }),
@@ -977,7 +1001,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "threads": { "type": "array", "items": integer("a thread identity"),
                         "description": "the interpreter's thread identities to \
                                         let go, as reported on a stop. omit for \
@@ -997,7 +1021,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "top": integer("how many frames to report, from the one that \
                                     stopped. omit for all of them"),
@@ -1022,7 +1046,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                     "scope": { "type": "string", "enum": ["local", "cell", "free", "global"],
@@ -1066,7 +1090,7 @@ pub fn tools() -> Vec<Tool> {
                 // advertising an argument the tool does not take is an
                 // instruction an agent would follow and bpd would refuse
                 let mut properties = serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                 });
@@ -1114,7 +1138,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                     "detail": detail(),
@@ -1223,7 +1247,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                     "line": integer("the line of that frame's file to move to. it \
@@ -1320,7 +1344,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer(FRAME),
                     "again": {
@@ -1361,7 +1385,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "on": { "type": "boolean", "description":
                         "whether to record. starting clears any earlier trail, \
                          because one spanning two recordings has a gap in it \
@@ -1394,7 +1418,7 @@ pub fn tools() -> Vec<Tool> {
                 there are no values here. see `record`."
                 .to_string(),
             schema: object(
-                serde_json::json!({ "session": integer(SESSION) }),
+                serde_json::json!({ "session": handle(SESSION) }),
                 &[],
             ),
         },
@@ -1424,7 +1448,7 @@ pub fn tools() -> Vec<Tool> {
                 rather than answered with an empty ring."
                 .to_string(),
             schema: object(
-                serde_json::json!({ "session": integer(SESSION) }),
+                serde_json::json!({ "session": handle(SESSION) }),
                 &[],
             ),
         },
@@ -1445,7 +1469,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "on": { "type": "boolean", "description":
                         "whether to stop and step only in the program's own code. \
                          what comes back is what the agent says is set" },
@@ -1477,7 +1501,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "on": { "type": "boolean", "description":
                         "whether to forward records. what comes back is what the \
                          agent says is set" },
@@ -1504,7 +1528,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frame": integer("which frame of the stack to evaluate in, \
                                       counting from 0 at the top"),
@@ -1550,7 +1574,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "file": {
                         "type": "string",
                         "description": "the file whose code to replace, on the \
@@ -1683,7 +1707,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "settle_ms": integer("how far apart to take the two samples. \
                                           defaults to 50ms, which is long enough \
                                           that a thread going round an ordinary \
@@ -1707,7 +1731,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "settle_ms": integer("how long to wait for the other threads \
                                           to arrive. defaults to 50ms"),
@@ -1742,7 +1766,7 @@ pub fn tools() -> Vec<Tool> {
             schema: {
                 let mut schema = object(
                     serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                         "stop": integer(STOP),
                         "steps": {
                             "type": "array",
@@ -1783,7 +1807,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "stop": integer(STOP),
                     "frames": integer(
                         "how many frames to describe, from the one that stopped. \
@@ -1847,7 +1871,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "before": { "type": "string", "description":
                         "the snapshot id to compare from, as `state` gave it out" },
                     "after": { "type": "string", "description":
@@ -1872,7 +1896,7 @@ pub fn tools() -> Vec<Tool> {
                 .to_string(),
             schema: object(
                 serde_json::json!({
-                    "session": integer(SESSION),
+                    "session": handle(SESSION),
                     "graceful": { "type": "boolean",
                         "description": "ask the program to end the way it can \
                                         handle rather than killing it. refused on \
@@ -1963,6 +1987,26 @@ mod tests {
                 tool.schema["additionalProperties"],
                 serde_json::Value::Bool(false),
                 "`{}` accepts arguments it does not name",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_tool_but_the_ones_that_make_or_list_a_session_requires_one() {
+        // a tool that is about a program and could be called without naming
+        // which would be answered from whatever this server holds — the state
+        // carried by process identity that 2026-07-28 forbids, and the stop
+        // number alone that a second session or a relaunch makes ambiguous
+        for tool in tools() {
+            let required = tool.schema["required"]
+                .as_array()
+                .expect("a schema names what it requires");
+            let names_one = required.contains(&serde_json::json!("session"));
+            let makes_or_lists = ["launch", "attach", "sessions"].contains(&tool.name);
+            assert_eq!(
+                names_one, !makes_or_lists,
+                "`{}` requires a session: {names_one}",
                 tool.name
             );
         }

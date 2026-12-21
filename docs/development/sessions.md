@@ -92,8 +92,10 @@ is about:
     *is* that session — a request of its that names none means it, rather than
     "whichever there is". `Reach::OnItsOwn`
 - an **MCP** tool takes one as an argument, because MCP has no push. `sessions`
-    lists them, and every tool that is about one takes an optional `session`.
-    naming none still means the only session there is. `Reach::Direct`
+    lists them, and every tool that is about a program **requires** its
+    `session` — MCP's 2026-07-28 revision keeps no state a request does not
+    name, and a stop number is unique in one session and no further.
+    `Reach::Direct`
 
 that is a **push** and a **pull** for the same capability, and it is the shape
 the two protocols have rather than a difference in what an agent and a person
@@ -101,6 +103,21 @@ can do. `crates/bpd_dap/tests/coverage.rs` and
 `crates/bpd_mcp/tests/coverage.rs` each drive their adapter through a whole
 conversation and assert that a request really was addressed to the session its
 stop came from, and that nothing was ever addressed anywhere else
+
+### what a client is given to name one by
+
+a `SessionId` is a number, unique in the process that minted it. a client that
+outlives that process — one that restarts a server that died, or an editor
+fronting several — would hold two firsts, so what it is given is a **handle**:
+`SessionId::handle`, the number after this process's random instance, like
+`3f9a0c12-1`. `SessionId::from_handle` reads one back and refuses, by name, a
+handle another process minted; whether the session it names is still open is
+`only_session`'s to say. a `SessionId`'s `Display` is its handle, so every
+refusal that names a session names it in the form a client passes back
+
+the instance is drawn once per process from the operating system's randomness,
+not taken from the pid, which an operating system hands out again. it is not a
+secret and grants nothing — the listener's token is what admits a connection
 
 ### a stop says which session it is of
 

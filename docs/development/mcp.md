@@ -29,17 +29,62 @@ any other:
 there are no flags. everything a session needs arrives in the `launch` tool
 call, and a flag here would be a second place to configure the same thing
 
-the protocol revision is `2025-06-18`. a client that asks for `2025-03-26` or
-`2024-11-05` is answered in its own, because nothing this server speaks differs
-between them; anything else is answered with `2025-06-18`, which is the client's
-cue to decide whether it can go on. a JSON-RPC **batch** is refused with the
-reason — MCP removed batching in the revision above
-
 `tools`, `resources` and `prompts` are declared, and each of the three is
 declared because it is implemented. what is *load bearing* is only in the tools
 and the errors, because those are the only surfaces an agent is certain to see —
 [what a resource may say](#resources-carry-the-model-a-schema-cannot-hold) is
 the rule that keeps it that way
+
+## two eras of the protocol, both spoken
+
+the revision bpd implements is **`2026-07-28`**, and it is a different shape
+from the ones before it: there is no handshake. every request names its
+revision and declares the client's capabilities in `_meta`, under
+`io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities`, and is accepted or refused on its
+own. most clients in use have not moved, so bpd also speaks `2025-06-18`,
+`2025-03-26` and `2024-11-05`, the revisions that open with an `initialize` —
+each answered in its own, because nothing this server says differs between
+them. an `initialize` asking for anything else is answered with `2025-06-18`,
+which is the client's cue to decide whether it can go on
+
+the era is read off **each request** rather than remembered from an earlier
+one, which 2026-07-28 forbids a server to rely on. the two tell themselves
+apart without it: a request in the new one names its revision, and one in an
+old one never does. `crates/bpd_mcp/src/revision.rs` is the whole of it
+
+| what                            | 2026-07-28                                                                      | the handshake revisions                          |
+| ------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------ |
+| opening                         | none. `server/discover` answers what an `initialize` would, for every revision  | `initialize`, then `notifications/initialized`   |
+| what each request carries       | `_meta` with the revision and the capabilities, refused `-32602` by key without | nothing                                          |
+| a revision bpd does not speak   | `-32022`, with `data.supported` and `data.requested`                            | answered with `2025-06-18`                       |
+| every result                    | `resultType: "complete"`, and the server's identity in `_meta`                  | as it was                                        |
+| lists, pages, `server/discover` | `ttlMs` and `cacheScope`                                                        | as it was                                        |
+| a uri nothing is served at      | `-32602`, which the revision moved it to                                        | MCP's own `-32002`                               |
+| `ping`                          | gone, refused `-32601` naming the revision it is in                             | answered                                         |
+| the skills extension            | declared, with `skills/list` and `skills/get`                                   | absent — those capabilities have no field for it |
+
+`server/discover` is the probe a client of both eras sends first on stdio, so
+its answer is what tells such a client this server is modern: every revision
+bpd speaks under `supportedVersions`, newest first, with the handshake ones in
+it because a client reading the list can reach them with an `initialize`.
+`clientInfo` and `logLevel` are checked for shape and then not acted on, and
+that is the revision's own rule rather than an argument ignored: a client's
+identity is self reported and must not change what a server does, and this
+server emits no log messages at any level. the capabilities are checked and not
+consulted for a kind of the same reason — this server makes no request of a
+client, so it relies on no capability of one
+
+every list and every page is compiled into the binary, the same for everyone,
+so each is `cacheScope: "public"` with an hour of `ttlMs`: it cannot change
+while the process lives, and an hour bounds how long a client keeps it after a
+rebuilt bpd offers something else. a tool call and a filled in prompt are not
+among the results the revision makes cacheable, and carry neither. bpd never
+pages a list, so a `cursor` is one it did not mint and is refused rather than
+answered with the first page again
+
+a JSON-RPC **batch** is refused with the reason, in either era — MCP removed
+batching in `2025-06-18`
 
 ## every control tool returns the stop it produced
 
@@ -148,7 +193,7 @@ those ids, rather than handing back both. what an id claims, what a diff refuses
 to claim, and why source is only ever shown when it can be proved is
 [the state query](queries.md)
 
-### there are no handles
+### the one handle is the session's
 
 DAP hands a client an opaque `variablesReference` that looks the same before and
 after a resume, so a stale one gets answered. there is nothing like it here: a
@@ -156,6 +201,10 @@ tool names a **stop number** and a **frame depth**, both of which are in the
 answer that produced them, and `bpd_core::FrameId` carries the stop it belongs
 to — so a frame from a stop that has ended is refused by name rather than
 resolved against whatever is at that depth now
+
+the one handle is the **session's**, and it is the thing those numbers are
+unique within — see
+[every tool about a program names its session](#every-tool-about-a-program-names-its-session)
 
 a snapshot id is the one thing here that outlives a stop, and it is not a handle
 either: it names a reading that has already been taken rather than a promise to
@@ -167,20 +216,44 @@ held. when several are, it is refused and the refusal lists them. that rule is
 `bpd_core::only_stop`, in the core, because every front end has to apply it and
 two of them applying their own would make the same call mean two things
 
-### no tool takes a session, and every request names one
+### every tool about a program names its session
 
-a stop number is unique in the process that minted it and no further, so a
-`bpd_core::Request` may name the **session** it is for. no tool here takes one
-as an argument, because this server holds one session — an argument for it would
-be an agent naming the only thing there is, and the tool that would make it
-meaningful is one that lists them, which arrives with the second session
+every tool but `launch`, `attach` and `sessions` **requires** `session`: the
+handle the `launch` or `attach` answer carried, and that every stop carries
+too. it looks like `3f9a0c12-1` — the engine's `bpd_core::SessionId`, after this
+process's own random **instance** — and it is passed back exactly as it was
+given
 
-what the server does instead is address every request it makes: one that is
-about a stop goes to the session that stop was reported from, which the `Stop`
-carries, and one that is about the program names none and is answered by the
-only session open. with two open, a request naming none is **refused** rather
-than answered from whichever came first — `bpd_core::only_session`, which is
-`only_stop`'s rule one level up. see [sessions](sessions.md)
+it is required, not defaulted to the only session open, for two reasons that
+are one reason:
+
+- **2026-07-28 keeps no state a request does not name.** state that lasts
+    across calls is carried by a handle the server minted and the client passes
+    as an ordinary argument, and a stdio process is explicitly not a session. a
+    call answered from "whatever this server holds" is the continuity the
+    revision removed
+- **a stop number is unique in one session and no further.** a debugged fork
+    is a second session that counts its stops from one, and so is the next
+    program launched after a `terminate`. a call naming only `stop: 1` after a
+    relaunch would have been answered about the new program's stop 1 — the
+    stale `variablesReference` again, one level up. `(session, stop)` is the
+    identity, and the call now says both
+
+and the instance is there because a client keeps handles across more than one
+process. 2026-07-28 has a client restart a stdio server that died and retry what
+was in flight, and the restarted server mints a first session again; an editor
+fronting several debuggers holds a first session from each. so a handle is
+refused when another process minted it, by name, and one of a session that has
+ended is refused as an id nothing holds — neither is resolved to whatever has
+that number now. `SessionId::handle` and `SessionId::from_handle` are the whole
+rule, in the core, because the DAP adapter is the other front end that will have
+to spell one
+
+what the server does with the handle is address the request: one that is about a
+stop goes to the session that stop was reported from, which the `Stop`
+carries, and a `session` that disagrees with it is **refused** rather than
+believed. the handshake revisions take the same argument, because the reason
+for it is the stop numbers and not the revision. see [sessions](sessions.md)
 
 ### a breakpoint id is its position in the set
 
@@ -378,9 +451,10 @@ a call takes, but what its answer **claims**, and where the claim stops
 | `bpd://model/values` | why the four scopes are never merged; why an `int` arrives as text; what every bound that bit is called where it bit; why source is proved in the debuggee rather than read from disk; what a diff refuses to call unchanged             |
 
 two, and no more, because a third would be padding. a uri nobody serves is a
-JSON-RPC error under MCP's own `-32002` rather than a page saying so — a page of
+JSON-RPC error rather than a page saying so — `-32602` in 2026-07-28, which moved
+it there, and MCP's own `-32002` in the revisions before — because a page of
 prose in place of the page that was asked for is a thing an agent could read as
-true
+true. the skill is a resource too, at `skill://bpd/SKILL.md`, in every revision
 
 ## prompts are canonical investigations
 
@@ -401,22 +475,47 @@ each carries the whole investigation with its arguments substituted. a required
 argument that was not given is refused naming it, because an investigation with
 a hole in it is a workflow that says to set a breakpoint and does not say where
 
-## a skill directory, for clients that have one
+## the skill, on disk and over MCP
 
-`skills/bpd/SKILL.md` is in the repository. a skill is a **client** feature and
-no part of MCP — a client that has them reads it, and one that does not is not
-missing anything load bearing, for the same reason a resource is not load
-bearing
+`skills/bpd/SKILL.md` is in the repository, and it reaches a client two ways
 
-it is at the top level rather than under `.claude/`, because `.claude/` is not
-committed. a client that reads skills from a project directory wants it copied
-or symlinked into place — for claude code that is `.claude/skills/bpd/` in a
-project, or `~/.claude/skills/bpd/` for every project
+**over MCP's skills extension**, `io.modelcontextprotocol/skills`, for a host
+that speaks it. the extension is defined on 2026-07-28 — the only capabilities
+with an `extensions` field — so it is declared in `server/discover` and not in
+an `initialize`, with `resources` beside it as the extension requires and
+without `directoryRead`, because the skill is one file and its manifest already
+lists every file it has:
 
-what it carries that the tools do not: when a debugger is the right tool at all,
-how the server is configured, the order of a session, and the handful of things
-an agent gets wrong. `crates/bpd/tests/skill.rs` checks it against the tool
-table, the resource uris and the prompt names, because nothing else parses it
+- `skills/list` answers the one skill, and `skills/get` answers it by the uri of
+    its SKILL.md. a uri that is not one is `-32602`, the same as a
+    `resources/read` of nothing
+- the skill is at `skill://bpd/SKILL.md`. the path's last segment is the
+    frontmatter's `name`, so the uri is **built from** the name rather than
+    written beside it
+- its manifest lists the file with its `sha256:` digest and its size in bytes,
+    and the frontmatter field by field — which a host compares with the file it
+    reads and refuses the skill on any difference
+- the file itself is read with `resources/read`, which does not activate it
+
+the bytes served are the bytes on disk: `crates/bpd_mcp/src/skills.rs` compiles
+the file in, so there is no second copy that could come to say something else.
+the frontmatter is read in the one shape of YAML whose value is the text as
+written — `key: value` on a line, a plain scalar with nothing YAML would read as
+syntax — and anything else is refused by line, rather than read approximately
+into a manifest a host would reject
+
+**off disk**, for a client that reads skills from a directory, which is most of
+them: client support for the extension is still close to none. it is at the top
+level rather than under `.claude/`, because `.claude/` is not committed. a client
+that reads skills from a project directory wants it copied or symlinked into
+place — for claude code that is `.claude/skills/bpd/` in a project, or
+`~/.claude/skills/bpd/` for every project
+
+either way it is **not load bearing**, for the reason a resource is not. what it
+carries that the tools do not: when a debugger is the right tool at all, how the
+server is configured, the order of a session, and the handful of things an agent
+gets wrong. `crates/bpd/tests/skill.rs` checks it against the tool table, the
+resource uris and the prompt names, and that the copy served is the file on disk
 
 ## nothing a resource, a prompt or the skill names has gone away
 
@@ -424,13 +523,16 @@ prose loses to renames. a page that names `run_to` after `run_to` stopped being
 a tool reads exactly as well as one that is true, and an agent will act on it —
 which is worse than having no page
 
-so every tool a resource or a prompt names is **declared beside it**, and
-`crates/bpd_mcp/tests/teaching.rs` checks the declaration in both directions: a
+so every tool a resource, a prompt or the served skill names is **declared
+beside it**, and `crates/bpd_mcp/tests/teaching.rs` checks the declaration in
+both directions: a
 declared name has to be a tool this server offers, and a tool named in the text
 has to be declared. every argument a prompt declares has to really reach its
 text, and filling one in with everything given has to leave no placeholder
 behind — a parameter accepted and ignored is the placeholder ban applied to a
-workflow
+workflow. the served skill's manifest is checked against its own bytes as well:
+the frontmatter read again from the text, the size, the form of the digest, and
+the uri's last segment against the name
 
 what none of that catches is a name that never existed anywhere, which is a typo
 rather than a drift. the same limit is written beside the parity test's hand kept
@@ -532,15 +634,16 @@ writes nothing else — so a second session, which appears while the program is
     is holding, and how it ended. one bpd did not start — a debugged fork — has
     no exit code to read and cannot be terminated, and both are refused by name
     rather than invented
-- every tool that is about a session takes an optional **`session`**. naming
-    none still means the only one there is, and with several open a call that
-    names none is refused with the list — `bpd_core::only_session`, which is
-    `only_stop`'s rule one level up
-- a tool that is about a **stop** needs neither. the stop carries the session it
-    was reported from, and that is unforgeable: the engine names a stop on the
-    connection it arrived on. a `session` argument that disagrees with it is
-    **refused** rather than believed, because a caller that believes something
-    false about which program it is looking at would have half of it confirmed
+- every tool that is about a program requires its **`session`** handle — see
+    [every tool about a program names its session](#every-tool-about-a-program-names-its-session).
+    one nothing open holds is refused with the list — `bpd_core::only_session`,
+    which is `only_stop`'s rule one level up
+- a tool that is about a **stop** is addressed by the stop as well. the stop
+    carries the session it was reported from, and that is unforgeable: the
+    engine names a stop on the connection it arrived on. a `session` argument
+    that disagrees with it is **refused** rather than believed, because a caller
+    that believes something false about which program it is looking at would
+    have half of it confirmed
 
 so an agent is never left to infer a session from a stop number. every rendered
 stop carries `session`, which matters the moment there are two: both agents
@@ -555,6 +658,23 @@ what produces one is `debug_children` — off by default, and see
 [child processes](subprocesses.md)
 
 ## what is not built
+
+- **joining a session another front end opened.** the handle is shaped for it —
+    an editor's MCP server letting an agent reach the session its DAP client
+    opened would name that session with exactly this handle, minted by the bpd
+    process that holds it, and route on its instance — but no front end hands
+    one out for a DAP session, and nothing accepts an MCP call for one
+- **2026-07-28's `subscriptions/listen`**, and with it any `listChanged`: every
+    list here is fixed for the life of the process, so there is nothing to
+    notify of
+- **cancelling a call that is running.** the server answers one request at a
+    time, so a `notifications/cancelled` is read after the call it names has
+    been answered, and there is nothing left to stop. every control tool's
+    deadline is what bounds a call instead
+- **`resources/templates/list`**, in either era. bpd serves no template, and a
+    client asking is answered that the method is not implemented
+- **the `2025-11-25` handshake revision.** an `initialize` naming it is answered
+    with `2025-06-18`, which a client of it can speak
 
 - **`run_to` as a *tool***, which is the shape it cannot take. it is either a
     composition the adapter performs — arming a breakpoint of its own and taking

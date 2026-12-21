@@ -1,4 +1,4 @@
-//! nothing a resource or a prompt names has gone away
+//! nothing a resource, a prompt or the served skill names has gone away
 //!
 //! this is the seam prose always loses at. a page that names `run_to` after
 //! `run_to` stopped being a tool reads exactly as well as one that is true, and
@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 
 use bpd_mcp::prompts::prompts;
 use bpd_mcp::resources::resources;
+use bpd_mcp::skills::{read, skills};
 use bpd_mcp::tools::tools;
 
 /// the tools this server offers
@@ -200,5 +201,91 @@ fn an_investigation_is_filled_in_completely_or_refused() {
                 argument.name
             );
         }
+    }
+}
+
+#[test]
+fn every_tool_the_served_skill_names_is_still_a_tool() {
+    let all = skills();
+    assert!(
+        !all.is_empty(),
+        "the skills extension is declared for these"
+    );
+    for skill in &all {
+        mentions_hold(
+            &format!("the skill `{}`", skill.uri()),
+            skill.text,
+            skill.mentions,
+        );
+    }
+}
+
+#[test]
+fn the_served_manifest_says_what_its_file_says() {
+    // a host compares the manifest with the file it reads and refuses the skill
+    // on any difference, so a manifest that drifted from its file is a skill
+    // no host will load — and one that drifted from its uri is one it cannot
+    // name. every field is checked against the bytes, rather than against
+    // another description of them
+    let resource_uris: BTreeSet<String> = resources()
+        .iter()
+        .map(|resource| resource.uri.to_string())
+        .collect();
+    for skill in skills() {
+        let entry = skill.entry();
+        let reread = read(skill.text).expect("a served skill's frontmatter is readable");
+        assert_eq!(
+            reread.frontmatter, skill.frontmatter,
+            "the frontmatter served is not what the file says"
+        );
+        for (key, value) in &skill.frontmatter {
+            assert_eq!(entry["frontmatter"][key], value.as_str(), "{entry}");
+        }
+        assert_eq!(
+            entry["frontmatter"].as_object().map(serde_json::Map::len),
+            Some(skill.frontmatter.len()),
+            "the manifest carries a field the file has not: {entry}"
+        );
+
+        let uri = skill.uri();
+        let path = uri
+            .strip_prefix("skill://")
+            .and_then(|rest| rest.strip_suffix("/SKILL.md"))
+            .expect("a skill's uri is skill://<path>/SKILL.md");
+        assert_eq!(
+            path.rsplit('/').next(),
+            Some(skill.name()),
+            "the last segment of a skill's path is its name"
+        );
+        assert!(
+            !resource_uris.contains(&uri),
+            "`{uri}` is served twice, as a page and as a skill"
+        );
+
+        let files = entry["resources"]
+            .as_array()
+            .expect("a manifest lists its files");
+        assert_eq!(
+            files.len(),
+            1,
+            "the skill directory holds SKILL.md alone, and the manifest lists {entry}"
+        );
+        assert_eq!(files[0]["uri"], uri.as_str());
+        assert_eq!(files[0]["size"], skill.text.len());
+        let digest = files[0]["digest"].as_str().expect("a file has a digest");
+        let hex = digest
+            .strip_prefix("sha256:")
+            .expect("a digest is `sha256:` and the hex");
+        assert!(
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "a digest is 64 lowercase hex digits, and this is {digest}"
+        );
+        assert!(
+            skill.text.len() <= 16 << 20,
+            "a host need not load a skill over 16 MiB"
+        );
     }
 }

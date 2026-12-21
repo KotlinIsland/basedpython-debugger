@@ -62,7 +62,7 @@ fn a_breakpoint_is_hit_a_local_is_written_and_five_steps_cost_five_calls() {
 
     let ready = client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     assert_eq!(ready["result"]["serverInfo"]["name"], "bpd");
     assert!(
@@ -192,6 +192,254 @@ while going:
 print("finished", flush=True)
 sys.exit(0)
 "#;
+
+/// a client of the revisions that open with `initialize` is answered in its own
+///
+/// most clients in use have not moved to 2026-07-28, and the debugging they do is
+/// the rest of this file. this is what is different about the wrapping
+#[test]
+fn a_handshake_client_is_answered_in_its_own_revision() {
+    let mut client = Client::start();
+    let ready = client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
+    );
+    assert_eq!(ready["result"]["protocolVersion"], bpd_mcp::LEGACY_VERSION);
+    // a handshake revision is answered in its own: none of 2026-07-28's
+    // wrapping, and no extension its capabilities have no field for
+    assert!(
+        ready["result"]["capabilities"].get("extensions").is_none(),
+        "{ready}"
+    );
+    let listed = client.ask("resources/list", &serde_json::json!({}));
+    assert!(listed["result"].get("resultType").is_none(), "{listed}");
+    assert!(
+        listed["result"]["resources"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|one| one["uri"] == "skill://bpd/SKILL.md")),
+        "the skill is a resource in every revision: {listed}"
+    );
+    let skills = client.ask("skills/list", &serde_json::json!({}));
+    assert_eq!(
+        skills["error"]["code"], -32602,
+        "the extension is 2026-07-28's, and a request for it that names no \
+         revision is missing what that revision requires: {skills}"
+    );
+    let ping = client.ask("ping", &serde_json::json!({}));
+    assert_eq!(ping["result"], serde_json::json!({}), "{ping}");
+    let missing = client.ask(
+        "resources/read",
+        &serde_json::json!({ "uri": "bpd://model/nothing" }),
+    );
+    assert_eq!(
+        missing["error"]["code"], -32002,
+        "a handshake client expects MCP's own code for a uri nothing is at: {missing}"
+    );
+    client.finish();
+}
+
+/// the stdio exchange of a 2026-07-28 client, start to finish, against a real
+/// interpreter: the probe a client of both eras sends first, the skill read
+/// over the extension, a program debugged with no handshake, and the handles
+/// that name its session refused once they name nothing here
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "it is one conversation, and what it proves is the order of it"
+)]
+fn a_2026_07_28_client_reads_the_skill_and_debugs_with_no_handshake() {
+    use sha2::Digest as _;
+
+    let fixture = Fixture::new("stateless", PROGRAM);
+    let mut client = Client::start_stateless();
+
+    // the probe: on stdio a client that speaks both eras sends this before
+    // anything else, and an answer to it is what says the server is modern
+    let discovered = client.ask("server/discover", &serde_json::json!({}));
+    let found = &discovered["result"];
+    assert_eq!(found["resultType"], "complete", "{discovered}");
+    assert_eq!(
+        found["supportedVersions"],
+        serde_json::json!(["2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05"]),
+    );
+    assert_eq!(
+        found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "bpd"
+    );
+    assert_eq!(found["cacheScope"], "public");
+    assert!(found["ttlMs"].is_u64(), "{discovered}");
+    assert!(
+        found["capabilities"]["extensions"]["io.modelcontextprotocol/skills"].is_object()
+            && found["capabilities"]["resources"].is_object(),
+        "the skills extension is declared, beside the resources it is served as: {discovered}"
+    );
+
+    // the skill, as the extension serves it, is the file on disk byte for byte
+    let on_disk = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/bpd/SKILL.md"),
+    )
+    .expect("the shipped skill is in the checkout");
+    let digest = sha2::Sha256::digest(&on_disk)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
+            hex
+        });
+
+    let listed = client.ask("skills/list", &serde_json::json!({}));
+    let skills = listed["result"]["skills"]
+        .as_array()
+        .unwrap_or_else(|| panic!("skills/list answered {listed}"));
+    assert_eq!(skills.len(), 1, "{listed}");
+    let skill = &skills[0];
+    assert_eq!(skill["uri"], "skill://bpd/SKILL.md");
+    assert_eq!(skill["frontmatter"]["name"], "bpd");
+    assert_eq!(
+        skill["resources"],
+        serde_json::json!([{
+            "uri": "skill://bpd/SKILL.md",
+            "digest": format!("sha256:{digest}"),
+            "size": on_disk.len(),
+        }]),
+    );
+    assert_eq!(listed["result"]["ttlMs"], found["ttlMs"]);
+
+    let got = client.ask(
+        "skills/get",
+        &serde_json::json!({ "uri": "skill://bpd/SKILL.md" }),
+    );
+    assert_eq!(&got["result"]["skill"], skill, "{got}");
+    let read = client.ask(
+        "resources/read",
+        &serde_json::json!({ "uri": "skill://bpd/SKILL.md" }),
+    );
+    assert_eq!(
+        read["result"]["contents"][0]["text"]
+            .as_str()
+            .map(str::as_bytes),
+        Some(on_disk.as_slice()),
+        "resources/read is how a host reads a skill's files: {read}"
+    );
+    assert_eq!(read["result"]["resultType"], "complete");
+
+    let nowhere = client.ask(
+        "skills/get",
+        &serde_json::json!({ "uri": "skill://bpd/OTHER.md" }),
+    );
+    assert_eq!(nowhere["error"]["code"], -32602, "{nowhere}");
+    let missing = client.ask(
+        "resources/read",
+        &serde_json::json!({ "uri": "bpd://model/nothing" }),
+    );
+    assert_eq!(
+        missing["error"]["code"], -32602,
+        "2026-07-28 moved resource-not-found to invalid params: {missing}"
+    );
+
+    // what the revision removed, and a revision it does not speak
+    let ping = client.ask("ping", &serde_json::json!({}));
+    assert_eq!(ping["error"]["code"], -32601, "{ping}");
+    let future = client.ask(
+        "tools/list",
+        &serde_json::json!({ "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }}),
+    );
+    assert_eq!(future["error"]["code"], -32022, "{future}");
+    assert_eq!(future["error"]["data"]["requested"], "2099-01-01");
+    assert_eq!(
+        future["error"]["data"]["supported"],
+        found["supportedVersions"]
+    );
+
+    // and the program, with no `initialize` ever sent
+    let launched = client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    assert_eq!(launched["outcome"], "stopped", "launch gave {launched}");
+    let handle = launched["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch names the session's handle: {launched}"))
+        .to_string();
+
+    let bare = client.ask(
+        "tools/call",
+        &serde_json::json!({ "name": "continue_", "arguments": { "deadline_ms": GENEROUS } }),
+    );
+    let text = Client::text_of("continue_", &bare);
+    assert_eq!(bare["result"]["isError"], true, "{bare}");
+    assert!(
+        text.contains("missing field `session`"),
+        "a call about a program that names none is refused rather than answered \
+         from whatever the server holds: {text}"
+    );
+    assert_eq!(bare["result"]["resultType"], "complete");
+
+    let line = line_of(PROGRAM, "doubled = total * 2");
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({ "breakpoints": [ { "file": fixture.path(), "line": line } ] }),
+    );
+    assert_eq!(set["breakpoints"][0]["bound"], true, "{set}");
+    let hit = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    assert_eq!(hit["outcome"], "stopped", "continue_ gave {hit}");
+    assert_eq!(
+        hit["session"],
+        handle.as_str(),
+        "a stop carries its handle: {hit}"
+    );
+    let read = client.call("variables", &serde_json::json!({ "scope": "local" }));
+    assert_eq!(entry(&read, "total")["value"]["content"]["text"], "2");
+
+    // a second bpd process, as a restarted server or another debugger in the
+    // same editor is. its handle has the same number and names nothing here
+    let mut other = Client::start_stateless();
+    let elsewhere = other.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    let foreign = elsewhere["session"]
+        .as_str()
+        .unwrap_or_else(|| panic!("launch names the session's handle: {elsewhere}"))
+        .to_string();
+    assert_ne!(foreign, handle, "two processes minted one handle");
+    assert_eq!(
+        foreign.rsplit_once('-').map(|(_, number)| number),
+        handle.rsplit_once('-').map(|(_, number)| number),
+        "both count their sessions from one, which is what the instance is for"
+    );
+    let refused = client.failure(
+        "variables",
+        &serde_json::json!({ "session": foreign, "scope": "local" }),
+    );
+    assert!(
+        refused.contains("another bpd process"),
+        "a handle from another process is refused rather than resolved to the \
+         session with its number: {refused}"
+    );
+    other.finish();
+
+    // and one of a session that has ended names nothing once another is open
+    client.call("terminate", &serde_json::json!({}));
+    let relaunched = client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    assert_ne!(relaunched["session"], handle.as_str(), "{relaunched}");
+    let stale = client.failure(
+        "stack",
+        &serde_json::json!({ "session": handle, "stop": 1 }),
+    );
+    assert!(
+        stale.contains("no session of this debugger is"),
+        "the old program's stop 1 is not the new program's: {stale}"
+    );
+
+    client.finish();
+}
 
 #[test]
 fn a_program_that_never_stops_answers_the_deadline_rather_than_hanging() {
@@ -905,7 +1153,7 @@ fn a_program_that_reads_its_stdin_gets_an_empty_one_rather_than_the_servers() {
 
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let launched = client.call(
         "launch",
@@ -991,7 +1239,7 @@ fn a_graceful_terminate_lets_the_program_handle_it_and_be_waited_for() {
     let mut client = Client::start();
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     client.call(
         "launch",
@@ -1033,7 +1281,7 @@ while True:
     let mut client = Client::start();
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     client.call(
         "launch",
@@ -1068,7 +1316,7 @@ fn a_sigterm_to_bpd_mcp_is_passed_on_to_its_program() {
     let mut client = Client::start();
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     client.call(
         "launch",
@@ -1142,7 +1390,7 @@ fn a_data_breakpoint_stop_is_the_answer_and_a_freed_place_rides_the_next_one() {
     let mut client = Client::start();
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     client.call(
         "launch",
@@ -1298,7 +1546,7 @@ fn an_attached_program_stops_in_code_it_loaded_before_and_is_given_back_running(
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
 
     for attach in 1..=2 {
@@ -1425,7 +1673,7 @@ fn a_detach_gives_the_program_back_with_none_of_its_catchpoints_or_data_breakpoi
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
 
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
@@ -1550,7 +1798,7 @@ fn code_already_running_in_every_thread_binds_and_an_edited_file_is_refused_by_n
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
     assert_eq!(attached["outcome"], "attached", "{attached}");
@@ -1653,11 +1901,27 @@ struct Client {
     reads: BufReader<ChildStdout>,
     seen: Vec<serde_json::Value>,
     seq: i64,
+    /// the handle the last `launch` or `attach` answered with, which every
+    /// call after it names the way an agent copies it
+    session: Option<serde_json::Value>,
+    /// whether every request names 2026-07-28 in its `_meta`, rather than
+    /// following an `initialize`
+    stateless: bool,
 }
+
+/// the tools that make or list a session, and so name none
+const NAMING_NONE: [&str; 3] = ["launch", "attach", "sessions"];
 
 impl Client {
     fn start() -> Self {
         Self::start_with(BPD.as_ref())
+    }
+
+    /// a client of 2026-07-28, which has no handshake
+    fn start_stateless() -> Self {
+        let mut client = Self::start();
+        client.stateless = true;
+        client
     }
 
     fn start_with(bpd: &std::path::Path) -> Self {
@@ -1682,6 +1946,8 @@ impl Client {
             reads,
             seen: Vec::new(),
             seq: 0,
+            session: None,
+            stateless: false,
         }
     }
 
@@ -1693,6 +1959,14 @@ impl Client {
     /// send a request and read its answer
     fn ask(&mut self, method: &str, params: &serde_json::Value) -> serde_json::Value {
         self.seq += 1;
+        let mut params = params.clone();
+        if self.stateless && params.get("_meta").is_none() {
+            params["_meta"] = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": bpd_mcp::PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "bpd tests", "version": "0" },
+            });
+        }
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": self.seq, "method": method, "params": params,
         })
@@ -1712,8 +1986,20 @@ impl Client {
         answered
     }
 
+    /// `arguments`, naming the session this client was last given
+    fn naming(&self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let mut arguments = arguments.clone();
+        if let (Some(handle), Some(given)) = (&self.session, arguments.as_object_mut())
+            && !NAMING_NONE.contains(&tool)
+        {
+            given.entry("session").or_insert_with(|| handle.clone());
+        }
+        arguments
+    }
+
     /// call one tool and require that it worked, returning the parsed content
     fn call(&mut self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let arguments = self.naming(tool, arguments);
         let answered = self.ask(
             "tools/call",
             &serde_json::json!({ "name": tool, "arguments": arguments }),
@@ -1723,12 +2009,17 @@ impl Client {
             answered["result"]["isError"], false,
             "`{tool}` failed: {text}"
         );
-        serde_json::from_str(&text)
-            .unwrap_or_else(|error| panic!("`{tool}` answered with {text}: {error}"))
+        let answer: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("`{tool}` answered with {text}: {error}"));
+        if ["launch", "attach"].contains(&tool) && answer["session"].is_string() {
+            self.session = Some(answer["session"].clone());
+        }
+        answer
     }
 
     /// call one tool and require that it reported a failure, returning the reason
     fn failure(&mut self, tool: &str, arguments: &serde_json::Value) -> String {
+        let arguments = self.naming(tool, arguments);
         let answered = self.ask(
             "tools/call",
             &serde_json::json!({ "name": tool, "arguments": arguments }),
@@ -1894,7 +2185,7 @@ fn a_module_reloaded_after_attach_runs_and_a_function_the_program_froze_binds() 
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
     assert_eq!(attached["outcome"], "attached", "{attached}");
@@ -1973,7 +2264,7 @@ fn attaching_runs_none_of_the_programs_own_code() {
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
     assert_eq!(attached["outcome"], "attached", "{attached}");
@@ -2044,7 +2335,7 @@ fn a_function_loaded_from_a_pyc_written_without_columns_binds_after_attach() {
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
     assert_eq!(attached["outcome"], "attached", "{attached}");
@@ -2098,7 +2389,7 @@ fn a_function_loaded_without_columns_from_a_file_edited_since_is_still_changed()
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
     assert_eq!(attached["outcome"], "attached", "{attached}");
@@ -2161,7 +2452,7 @@ fn a_template_django_parsed_before_attach_binds_and_stops() {
     let mut client = Client::start_with(&bpd);
     client.ask(
         "initialize",
-        &serde_json::json!({ "protocolVersion": bpd_mcp::PROTOCOL_VERSION }),
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
     );
     let attached = client.call("attach", &serde_json::json!({ "pid": target.pid() }));
     assert_eq!(attached["outcome"], "attached", "{attached}");
