@@ -39,8 +39,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bpd_core::{
-    Addressed, Blindspot, Exit, Forwarded, Joined, LogRecord, Missed, Recomposed, Reporting,
-    Request, Resolved, Response, Running, SessionId, Spawn, Stop, Unheld, Which,
+    Addressed, Blindspot, Exit, Forwarded, Joined, LogRecord, Missed, Recomposed, Refusal,
+    Reporting, Request, Resolved, Response, Running, SessionId, Spawn, Stop, Unheld, Which,
 };
 use bpd_dap::Elsewhere;
 use bpd_engine::{Asking, Debuggee, Driving};
@@ -62,12 +62,25 @@ const LOOK_UP: Duration = Duration::from_millis(50);
 /// since. the adapter looks every 25ms unless something holds it up
 const GRACE: Duration = Duration::from_secs(2);
 
-/// how long an MCP request keeps the engine before it lets the DAP client at it
+/// how long a script of an MCP client's that is getting on keeps the engine
+/// before it lets the DAP client at it
 ///
-/// what most expressions are done within, so that the DAP client mostly finds
-/// the thread it asks about free, and short enough that a person does not see
-/// it
+/// a script with a step to make makes it, so this is what each thing the DAP
+/// client asks can wait behind one. a script that is waiting keeps nothing — see
+/// [`LOOK`]
 const TURN: Duration = Duration::from_millis(50);
+
+/// how long an MCP request keeps the engine to wait for what it asked of the
+/// program
+///
+/// once, and what most expressions and steps are done within. anything slower is
+/// waited for with the engine let go of and looked at every [`REST`], so however
+/// long it runs, nobody waits behind it for longer than a look
+const LOOK: Duration = Duration::from_millis(5);
+
+/// how long between two looks for something slower than [`LOOK`], which is how
+/// late its answer can be found
+const REST: Duration = Duration::from_millis(5);
 
 /// how long a call is held for a session the DAP client is just setting up
 ///
@@ -122,6 +135,9 @@ struct Served {
     lost: Option<String>,
     /// the stops an MCP answer has returned, of those still held
     returned: BTreeSet<u64>,
+    /// the stops whose thread was busy with an MCP request when the DAP client
+    /// asked something of it, and was refused
+    refused: BTreeSet<u64>,
     /// what an MCP request read or did that the DAP client has yet to hear
     owed: Owed,
 }
@@ -283,7 +299,7 @@ impl Shared {
 
         let finished = debuggee.finished_unwatched(on);
         let mut state = self.state();
-        state.held_are(debuggee.held());
+        state.look_at(debuggee);
         if let Some(served) = state.sessions.get_mut(&on) {
             // an expression whose caller hung up has only now finished, and
             // what the DAP client read at that stop is from before it
@@ -321,6 +337,11 @@ impl Shared {
                          and nothing here can reach it"
                     ));
                 }
+                Err(bpd_engine::Error::Session(bpd_core::Error::Refused {
+                    reason: Refusal::Busy { stop, .. },
+                })) => {
+                    served.refused.insert(*stop);
+                }
                 Err(error) if waits => {
                     served.lost = Some(bpd_mcp::describe(error));
                 }
@@ -338,6 +359,21 @@ impl Shared {
             .sessions
             .get_mut(&on)
             .map(|served| std::mem::take(&mut served.owed.elsewhere))
+            .map(|mut elsewhere| {
+                // reading everything of a thread again is reading what was
+                // written there again
+                let free: Vec<u64> = elsewhere
+                    .iter()
+                    .filter_map(|done| match done {
+                        Elsewhere::Free { stop } => Some(*stop),
+                        _ => None,
+                    })
+                    .collect();
+                elsewhere.retain(
+                    |done| !matches!(done, Elsewhere::Wrote { stop } if free.contains(stop)),
+                );
+                elsewhere
+            })
             .unwrap_or_default()
     }
 
@@ -352,14 +388,35 @@ impl Shared {
 }
 
 impl State {
-    /// record what is held, and forget what was returned of what no longer is
-    fn held_are(&mut self, held: Vec<Stop>) {
-        self.held = held;
+    /// record what `debuggee` holds now, and forget what was so of what it no
+    /// longer does
+    fn look_at(&mut self, debuggee: &Debuggee) {
+        self.held = debuggee.held();
         for (session, served) in &mut self.sessions {
-            served.returned.retain(|returned| {
-                self.held
-                    .iter()
-                    .any(|stop| stop.session == *session && stop.stop == *returned)
+            let held = || self.held.iter().filter(|stop| stop.session == *session);
+            served
+                .returned
+                .retain(|returned| held().any(|stop| stop.stop == *returned));
+
+            // a finish found with these held says nothing of a thread that has
+            // been let go since, and one with none of them left is over
+            served
+                .finishing
+                .retain(|thread| held().any(|stop| stop.thread == *thread));
+            if served.finishing.is_empty() {
+                served.finishings_returned = served.finishings;
+            }
+
+            let owed = &mut served.owed.elsewhere;
+            served.refused.retain(|refused| {
+                if !held().any(|stop| stop.stop == *refused) {
+                    return false;
+                }
+                let busy = debuggee.answering(*session, *refused);
+                if !busy {
+                    owed.push(Elsewhere::Free { stop: *refused });
+                }
+                busy
             });
         }
     }
@@ -473,6 +530,8 @@ struct Held<'a> {
     turn: Option<Turn<'a, Debuggee>>,
     /// when this turn began
     since: Instant,
+    /// whether the last look found nothing, so that the next only looks
+    waiting: bool,
     /// what the program said that the DAP client is owed
     owed: &'a RefCell<Vec<Report>>,
 }
@@ -483,12 +542,25 @@ const TAKEN: &str = "the turn is only gone while the next one is being taken";
 impl Held<'_> {
     /// record what the turn found, for the DAP client and everybody waiting
     fn tell(&mut self) {
-        let held = self.debuggee().held();
+        let debuggee = self.turn.as_ref().expect(TAKEN);
         let mut state = self.view.shared.state();
-        state.held_are(held);
+        let before: Vec<u64> = state.held.iter().map(|stop| stop.stop).collect();
+        state.look_at(debuggee);
+        let moved = !state.held.iter().map(|stop| stop.stop).eq(before);
         if let Some(served) = state.sessions.get_mut(&self.named) {
             served.owed.reports.append(&mut self.owed.borrow_mut());
         }
+        drop(state);
+        // and only when something did, because this is also what a request that
+        // is waiting is woken by, and two of them would keep each other awake
+        if moved {
+            self.view.shared.changed.notify_all();
+        }
+    }
+
+    /// how long this may wait for the program with the engine held
+    const fn look(&self) -> Duration {
+        if self.waiting { Duration::ZERO } else { LOOK }
     }
 
     fn answer(
@@ -508,14 +580,12 @@ impl Held<'_> {
                 .dispatch(Addressed::to(named, request), reporting);
         };
         loop {
-            let patience = TURN.saturating_sub(self.since.elapsed());
-            if let Some(answered) = self
-                .debuggee()
-                .ask_aside(&mut asking, patience, reporting)?
-            {
+            let look = self.look();
+            let before = asking.answered();
+            if let Some(answered) = self.debuggee().ask_aside(&mut asking, look, reporting)? {
                 return Ok(answered);
             }
-            if !self.between() {
+            if !self.between(asking.answered() == before) {
                 self.debuggee().let_be(&asking);
                 return Err(bpd_engine::Error::Abandoned { wanted });
             }
@@ -541,16 +611,28 @@ impl Driving for Held<'_> {
     }
 
     fn patience(&self) -> Option<Duration> {
-        Some(TURN.saturating_sub(self.since.elapsed()))
+        Some(self.look())
     }
 
-    fn between(&mut self) -> bool {
-        if self.wanted() && self.since.elapsed() >= TURN {
+    fn between(&mut self, waiting: bool) -> bool {
+        self.waiting = waiting;
+        if self.wanted() && (waiting || self.since.elapsed() >= TURN) {
             self.tell();
             // let go of before the next is asked for, which is what puts this
             // behind whoever is waiting
             drop(self.turn.take());
-            self.view.shared.changed.notify_all();
+            if waiting {
+                // what is waited for can be read by somebody else's look, which
+                // says so. a change that lands before this sleeps is found a
+                // rest later
+                let shared = &self.view.shared;
+                drop(
+                    shared
+                        .changed
+                        .wait_timeout(shared.state(), REST)
+                        .expect(SHARED),
+                );
+            }
             self.turn = Some(self.view.debuggee.take());
             self.since = Instant::now();
         }
@@ -591,6 +673,7 @@ impl View {
             named,
             turn: Some(debuggee),
             since: Instant::now(),
+            waiting: false,
             owed: &owed,
         };
         let answered = turn.answer(

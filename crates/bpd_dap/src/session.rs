@@ -179,6 +179,16 @@ pub enum Elsewhere {
         /// the stop
         stop: u64,
     },
+
+    /// it is done with a thread this client was refused something about
+    ///
+    /// a thread answers one thing at a time, so what the client asked of it
+    /// meanwhile was refused as busy. whatever that was, it has no answer to it
+    /// and can be asked again now
+    Free {
+        /// the stop holding the thread
+        stop: u64,
+    },
 }
 
 /// a handle that reaches a debuggee that is running

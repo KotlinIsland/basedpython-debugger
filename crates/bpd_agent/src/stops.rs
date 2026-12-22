@@ -146,7 +146,14 @@ fn registry() -> MutexGuard<'static, Registry> {
 #[cfg(unix)]
 pub(crate) fn abandon() {
     REGISTRY.abandon();
+    FORKS.fetch_add(1, Ordering::Relaxed);
 }
+
+/// how many forks lie between this process and the one the agent was loaded in
+///
+/// what a [`Ticket`] is read against to say whose stop it is: a fork copies the
+/// stack it was called on, and the stop it was called inside is on it
+static FORKS: AtomicU64 = AtomicU64::new(0);
 
 impl Registry {
     fn stops(&self) -> Vec<u64> {
@@ -164,9 +171,21 @@ pub(crate) struct Ticket {
     /// the stop number, which is what a frame id carries
     pub(crate) stop: u64,
     mailbox: Arc<Mailbox>,
+    /// what [`FORKS`] was when the thread was held
+    forks: u64,
 }
 
 impl Ticket {
+    /// whether this is a stop of the process this one was forked from
+    ///
+    /// an expression evaluated at a stop can fork, and the child comes back out
+    /// of it on a copy of the stack that was answering. the stop, and what was
+    /// asked at it, are the parent's: the parent has the thread that is held and
+    /// answers for it, and the mailbox here is one nothing will ever post to
+    pub(crate) fn of_the_parent(&self) -> bool {
+        self.forks != FORKS.load(Ordering::Relaxed)
+    }
+
     /// the next thing the engine wants, waiting with the GIL released
     pub(crate) fn next(&self) -> Command {
         self.mailbox.take()
@@ -210,7 +229,11 @@ pub(crate) fn enter(
             taken_off: taken_off.map(Box::new),
         },
     });
-    Ticket { stop, mailbox }
+    Ticket {
+        stop,
+        mailbox,
+        forks: FORKS.load(Ordering::Relaxed),
+    }
 }
 
 /// the threads that are held right now

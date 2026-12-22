@@ -12,7 +12,7 @@ use std::process::ExitStatus;
 
 use bpd_core::python::Capabilities;
 use bpd_core::{Running, StopReason};
-use bpd_test::debuggee::Fixture;
+use bpd_test::debuggee::{Fixture, line_of};
 
 /// the interpreter the built agent matches, or a failure saying how to get one
 fn interpreter() -> &'static Capabilities {
@@ -127,4 +127,68 @@ fn the_programs_arguments_reach_it_untouched() {
     // the assertion here is that it ran at all — `bpd`'s own launch parity test
     // is what compares the text
     assert!(status.success());
+}
+
+/// a program whose main thread ends when it is told to, while the one it
+/// started is held
+const ENDS_BESIDE: &str = r"import threading
+
+end = threading.Event()
+
+
+def work():
+    first = 1
+    second = 2
+
+
+threading.Thread(target=work).start()
+end.wait()
+";
+
+#[test]
+fn a_program_found_finishing_is_not_said_to_be_held_by_a_thread_let_go_since() {
+    let fixture = Fixture::new("ends", ENDS_BESIDE);
+    let mut debuggee = stopped(&fixture, &[]);
+    let mut unheard = bpd_test::reporting::Unreported;
+    let lines = ["first = 1", "second = 2"].map(|text| line_of(ENDS_BESIDE, text));
+    debuggee
+        .set_breakpoints(
+            lines
+                .iter()
+                .zip(1..)
+                .map(|(line, id)| bpd_core::SourceBreakpoint::at(id, fixture.path(), *line))
+                .collect(),
+        )
+        .expect("the breakpoints were set");
+    let held = match debuggee.run(&mut unheard).expect("it was run") {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("the thread stops at its first line: {other:?}"),
+    };
+
+    // the program is found finishing while this is answered, and nothing is
+    // waiting to be told
+    debuggee
+        .dispatch(
+            bpd_core::Addressed::unnamed(bpd_core::Request::Evaluate {
+                frame: bpd_core::FrameId {
+                    stop: held.stop,
+                    depth: 0,
+                },
+                expression: "end.set() or __import__('time').sleep(1)".to_string(),
+                detail: bpd_core::Detail::default(),
+                statements: false,
+            }),
+            &mut unheard,
+        )
+        .expect("the thread is held, and answers");
+
+    match debuggee.run(&mut unheard).expect("it was run") {
+        Running::Stopped { stop, .. } => assert_eq!(stop.thread, held.thread),
+        other => panic!(
+            "the thread was let go and runs to its second breakpoint, and what \
+             was said of it is {other:?}"
+        ),
+    }
+    let ended = debuggee.run(&mut unheard).expect("it was run");
+    assert!(matches!(ended, Running::Exited { .. }), "{ended:?}");
 }

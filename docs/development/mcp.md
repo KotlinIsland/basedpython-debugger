@@ -717,11 +717,14 @@ writing half, is one that has stopped waiting: a `wait` in flight is answered as
 abandoned, and nothing about the program changes. a thread the call had let go
 stays let go, and the stop it comes to is there for the next `wait`
 
-two calls run the program's own code for as long as it takes, and neither holds
-up the IDE or another connection meanwhile:
+two calls run the program's own code for as long as it takes, and the engine is let
+go of while either waits for it. measured with one agent's expression running and
+with two: a `stackTrace` of another thread took 1 ms, as it does with none. waiting
+with the engine held, 50 ms at a time, had made that 261 ms and 568 ms
 
-- **`run_script`** hands the engine over between two looks at the program. when
-    its caller hangs up it goes no further: the step it was in is the last, and
+- **`run_script`** keeps the engine only while it has a step to make, and for at
+    most 50 ms at a time, which is what one thing the IDE asks can wait. when its
+    caller hangs up it goes no further: the step it was in is the last, and
     the breakpoint a `run_to` had armed is taken off. one runs at a time against a
     session, and a second is refused, since each would read the other's stops as
     its own
@@ -729,7 +732,8 @@ up the IDE or another connection meanwhile:
     be stopped from outside**. hanging up abandons the answer and not the
     expression. until it ends, whatever else is about that stop — the IDE's own
     `variables` and `stackTrace` included — is refused saying the thread is still
-    answering, and a resume is taken at once and happens when it ends. everything
+    answering, and [the IDE is told](dap.md#when-the-session-has-another-front-end)
+    when it can ask again. a resume is taken at once and happens when it ends. everything
     about the rest of the program is answered as usual
 
 **the editor's end comes first.** a `terminate` or a `disconnect` reaches a program

@@ -147,7 +147,9 @@ connection is made, what each front end is told of the other, and what is refuse
 the two take turns with the engine, in the order they asked. what a joined agent asks
 that can run the program's code — a variable, an expression, a state query — is
 asked **aside**: the turn is given up while the answer is outstanding, so an agent's
-expression never stands between the editor and the rest of the program. a held
+expression never stands between the editor and the rest of the program. an answer
+to something nobody asked is an error of the session it arrived on, and the other
+sessions of the debuggee go on. a held
 thread takes one such question at a time, and the next is refused saying what it
 is still answering. it is not so the other way round: the editor's adapter waits
 for the editor's own expression, and a call here waits for its turn meanwhile

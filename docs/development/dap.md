@@ -654,8 +654,11 @@ which of the two ended a stop is read off the answer to the client's own request
 a thread that answer names as let go is one the client ran, and any other stop
 that has gone is somebody else's doing and is said as `continued`
 
-while an agent's expression runs on a held thread, a request about that stop is
-refused saying so. a `continue` of it is taken and happens once the expression
+while an agent's expression runs on a held thread, or anything else that can run the
+program's code such as a `repr`, a request about that stop is refused saying so.
+once the thread is free, a client that was refused is sent an **`invalidated`** event
+for `stacks` and `variables`: it may have been the `stackTrace` that was refused, and a
+view with no frames in it asks for nothing by itself. a `continue` of it is taken and happens once the expression
 ends. `terminate` and `disconnect` do not wait for it, but for the `disconnect` that
 [gives an attached program back](attach.md#giving-it-back), which waits
 up to 10 s

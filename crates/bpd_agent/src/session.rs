@@ -469,6 +469,11 @@ pub(crate) fn stop_taking_off(
     if crate::running::detaching() {
         return Ok(());
     }
+    // and a forked child nothing debugs has nobody to let it go. it is here
+    // because the fork was in what decided the stop, such as a condition
+    if attach::detached() {
+        return Ok(());
+    }
     // what a data breakpoint's callback left to be told is told before the
     // stop is, so that a write no thread was held for reaches the client in the
     // order the program made it rather than whenever a thread of the agent's
@@ -510,6 +515,11 @@ pub(crate) fn stop_taking_off(
             stops::Command::Aside(request) => (request, true),
         };
         let reply = |answer: FromAgent| {
+            // the parent answers what the parent was asked — see
+            // [`stops::Ticket::of_the_parent`]
+            if ticket.of_the_parent() {
+                return;
+            }
             if aside {
                 stops::answer_aside(ticket.stop, answer);
             } else {
@@ -539,12 +549,17 @@ pub(crate) fn stop_taking_off(
                 },
             }),
         }
+        // what was asked forked, and this is the child. it goes on with the
+        // program from the held line, as the parent will when it is let go
+        if ticket.of_the_parent() {
+            break;
+        }
     }
 
     // the world goes when the last stop that asked for it does, and putting the
     // instrumentation back needs the interpreter — which the connection's
     // reader thread, where a resume arrives, does not have
-    world::release(python, ticket.stop, refresh_events)?;
+    world::release(python, ticket.stop, put_events_back)?;
 
     // the frames go with the stop that minted their ids: a frame id names the
     // stop it belongs to, and there is nothing here for one from an older stop
@@ -556,7 +571,7 @@ pub(crate) fn stop_taking_off(
     // raised was caught as what the evaluation did. it is the program's, and
     // with nothing evaluating it would have been raised at this line
     if let Some(exit) = conditions::exit_of_the_programs(python) {
-        refresh_events(python)?;
+        put_events_back(python)?;
         return Err(exit);
     }
 
@@ -572,6 +587,18 @@ pub(crate) fn stop_taking_off(
     }
 
     // whatever this stop armed that the session no longer needs comes off
+    put_events_back(python)
+}
+
+/// [`refresh_events`] as a stop ends, which a child nothing debugs can be the
+/// one to do
+///
+/// such a child gave the tool id up with the session, so there is nothing left
+/// to put back and no tool to ask it of
+fn put_events_back(python: Python<'_>) -> PyResult<()> {
+    if attach::detached() {
+        return Ok(());
+    }
     refresh_events(python)
 }
 

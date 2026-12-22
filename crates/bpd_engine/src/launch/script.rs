@@ -59,11 +59,13 @@ pub trait Driving {
     /// called again, or `None` for as long as it takes
     fn patience(&self) -> Option<Duration>;
 
-    /// between two steps, or two looks at a program that is running
+    /// between two steps, or two looks at what the script is waiting for
     ///
-    /// the debuggee may be let go of here and taken back. `false` is nobody
-    /// waiting for the transcript any more, and the script does nothing further
-    fn between(&mut self) -> bool;
+    /// the debuggee may be let go of here and taken back. `waiting` is whether
+    /// the last look found nothing, so that there is nothing to do with it but
+    /// look again. `false` is nobody waiting for the transcript any more, and
+    /// the script does nothing further
+    fn between(&mut self, waiting: bool) -> bool;
 }
 
 /// the only front end there is, which keeps the debuggee throughout
@@ -76,7 +78,8 @@ impl Driving for Debuggee {
         None
     }
 
-    fn between(&mut self) -> bool {
+    // there is nobody to let it go to
+    fn between(&mut self, _waiting: bool) -> bool {
         true
     }
 }
@@ -312,12 +315,18 @@ impl Run<'_> {
             return Ok(());
         }
         let set = on.armed.clone();
-        on.resolve_breakpoints(set, self.reporting).map(|_| ())
+        match on.resolve_breakpoints(set, self.reporting) {
+            Ok(_) => Ok(()),
+            // what was armed went with the program, and how that ended is in the
+            // transcript or is what the next look finds
+            Err(error) if error.program_is_over() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// let somebody else have the debuggee, or stop because nobody is waiting
-    fn yielded(&mut self) -> Result<()> {
-        if self.driving.between() {
+    fn yielded(&mut self, waiting: bool) -> Result<()> {
+        if self.driving.between(waiting) {
             Ok(())
         } else {
             Err(Error::Abandoned { wanted: SCRIPT })
@@ -325,7 +334,7 @@ impl Run<'_> {
     }
 
     fn one(&mut self, step: &Step, path: &str) -> Result<Flow> {
-        self.yielded()?;
+        self.yielded(false)?;
         self.doing = step.name();
         match step {
             Step::If {
@@ -601,6 +610,7 @@ impl Run<'_> {
         // either way. which of the two it is says whether bpd could read the
         // exit, and that is not what this is about
         if matches!(landed, Landed::Exited { .. } | Landed::Ended) {
+            attached(self.driving, self.session)?.own = None;
             return Ok(Disarmed::ProgramEnded);
         }
         self.put_the_set_back(file, line, Disarmed::Removed)
@@ -626,6 +636,7 @@ impl Run<'_> {
                 );
                 Ok(done)
             }
+            Err(error) if error.program_is_over() => Ok(Disarmed::ProgramEnded),
             Err(Error::Session(refused)) => Ok(Disarmed::StillArmed {
                 file: file.to_path_buf(),
                 line,
@@ -792,7 +803,7 @@ impl Run<'_> {
                 Some(other) => return Err(unexpected(&other, "the value of an expression")),
                 None => {}
             }
-            if let Err(abandoned) = self.yielded() {
+            if let Err(abandoned) = self.yielded(true) {
                 attached(self.driving, self.session)?.let_go_of(ticket);
                 return Err(abandoned);
             }
@@ -840,7 +851,7 @@ impl Run<'_> {
             if !matches!(ran, Running::StillRunning { .. }) || slice == left {
                 break ran;
             }
-            self.yielded()?;
+            self.yielded(true)?;
         };
 
         Ok(match ran {

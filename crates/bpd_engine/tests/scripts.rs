@@ -863,3 +863,47 @@ fn a_script_that_names_a_stop_nothing_holds_is_refused_before_it_runs() {
     // nothing ran, which the program itself says
     assert!(!wrote(&fixture, "charged_5"));
 }
+
+#[test]
+fn a_run_to_the_program_ends_before_reaching_keeps_its_transcript() {
+    const NEVER_THERE: &str = "x = 1\nif x == 5:\n    never = 1\nraise SystemExit(6)\n";
+    let fixture = Fixture::new("ends", NEVER_THERE);
+    let mut debuggee = launch(&fixture);
+
+    let transcript = debuggee
+        .the_script(Script {
+            steps: vec![
+                Step::Log {
+                    note: "before it".to_string(),
+                },
+                Step::RunTo {
+                    file: fixture.path(),
+                    line: line_of(NEVER_THERE, "never = 1"),
+                    condition: None,
+                    hits: None,
+                },
+            ],
+            budget: generous(),
+        })
+        .expect("what a script did is its transcript, whatever became of the program");
+
+    assert_eq!(notes(&transcript), ["before it"], "{transcript:#?}");
+    let Did::RanTo {
+        landed: Some(Landed::Exited { exit_code: 6 }),
+        disarmed: Disarmed::ProgramEnded,
+        ..
+    } = &transcript.records[1].did
+    else {
+        panic!("the program exited with 6 on the way: {transcript:#?}")
+    };
+    assert!(
+        matches!(
+            transcript.outcome,
+            Outcome::Halted {
+                why: Halted::Exited { exit_code: 6 },
+                ..
+            }
+        ),
+        "{transcript:#?}"
+    );
+}

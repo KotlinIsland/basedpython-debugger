@@ -826,6 +826,19 @@ inherited too, and on DAP because the `startDebugging` configuration is written
 out of the parent's — so the child's session carries the same settings, this one
 among them
 
+### a fork that bpd's own evaluation makes
+
+an expression evaluated at a stop can fork, and the child comes back out of it
+inside the stop its parent is held at. the stop is the parent's and so is the
+question, so **the parent answers and the child does not**. the child leaves the
+stop and runs the program on from the held line, debugged or not. measured before
+this: a child nothing debugged waited for the rest of its life for a request
+nobody could send it, and a debugged one answered its parent's question on a
+session where nothing had been asked
+
+the same goes for a fork in the condition of a breakpoint. a child nothing
+debugs is not held by it, there being nobody to let it go
+
 ### if it cannot reconnect
 
 the child says so on its own stderr, prefixed `bpd:`, naming the endpoint and

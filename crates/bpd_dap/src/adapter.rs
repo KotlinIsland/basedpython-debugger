@@ -4669,18 +4669,25 @@ impl Adapter {
             // `invalidated` is DAP's way of saying so. a client that did not
             // say it reads one has no other, and reads the values again when
             // it next asks
-            Elsewhere::Wrote { stop } => {
-                let held = self.announced.iter().find(|held| held.stop == stop);
-                let Some(held) = held.filter(|_| self.client.invalidated) else {
-                    return Ok(());
-                };
-                let thread = self.threads.of(held.thread);
-                self.event(
-                    "invalidated",
-                    &serde_json::json!({ "areas": ["variables"], "threadId": thread }),
-                )
-            }
+            Elsewhere::Wrote { stop } => self.invalidated(stop, &["variables"]),
+            // the refused request can have been any of those about the thread,
+            // and the frames of one whose `stackTrace` was refused are not shown
+            // at all
+            Elsewhere::Free { stop } => self.invalidated(stop, &["stacks", "variables"]),
         }
+    }
+
+    /// have the client read `areas` of the thread `stop` holds again
+    fn invalidated(&mut self, stop: u64, areas: &[&str]) -> Answered {
+        let held = self.announced.iter().find(|held| held.stop == stop);
+        let Some(held) = held.filter(|_| self.client.invalidated) else {
+            return Ok(());
+        };
+        let thread = self.threads.of(held.thread);
+        self.event(
+            "invalidated",
+            &serde_json::json!({ "areas": areas, "threadId": thread }),
+        )
     }
 
     /// name the threads a whole-program stop could not hold, if there are any

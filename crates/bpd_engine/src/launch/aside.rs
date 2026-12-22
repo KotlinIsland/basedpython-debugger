@@ -66,6 +66,15 @@ impl Asking {
             waiting: None,
         })
     }
+
+    /// how many of the things it asks the agent have been answered
+    ///
+    /// one that grows between two looks is a request getting on, and one that
+    /// does not is a thread still running the program's code
+    #[must_use]
+    pub const fn answered(&self) -> usize {
+        self.answers.len()
+    }
 }
 
 /// which of the requests a session made aside one is
@@ -114,24 +123,37 @@ impl Asides {
         }
     }
 
+    /// whether the thread `stop` holds is still at something it was asked
+    fn answering(&self, stop: u64) -> bool {
+        self.out
+            .iter()
+            .any(|out| out.stop == stop && !matches!(out.state, State::Answered(_)))
+    }
+
     /// an answer has arrived for what is out at `stop`
-    pub(super) fn arrived(&mut self, stop: u64, answer: FromAgent) {
-        let at = self
+    ///
+    /// one to something nobody asked is an error of the session it arrived on.
+    /// what the agent says is input, so it is not an invariant of this process,
+    /// and the other sessions of the debuggee are nothing to do with it
+    pub(super) fn arrived(&mut self, stop: u64, answer: FromAgent) -> Result<()> {
+        let Some(at) = self
             .out
             .iter()
             .position(|out| out.stop == stop && !matches!(out.state, State::Answered(_)))
-            .unwrap_or_else(|| {
-                panic!(
-                    "the agent answers a stop aside once for each time it is asked, \
-                     and nothing was out at stop {stop} when it answered {answer:?}"
-                )
+        else {
+            return Err(Error::UnexpectedEvent {
+                event: format!("an answer about stop {stop}: {answer:?}"),
+                expected: "answers to what was asked of a held thread, and nothing was \
+                           being asked of that one",
             });
+        };
         if matches!(self.out[at].state, State::LetBe) {
             self.out.remove(at);
             self.finished.push(stop);
         } else {
             self.out[at].state = State::Answered(Box::new(answer));
         }
+        Ok(())
     }
 
     /// what `ticket` was answered with, once it has been
@@ -251,7 +273,7 @@ impl Attached {
             }
             match self.session.next_event()? {
                 Some(event) => {
-                    if let Some(other) = self.keep_for_later(event, reporting) {
+                    if let Some(other) = self.keep_for_later(event, reporting)? {
                         return Err(unexpected(&other, EXPECTED));
                     }
                 }
@@ -327,6 +349,15 @@ impl Debuggee {
         }
     }
 
+    /// whether the thread `stop` of `session` holds is still running what it was
+    /// asked aside, which is when it refuses everything else
+    #[must_use]
+    pub fn answering(&self, session: SessionId, stop: u64) -> bool {
+        self.attached
+            .iter()
+            .any(|attached| attached.session.id() == session && attached.asides.answering(stop))
+    }
+
     /// the stops of `session` where something nobody was waiting for has
     /// finished since this was last asked, each having run the program's code
     pub fn finished_unwatched(&mut self, session: SessionId) -> Vec<u64> {
@@ -335,5 +366,22 @@ impl Debuggee {
             .find(|attached| attached.session.id() == session)
             .map(|attached| std::mem::take(&mut attached.asides.finished))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_to_what_nobody_asked_is_an_error_and_not_a_panic() {
+        let mut asides = Asides::none();
+        let error = asides
+            .arrived(7, FromAgent::DebuggingChildren { on: true })
+            .expect_err("nothing was out");
+        assert!(
+            matches!(&error, Error::UnexpectedEvent { event, .. } if event.contains("stop 7")),
+            "{error}"
+        );
     }
 }

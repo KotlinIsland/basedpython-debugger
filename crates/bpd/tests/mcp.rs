@@ -903,6 +903,38 @@ main()
 "#;
 
 #[test]
+fn a_script_whose_run_to_the_program_ends_before_still_answers_with_its_transcript() {
+    const NEVER_THERE: &str = "x = 1\nif x == 5:\n    never = 1\nraise SystemExit(6)\n";
+    let fixture = Fixture::new("ends", NEVER_THERE);
+    let mut client = Client::start();
+    client.ask("initialize", &serde_json::json!({}));
+    client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+
+    let ran = client.call(
+        "run_script",
+        &serde_json::json!({
+            "steps": [
+                { "step": "log", "note": "before it" },
+                {
+                    "step": "run_to",
+                    "file": fixture.path(),
+                    "line": line_of(NEVER_THERE, "never = 1"),
+                },
+            ],
+            "budget": { "steps": 20, "wall_ms": 30_000, "bytes": 65_536 },
+        }),
+    );
+    let did = &ran["records"][1]["did"];
+    assert_eq!(did["landed"]["landed"], "exited", "{ran}");
+    assert_eq!(did["landed"]["exit_code"], 6, "{ran}");
+    assert_eq!(did["disarmed"]["disarmed"], "program_ended", "{ran}");
+    assert_eq!(ran["outcome"]["why"]["halted"], "exited", "{ran}");
+}
+
+#[test]
 fn a_whole_investigation_is_one_tool_call_and_the_transcript_is_the_answer() {
     // the acceptance for the debug script: *run to the third call with a
     // negative amount and show me the stack* is one call, and what comes back is

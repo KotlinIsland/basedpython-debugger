@@ -1598,7 +1598,7 @@ impl Debuggee {
                 // the answer to something another front end asked of a held
                 // thread, kept for it to collect
                 Some(FromAgent::Aside { stop, answer }) => {
-                    self.attached[at].asides.arrived(stop, *answer);
+                    self.attached[at].asides.arrived(stop, *answer)?;
                 }
                 Some(FromAgent::BreakpointsResolved { resolved }) => {
                     rebound.extend(resolved);
@@ -1889,7 +1889,7 @@ impl Attached {
             reporting,
         )? {
             FromAgent::Resumed { threads } => {
-                self.held.retain(|stop| !threads.contains(&stop.thread));
+                self.running_again(&threads);
                 Ok(threads)
             }
             other => Err(unexpected(&other, EXPECTED)),
@@ -2012,7 +2012,7 @@ impl Attached {
         loop {
             match self.session.next_event()? {
                 Some(FromAgent::Resumed { threads }) => {
-                    self.held.retain(|stop| !threads.contains(&stop.thread));
+                    self.running_again(&threads);
                 }
                 Some(FromAgent::Stopped { stop }) => {
                     self.held.push(stop.in_session(self.session.id()));
@@ -2033,7 +2033,7 @@ impl Attached {
                 }),
                 Some(FromAgent::Pausing { running }) => reporting.pausing(running),
                 Some(FromAgent::Unheld { unheld }) => reporting.unheld(unheld),
-                Some(FromAgent::Aside { stop, answer }) => self.asides.arrived(stop, *answer),
+                Some(FromAgent::Aside { stop, answer }) => self.asides.arrived(stop, *answer)?,
                 Some(FromAgent::Detached { failed }) => {
                     assert!(
                         self.held.is_empty(),
@@ -2554,7 +2554,12 @@ impl Attached {
                     restarted,
                     Restarted::Arranged(_) | Restarted::Unwinding(_) | Restarted::Retrying(_)
                 ) {
-                    self.held.retain(|held| held.stop != frame.stop);
+                    let thread = self
+                        .held
+                        .iter()
+                        .find(|held| held.stop == frame.stop)
+                        .map(|held| held.thread);
+                    self.running_again(thread.as_slice());
                 }
                 Ok(restarted)
             }
@@ -2712,7 +2717,7 @@ impl Attached {
                 Some(event) => event,
                 None => return Err(Error::AgentGone { expected }),
             };
-            match self.keep_for_later(event, reporting) {
+            match self.keep_for_later(event, reporting)? {
                 None => {}
                 Some(FromAgent::Refused { reason }) => {
                     return Err(bpd_core::Error::Refused { reason }.into());
@@ -2727,7 +2732,7 @@ impl Attached {
         &mut self,
         event: FromAgent,
         reporting: &mut dyn Reporting,
-    ) -> Option<FromAgent> {
+    ) -> Result<Option<FromAgent>> {
         match event {
             FromAgent::Logged { record } => self.pending_logs.push(record),
             FromAgent::Spawned { child } => self.pending_spawns.push(child),
@@ -2749,19 +2754,33 @@ impl Attached {
                 self.found_finishing(&held);
                 self.pending_finishing = Some(held);
             }
-            FromAgent::Aside { stop, answer } => self.asides.arrived(stop, *answer),
+            FromAgent::Aside { stop, answer } => self.asides.arrived(stop, *answer)?,
             // an interrupt can arm a pause at any moment, including while an
             // answer is on its way. it is not the answer to this request, and
             // it is not something to drop either: an empty `running` is how a
             // client learns that nothing is coming
             FromAgent::Pausing { running } => reporting.pausing(running),
-            other => return Some(other),
+            other => return Ok(Some(other)),
         }
-        None
+        Ok(None)
     }
 
     fn found_finishing(&mut self, threads: &[u64]) {
         self.finishing = (self.finishing.0 + 1, threads.to_vec());
+    }
+
+    /// these threads run again, so none of them is held
+    ///
+    /// nor is any of them what a program that is finishing waits for, which it
+    /// may have been found doing and nobody been told yet
+    fn running_again(&mut self, threads: &[u64]) {
+        self.held.retain(|stop| !threads.contains(&stop.thread));
+        if let Some(finishing) = &mut self.pending_finishing {
+            finishing.retain(|thread| !threads.contains(thread));
+            if finishing.is_empty() {
+                self.pending_finishing = None;
+            }
+        }
     }
 
     /// `breakpoints` and the one a debug script has armed for itself, which is
@@ -2822,7 +2841,7 @@ impl Attached {
 
         match self.ask(&FromEngine::Resume { which }, EXPECTED, reporting)? {
             FromAgent::Resumed { threads } => {
-                self.held.retain(|stop| !threads.contains(&stop.thread));
+                self.running_again(&threads);
                 Ok(threads)
             }
             other => Err(unexpected(&other, EXPECTED)),

@@ -90,7 +90,9 @@ inside a script the engine owns the whole composition, including the removal:
 - a location that does not bind **halts the script**, with the binding failure's
     own reason. running to a breakpoint that binds nothing would spend the whole
     wall clock budget arriving nowhere
-- every record of a `run_to` says what became of the breakpoint, as `disarmed`
+- every record of a `run_to` says what became of the breakpoint, as `disarmed`. a
+    program that ended on the way took it along (`program_ended`), and that is a
+    record like any other: the script halted, and its transcript is the answer
 
 a script whose clock ran out with the program still running takes the
 breakpoint off the **running** program: the breakpoint table is the process's,

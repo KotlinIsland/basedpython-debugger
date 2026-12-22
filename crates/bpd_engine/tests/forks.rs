@@ -1423,3 +1423,166 @@ fn a_fork_that_lands_while_a_running_program_is_being_answered_waits_for_the_ans
          when it forked"
     );
 }
+
+/// a program whose rest is run by whichever processes come through it
+///
+/// it makes no fork of its own: the one there is comes out of something bpd
+/// evaluates. a child that is left waiting for the engine never writes its file,
+/// and its watchdog ends it
+const RUN_BY_EACH: &str = r#"import os
+import pathlib
+import signal
+import time
+
+HERE = pathlib.Path(__file__).parent
+first = os.getpid()
+held = 1
+if os.getpid() != first:
+    signal.alarm(120)
+    (HERE / "child").write_text(str(os.getppid() == first))
+    os._exit(0)
+until = time.monotonic() + 20
+while not (HERE / "child").exists() and time.monotonic() < until:
+    time.sleep(0.01)
+"#;
+
+/// run a program to the line whose stop forks
+fn held_at_the_line(debuggee: &mut Debuggee, at: SessionId, seen: &mut Children) -> bpd_core::Stop {
+    match run_in(debuggee, at, seen) {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("the program stops at its breakpoint: {other:?}"),
+    }
+}
+
+/// the breakpoint those stops are made by
+fn at_the_line(fixture: &Fixture) -> SourceBreakpoint {
+    SourceBreakpoint::at(1, fixture.path(), line_of(RUN_BY_EACH, "held = 1"))
+}
+
+const FORKS: &str = "__import__('os').fork()";
+
+fn fork_at(debuggee: &mut Debuggee, at: SessionId, stop: u64, seen: &mut Children) {
+    let answered = ask(
+        debuggee,
+        at,
+        Request::Evaluate {
+            frame: bpd_core::FrameId { stop, depth: 0 },
+            expression: FORKS.to_string(),
+            detail: Detail::default(),
+            statements: false,
+        },
+        seen,
+    );
+    match answered {
+        Response::Evaluated(Evaluated::Value { value }) => match value.content {
+            Content::Int { text, .. } => assert_ne!(text, "0", "the child answered"),
+            other => panic!("the parent is answered with the child's pid: {other:?}"),
+        },
+        other => panic!("the expression was answered with {other:?}"),
+    }
+}
+
+#[test]
+fn the_child_of_a_fork_an_expression_made_goes_on_with_the_program() {
+    let fixture = Fixture::new("forked", RUN_BY_EACH);
+    let mut debuggee = launch(&fixture);
+    let mut seen = Children::default();
+    let session = the_only_session(&debuggee);
+    armed(
+        &debuggee
+            .set_breakpoints(vec![at_the_line(&fixture)])
+            .expect("the breakpoint was set"),
+    );
+    let held = held_at_the_line(&mut debuggee, session, &mut seen);
+    fork_at(&mut debuggee, session, held.stop, &mut seen);
+
+    let child = fixture.directory().join("child");
+    let until = Instant::now() + LONG_ENOUGH;
+    while !child.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&child).ok().as_deref(),
+        Some("True"),
+        "the child came out of the expression and ran the rest of the program, \
+         rather than waiting to be asked something else"
+    );
+    let ended = run_in(&mut debuggee, session, &mut seen);
+    assert!(
+        matches!(&ended, Running::Exited { status, .. } if status.success()),
+        "{ended:?}"
+    );
+}
+
+#[test]
+fn a_child_forked_by_the_condition_of_a_breakpoint_is_not_held_by_it() {
+    let fixture = Fixture::new("forked", RUN_BY_EACH);
+    let mut debuggee = launch(&fixture);
+    let mut seen = Children::default();
+    let session = the_only_session(&debuggee);
+    let mut breakpoint = at_the_line(&fixture);
+    // true in both processes, and nothing could let the child go
+    breakpoint.condition = Some(format!("{FORKS} >= 0"));
+    armed(
+        &debuggee
+            .set_breakpoints(vec![breakpoint])
+            .expect("the breakpoint was set"),
+    );
+    held_at_the_line(&mut debuggee, session, &mut seen);
+    let ended = run_in(&mut debuggee, session, &mut seen);
+    assert!(
+        matches!(&ended, Running::Exited { status, .. } if status.success()),
+        "{ended:?}"
+    );
+    assert!(
+        fixture.directory().join("child").exists(),
+        "the child is held at a stop nobody was told of"
+    );
+}
+
+#[test]
+fn a_debugged_child_does_not_answer_the_expression_its_parent_was_asked() {
+    let fixture = Fixture::new("forked", RUN_BY_EACH);
+    let mut debuggee = launch(&fixture);
+    let mut seen = Children::default();
+    let parent = the_only_session(&debuggee);
+    debuggee
+        .debug_children(true)
+        .expect("forked children are debugged");
+    armed(
+        &debuggee
+            .set_breakpoints(vec![at_the_line(&fixture)])
+            .expect("the breakpoint was set"),
+    );
+    let held = held_at_the_line(&mut debuggee, parent, &mut seen);
+    fork_at(&mut debuggee, parent, held.stop, &mut seen);
+    until_sessions(&mut debuggee, parent, 2, &mut seen);
+    let child = the_new_one(&debuggee, &[parent]);
+
+    // held inside the expression it was forked by
+    let first = ask(
+        &mut debuggee,
+        child,
+        Request::Wait {
+            deadline: Some(LONG_ENOUGH),
+        },
+        &mut seen,
+    );
+    assert!(
+        matches!(
+            &first,
+            Response::Ran(Running::Stopped { stop, .. })
+                if matches!(stop.reason, StopReason::Forked { .. })
+        ),
+        "{first:?}"
+    );
+    // the child's session is told how the child ends and nothing before it
+    let ended = run_in(&mut debuggee, child, &mut seen);
+    assert!(matches!(ended, Running::Ended { .. }), "{ended:?}");
+    assert!(fixture.directory().join("child").exists());
+    let ended = run_in(&mut debuggee, parent, &mut seen);
+    assert!(
+        matches!(&ended, Running::Exited { status, .. } if status.success()),
+        "{ended:?}"
+    );
+}

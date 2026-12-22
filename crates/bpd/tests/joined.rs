@@ -686,6 +686,248 @@ fn a_script_whose_caller_hung_up_ends_and_leaves_no_breakpoint_behind() {
 }
 
 #[test]
+fn a_script_whose_run_to_the_program_ends_before_answers_both_of_them() {
+    let fixture = Fixture::new("joined", PROGRAM);
+    let mut ide = Ide::start();
+    ide.debug(&fixture, &[line_of(PROGRAM, "a = work(1)")]);
+    ide.event("stopped");
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    // the line binds, and is reached with no such `n`
+    let ran = agent.call(
+        "run_script",
+        &serde_json::json!({
+            "steps": [{
+                "step": "run_to", "file": fixture.path(),
+                "line": line_of(PROGRAM, "total = n + 1"), "condition": "n == 9",
+            }],
+            "budget": { "steps": 5, "wall_ms": 30_000, "bytes": 65_536 },
+        }),
+    );
+    let did = &ran["records"][0]["did"];
+    assert_eq!(did["landed"]["landed"], "exited", "{ran}");
+    assert_eq!(did["landed"]["exit_code"], 3, "{ran}");
+    assert_eq!(did["disarmed"]["disarmed"], "program_ended", "{ran}");
+    assert_eq!(ide.event("exited")["body"]["exitCode"], 3);
+    ide.disconnect();
+}
+
+/// what the IDE is answered with for something it asks of the held thread
+fn stack_of(ide: &mut Ide, thread: &serde_json::Value) -> serde_json::Value {
+    let sent = ide.send("stackTrace", &serde_json::json!({ "threadId": thread }));
+    loop {
+        let message = ide.next_message();
+        if message["type"] == "response" && message["request_seq"] == sent {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn an_editor_refused_a_stack_because_an_agent_had_the_thread_is_told_when_to_ask_again() {
+    // one that runs the program's code and one that is only read, with a `repr`
+    // that takes its time
+    const SLOW_TO_SHOW: &str = r"import time
+
+
+class Slow:
+    def __repr__(self):
+        time.sleep(3)
+        return 'slow'
+
+
+slow = Slow()
+held = 1
+";
+    let shown = serde_json::json!({ "repr": true });
+    for (tool, arguments) in [
+        (
+            "evaluate",
+            serde_json::json!({ "expression": "slow", "detail": shown }),
+        ),
+        (
+            "variables",
+            serde_json::json!({ "scope": "local", "detail": shown }),
+        ),
+    ] {
+        let fixture = Fixture::new("joined", SLOW_TO_SHOW);
+        let mut ide = Ide::start();
+        ide.debug(&fixture, &[line_of(SLOW_TO_SHOW, "held = 1")]);
+        let thread = ide.event("stopped")["body"]["threadId"].clone();
+        let mut agent = ide.agent();
+        agent.find_the_session();
+        let sent = agent.send_call(tool, &arguments);
+        let mut refused = stack_of(&mut ide, &thread);
+        while refused["success"] == true {
+            refused = stack_of(&mut ide, &thread);
+        }
+        assert!(
+            refused.to_string().contains("is still answering"),
+            "`{tool}`: {refused}"
+        );
+
+        let again = ide.event("invalidated");
+        assert_eq!(
+            again["body"],
+            serde_json::json!({ "areas": ["stacks", "variables"], "threadId": thread }),
+            "`{tool}`: {again}"
+        );
+        assert_eq!(stack_of(&mut ide, &thread)["success"], true, "`{tool}`");
+        Agent::worked(tool, &agent.answer_to(sent));
+        ide.disconnect();
+    }
+}
+
+#[test]
+fn an_editor_asking_about_another_thread_does_not_wait_out_an_agents_turns() {
+    const TWO: &str = r"import threading
+
+
+def work():
+    held = 1
+
+
+threads = [threading.Thread(target=work) for _ in range(2)]
+for thread in threads:
+    thread.start()
+";
+    let fixture = Fixture::new("joined", TWO);
+    let mut ide = Ide::start();
+    ide.debug(&fixture, &[line_of(TWO, "held = 1")]);
+    ide.event("stopped");
+    let other = ide.event("stopped")["body"]["threadId"].clone();
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    let first = agent.call("wait", &serde_json::json!({ "deadline_ms": 30_000 }));
+
+    // the fastest of several, because that is what bpd takes, and everything
+    // over it is what else the machine is doing
+    let fastest = |ide: &mut Ide| {
+        (0..20)
+            .map(|_| {
+                let asked = Instant::now();
+                assert_eq!(stack_of(ide, &other)["success"], true);
+                asked.elapsed()
+            })
+            .min()
+            .expect("it was asked twenty times")
+    };
+    agent.send_call(
+        "evaluate",
+        &serde_json::json!({ "stop": first["stop"], "expression": SLOW }),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    let beside = fastest(&mut ide);
+    // one of an agent's turns with the engine used to be 50ms, and a stack is
+    // asked for in several
+    assert!(
+        beside < Duration::from_millis(50),
+        "a stack took at least {beside:?} beside an agent's expression"
+    );
+    ide.disconnect();
+}
+
+#[test]
+fn an_agent_is_not_told_the_program_waits_for_a_thread_it_let_go() {
+    const ENDS_BESIDE: &str = r"import threading
+
+end = threading.Event()
+
+
+def work():
+    first = 1
+    second = 2
+
+
+threading.Thread(target=work).start()
+end.wait()
+";
+    let fixture = Fixture::new("joined", ENDS_BESIDE);
+    let mut ide = Ide::start();
+    ide.debug(
+        &fixture,
+        &["first = 1", "second = 2"].map(|text| line_of(ENDS_BESIDE, text)),
+    );
+    let thread = ide.event("stopped")["body"]["threadId"].clone();
+    let stack = ide.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    ide.request(
+        "evaluate",
+        &serde_json::json!({
+            "frameId": stack["body"]["stackFrames"][0]["id"], "expression": "end.set()",
+        }),
+    );
+    ide.message(|message| message.to_string().contains("run to its end with"));
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    ide.request("continue", &serde_json::json!({ "threadId": thread }));
+    ide.event("stopped");
+    let found = agent.call("wait", &serde_json::json!({ "deadline_ms": 30_000 }));
+    assert_eq!(found["outcome"], "stopped", "{found}");
+    let over = agent.call("continue_", &serde_json::json!({ "deadline_ms": 30_000 }));
+    assert_eq!(over["outcome"], "exited", "{over}");
+    ide.disconnect();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_forked_by_an_agents_expression_leaves_its_parents_session_whole() {
+    let fixture = Fixture::new("joined", PROGRAM);
+    let mut ide = Ide::start();
+    ide.request(
+        "initialize",
+        &serde_json::json!({ "adapterID": "bpd", "supportsStartDebuggingRequest": true }),
+    );
+    ide.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(), "python": interpreter(), "debugChildren": true,
+        }),
+    );
+    ide.event("initialized");
+    ide.breakpoints(&fixture, &[line_of(PROGRAM, "a = work(1)")]);
+    ide.request("configurationDone", &serde_json::json!({}));
+    ide.event("stopped");
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    let forked = agent.call(
+        "evaluate",
+        &serde_json::json!({ "expression": "__import__('os').fork()" }),
+    );
+    assert_ne!(
+        forked["result"]["value"]["content"]["text"], "0",
+        "{forked}"
+    );
+
+    let asked = ide.message(|message| message["command"] == "startDebugging");
+    let child = asked["arguments"]["configuration"]["bpdSession"].clone();
+    let mut second = ide.beside();
+    second.request(
+        "attach",
+        &serde_json::json!({ "bpdSession": child, "program": fixture.path() }),
+    );
+    second.request("configurationDone", &serde_json::json!({}));
+    let held = second.event("stopped");
+    second.request(
+        "continue",
+        &serde_json::json!({ "threadId": held["body"]["threadId"] }),
+    );
+    // the child comes out of the expression, runs the program to its end and
+    // is over, with nothing said about what its parent was asked
+    second.event("terminated");
+    assert!(
+        !second.printed().contains("stopped waiting"),
+        "{}",
+        second.printed()
+    );
+
+    // and the parent is where it was
+    let stack = agent.call("stack", &serde_json::json!({}));
+    assert_eq!(stack["frames"][0]["line"], line_of(PROGRAM, "a = work(1)"));
+    ide.request("threads", &serde_json::json!({}));
+    ide.disconnect();
+}
+
+#[test]
 fn an_agent_reaches_a_debugged_child_once_the_editor_has_taken_it_up() {
     const FORKS: &str = r"import os
 import signal
