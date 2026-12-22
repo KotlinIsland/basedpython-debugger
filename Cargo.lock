@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bpd"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "bpd_dap",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_agent"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "aho-corasick",
  "bpd_core",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_core"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_test",
  "getrandom",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_dap"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "getrandom",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_engine"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "bpd_protocol",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_mcp"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "serde",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_protocol"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "bpd_test",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_release"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "bpd_engine",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "bpd_test"
-version = "0.0.1-a8"
+version = "0.0.1-a9"
 dependencies = [
  "bpd_core",
  "bpd_engine",
