@@ -54,6 +54,7 @@ use std::sync::{Mutex, MutexGuard};
 #[cfg(unix)]
 use rustix::event::PollFlags;
 
+use bpd_core::socket::Socket;
 use bpd_protocol::message::{FromAgent, FromEngine};
 use bpd_protocol::{TOKEN_LEN, frame, message};
 
@@ -75,10 +76,10 @@ const ENGINE_LOST: i32 = 70;
 /// `os.fork()` — there is no GIL on a free-threaded build to keep the two
 /// apart. the child's copy would then be locked by a thread the fork did not
 /// keep
-static WRITER: ForkCell<Option<TcpStream>> = ForkCell::new(no_writer);
+static WRITER: ForkCell<Option<Socket>> = ForkCell::new(no_writer);
 
 /// what the writing end is before `attach`, and in a forked child
-const fn no_writer() -> Option<TcpStream> {
+const fn no_writer() -> Option<Socket> {
     None
 }
 
@@ -115,21 +116,16 @@ static DETACHED: AtomicBool = AtomicBool::new(false);
 
 /// every descriptor this session opened in the debuggee
 ///
-/// [`attach`] makes two handles on one socket, one for the reader thread and
-/// one for writing, and a socket pair the reader thread is woken through. a
-/// fork copies all four. the numbers are kept because a forked child has to
-/// close all four and can reach none of them: the writing handle is behind a
-/// lock it must not take, the wakeup's writing half is behind another, and the
-/// reading handles live in a `static` a detached process must not read
+/// [`attach`] makes one socket, which the reader thread and whoever writes
+/// share, and a socket pair the reader thread is woken through. a fork copies
+/// all three. the numbers are kept because a forked child has to close all three
+/// and can reach none of them: the writing end is behind a lock it must not
+/// take, the wakeup's writing half is behind another, and what the reader holds
+/// lives in a `static` a detached process must not read
 ///
 /// `-1` before `attach`, which is not a descriptor on any platform bpd runs on
 #[cfg(unix)]
-static DESCRIPTORS: [AtomicI32; 4] = [
-    AtomicI32::new(-1),
-    AtomicI32::new(-1),
-    AtomicI32::new(-1),
-    AtomicI32::new(-1),
-];
+static DESCRIPTORS: [AtomicI32; 3] = [AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1)];
 
 /// the reading end of the control connection, and the wakeup beside it
 ///
@@ -138,7 +134,7 @@ static DESCRIPTORS: [AtomicI32; 4] = [
 /// without the other could not be stood down
 struct Reading {
     /// the frames arrive here
-    stream: TcpStream,
+    stream: Socket,
     /// the reading half of the pair [`stand_down`] writes a byte into
     ///
     /// non blocking, because it is drained rather than waited on: the wait is
@@ -307,7 +303,7 @@ pub(crate) fn hang_up_detached() {
 /// there is one description of what a session's transport is, rather than one
 /// that is correct and one that has to be kept in step with it
 fn connect(endpoint: &str, token: &[u8; TOKEN_LEN]) -> io::Result<()> {
-    let mut stream = TcpStream::connect(endpoint)?;
+    let mut stream = Socket::from(TcpStream::connect(endpoint)?);
     // every message on this connection is a request or the answer to one, and
     // the next is not written until the last has arrived. nagle holds a small
     // write back until what went before it is acknowledged, and linux delays
@@ -320,10 +316,10 @@ fn connect(endpoint: &str, token: &[u8; TOKEN_LEN]) -> io::Result<()> {
     frame::write_handshake(&mut stream, token).map_err(|error| framing(&error))?;
     frame::read_handshake(&mut stream, token).map_err(|error| framing(&error))?;
 
-    // one handle for reading and one for writing, on the same socket. the
-    // reader is blocked on the reading one whenever the session is idle, and a
-    // held thread has to be able to answer while it is
-    let reading = stream.try_clone()?;
+    // shared between the reading and the writing. the reader is blocked in a
+    // read whenever the session is idle, and a held thread has to be able to
+    // answer while it is
+    let reading = stream.clone();
 
     #[cfg(unix)]
     let (waker, wakeup) = {
@@ -336,9 +332,8 @@ fn connect(endpoint: &str, token: &[u8; TOKEN_LEN]) -> io::Result<()> {
     {
         use std::os::fd::AsRawFd as _;
         DESCRIPTORS[0].store(stream.as_raw_fd(), Ordering::Relaxed);
-        DESCRIPTORS[1].store(reading.as_raw_fd(), Ordering::Relaxed);
-        DESCRIPTORS[2].store(waker.as_raw_fd(), Ordering::Relaxed);
-        DESCRIPTORS[3].store(wakeup.as_raw_fd(), Ordering::Relaxed);
+        DESCRIPTORS[1].store(waker.as_raw_fd(), Ordering::Relaxed);
+        DESCRIPTORS[2].store(wakeup.as_raw_fd(), Ordering::Relaxed);
     }
 
     *writer() = Some(stream);
@@ -362,7 +357,7 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
         .expect("nothing panics while holding an agent lock: every path through one is a send, a receive, or a field read")
 }
 
-fn writer() -> MutexGuard<'static, Option<TcpStream>> {
+fn writer() -> MutexGuard<'static, Option<Socket>> {
     lock(WRITER.get())
 }
 
@@ -715,6 +710,11 @@ pub(crate) fn close_by_number(descriptors: &[AtomicI32]) {
 /// the one [`send`] writes to. its number is the stream's to keep and a forked
 /// child's to close
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "what it is refused for is windows, and this is a handle whose \
+              number a forked child closes, so it has to be one of its own"
+)]
 pub(crate) fn clone_connection() -> io::Result<TcpStream> {
     let writer = writer();
     let Some(stream) = writer.as_ref() else {
@@ -726,8 +726,8 @@ pub(crate) fn clone_connection() -> io::Result<TcpStream> {
 /// open a session of this forked child's own, on the endpoint it inherited
 ///
 /// called from `os.register_at_fork(after_in_child=…)`, **after** [`detach`] has
-/// closed the four descriptors this process inherited and replaced the three
-/// cells they lived in. so what this opens is a fifth descriptor rather than a
+/// closed the three descriptors this process inherited and replaced the three
+/// cells they lived in. so what this opens is a descriptor of its own rather than a
 /// second owner of the parent's, and there is no instant at which this process
 /// holds a writable handle on a socket it does not own
 ///

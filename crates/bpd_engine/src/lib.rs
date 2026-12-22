@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use bpd_core::socket::Socket;
 use bpd_core::{Request, SessionId, Stop};
 use bpd_protocol::message::{FromAgent, FromEngine};
 use bpd_protocol::{TOKEN_LEN, frame, message};
@@ -607,7 +608,7 @@ impl Listener {
 /// sent, and it has to be incremented by whoever sent it
 #[derive(Debug)]
 pub(crate) struct Writing {
-    stream: TcpStream,
+    stream: Socket,
     requests: u64,
 }
 
@@ -617,7 +618,7 @@ pub(crate) struct Writing {
 /// that a pause can be delivered to a program the session is already waiting on
 #[derive(Debug)]
 pub struct Session {
-    reading: TcpStream,
+    reading: Socket,
     writing: Arc<Mutex<Writing>>,
     buffer: Vec<u8>,
     /// what this connection's debuggee is called, for as long as it lasts
@@ -639,11 +640,8 @@ impl Session {
     /// `tokens` is what this door accepts. the reply is written with the one
     /// the peer actually presented, so a child that opened with the child token
     /// is answered with it rather than being told a secret it did not have
-    fn attach(
-        mut stream: TcpStream,
-        tokens: &[[u8; TOKEN_LEN]],
-        patience: Duration,
-    ) -> Result<Self> {
+    fn attach(stream: TcpStream, tokens: &[[u8; TOKEN_LEN]], patience: Duration) -> Result<Self> {
+        let mut stream = Socket::from(stream);
         stream
             .set_nonblocking(false)
             .map_err(|source| Error::Listen { source })?;
@@ -665,15 +663,11 @@ impl Session {
             .set_read_timeout(None)
             .map_err(|source| Error::Listen { source })?;
 
-        // one handle for reading and one for writing, on the same socket. the
-        // session blocks on the reading end for as long as the program runs,
-        // and a pause has to be able to reach the agent while it does
-        let reading = stream
-            .try_clone()
-            .map_err(|source| Error::Listen { source })?;
-
+        // shared between the reading and the writing: the session blocks on a
+        // read for as long as the program runs, and a pause has to be able to
+        // reach the agent while it does
         Ok(Self {
-            reading,
+            reading: stream.clone(),
             writing: Arc::new(Mutex::new(Writing {
                 stream,
                 requests: 0,
@@ -768,33 +762,21 @@ impl Session {
         readable
     }
 
-    /// one look at the connection even when the deadline has already passed,
-    /// where a look cannot be taken without waiting
-    ///
-    /// a socket timeout cannot be zero, so on windows the look is bounded by
-    /// the smallest one there is. unix looks without waiting at all — see
-    /// [`Self::readable_now`]
-    #[cfg(not(unix))]
-    const A_LOOK: Duration = Duration::from_millis(1);
-
     fn peek_until(&mut self, deadline: Instant) -> Result<bool> {
-        let mut looked = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() && looked {
-                return Ok(false);
-            }
             // a wait with no time left in it is still one look, and a look is
             // a poll: what the agent has already said is in the receive buffer,
             // and a stop that arrived while nobody was reading is exactly what a
             // front end looking between its client's messages is looking for
-            #[cfg(unix)]
             if left.is_zero() {
-                return self.readable_now();
+                return self
+                    .reading
+                    .readable_now()
+                    .map_err(|source| Error::Control {
+                        source: frame::Error::Io(source),
+                    });
             }
-            looked = true;
-            #[cfg(not(unix))]
-            let left = left.max(Self::A_LOOK);
             match self.reading.set_read_timeout(Some(left)) {
                 Ok(()) => {}
                 // the end of the session like any other, and the read that
@@ -832,49 +814,6 @@ impl Session {
                 Err(source) => {
                     return Err(Error::Control {
                         source: frame::Error::Io(source),
-                    });
-                }
-            }
-        }
-    }
-
-    /// whether the agent has begun saying something, without waiting for it
-    ///
-    /// `poll` with a timeout of nothing, rather than a peek given the smallest
-    /// timeout a socket takes, because the smallest one is not small: a
-    /// millisecond, and a peek given one took 1.3 ms at the median on macos
-    /// where a look that does not wait takes 2 µs. that was paid on every look,
-    /// and a front end looks before every message while a thread is held —
-    /// measured as `scopes`, a request that never reaches the program, taking
-    /// 3.5 ms instead of 0.45 ms
-    ///
-    /// nor by making the socket non-blocking for a peek: the writing end is a
-    /// duplicate of this descriptor and shares its flags, so a pause written
-    /// from another thread in that window could be refused for a full buffer
-    ///
-    /// a hang-up or an error counts as readable, because it is: the read that
-    /// follows is what reports it, in the words it already has for it
-    #[cfg(unix)]
-    fn readable_now(&self) -> Result<bool> {
-        use std::os::fd::AsFd as _;
-
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-
-        let nothing = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        loop {
-            let mut polled = [PollFd::from_borrowed_fd(
-                self.reading.as_fd(),
-                PollFlags::IN,
-            )];
-            match poll(&mut polled, Some(&nothing)) {
-                Ok(_) => return Ok(!polled[0].revents().is_empty()),
-                Err(rustix::io::Errno::INTR) => {}
-                Err(error) => {
-                    return Err(Error::Control {
-                        source: frame::Error::Io(error.into()),
                     });
                 }
             }
@@ -1186,5 +1125,62 @@ mod tests {
             "the agent waited {PATIENCE:?} for the engine to hang up in turn"
         );
         drop(session);
+    }
+
+    #[test]
+    fn a_look_at_what_the_agent_has_said_does_not_wait_for_it() {
+        const TOKEN: [u8; TOKEN_LEN] = [7; TOKEN_LEN];
+        const PATIENCE: Duration = Duration::from_secs(10);
+
+        /// what a look finds once the agent has done something, given that a
+        /// loopback connection takes a moment to carry it
+        fn found(session: &mut Session) -> bool {
+            session
+                .readable_by(Instant::now() + PATIENCE)
+                .expect("the connection can be looked at")
+                && session
+                    .readable_by(Instant::now())
+                    .expect("the connection can be looked at")
+        }
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a loopback port is free");
+        let endpoint = listener.local_addr().expect("the listener is bound");
+        let agent = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(endpoint).expect("the engine is listening");
+            frame::write_handshake(&mut stream, &TOKEN).expect("the engine reads the handshake");
+            frame::read_handshake(&mut stream, &TOKEN).expect("the engine answers it");
+            stream
+        });
+        let (stream, _) = listener.accept().expect("the agent connects");
+        let mut session =
+            Session::attach(stream, &[TOKEN], PATIENCE).expect("the agent presents the token");
+        let mut agent = agent.join().expect("the agent shook hands");
+
+        // the fastest of several, because that is what the look takes, and
+        // everything over it is what else the machine is doing. a millisecond is
+        // the least a socket can be given to wait, so a look that waits at all
+        // takes longer
+        let fastest = (0..50)
+            .map(|_| {
+                let began = Instant::now();
+                let readable = session
+                    .readable_by(began)
+                    .expect("the connection can be looked at");
+                assert!(!readable, "the agent has said nothing");
+                began.elapsed()
+            })
+            .min()
+            .expect("it was looked at fifty times");
+        assert!(
+            fastest < Duration::from_millis(1),
+            "a look at a silent agent took at least {fastest:?}"
+        );
+
+        io::Write::write_all(&mut agent, &[0]).expect("the engine is there");
+        assert!(found(&mut session), "what the agent said was not seen");
+        io::Read::read_exact(&mut session.reading, &mut [0]).expect("the byte was sent");
+        drop(agent);
+        assert!(found(&mut session), "the agent hanging up was not seen");
     }
 }

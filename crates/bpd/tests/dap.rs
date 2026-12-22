@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bpd_core::socket::Socket;
 use bpd_test::basedpython::{Build, SOURCE, THROUGH};
 use bpd_test::debuggee::{Fixture, line_of};
 
@@ -5680,13 +5681,14 @@ impl Listener {
 
     /// become this adapter's client, presenting the token it asked for
     fn client(self) -> Client {
-        let socket =
-            TcpStream::connect(self.endpoint).expect("the adapter said it had bound that endpoint");
+        let socket = Socket::from(
+            TcpStream::connect(self.endpoint).expect("the adapter said it had bound that endpoint"),
+        );
         Client {
             adapter: Arc::clone(&self.process),
             finished: Arc::clone(&self.finished),
             said: Arc::clone(&self.said),
-            writes: Box::new(socket.try_clone().expect("a connected socket clones")),
+            writes: Box::new(socket.clone()),
             reads: Box::new(BufReader::new(socket)),
             token: Some(self.token.clone()),
             listening: Some(self),
@@ -5722,6 +5724,7 @@ impl Client {
     fn connected() -> Self {
         let token = "0123456789abcdef".repeat(4);
         let (adapter, socket, hello) = dialled_by_bpd(Some(&token));
+        let socket = Socket::from(socket);
         let presented = hello
             .expect("the adapter's first message is its introduction")
             .0;
@@ -5737,7 +5740,7 @@ impl Client {
             adapter: adapter.process,
             finished,
             said: adapter.said,
-            writes: Box::new(socket.try_clone().expect("a connected socket clones")),
+            writes: Box::new(socket.clone()),
             reads: Box::new(BufReader::new(socket)),
             listening: None,
             connected: true,
@@ -6226,24 +6229,25 @@ fn a_client_is_refused_the_same_interpreter_the_command_line_is(transport: Trans
 /// what a connection is told *before* it becomes a session — and one of them
 /// never sends anything at all
 struct Bystander {
-    socket: TcpStream,
+    socket: Socket,
     /// the reading end, kept
     ///
     /// one buffer for the whole connection rather than one per message: a
     /// `BufReader` made and dropped around each read throws away whatever it
     /// read past the message, which is most of the next one
-    reads: BufReader<TcpStream>,
+    reads: BufReader<Socket>,
 }
 
 impl Bystander {
     fn connect(endpoint: SocketAddr) -> Self {
-        let socket = TcpStream::connect(endpoint).expect("the adapter is listening there");
+        let socket =
+            Socket::from(TcpStream::connect(endpoint).expect("the adapter is listening there"));
         // a refusal that never arrives is the hang this whole shape exists to
         // rule out, so a read that waits is a failure rather than a wait
         socket
             .set_read_timeout(Some(PATIENCE))
             .expect("a connected socket takes a read timeout");
-        let reads = BufReader::new(socket.try_clone().expect("a connected socket clones"));
+        let reads = BufReader::new(socket.clone());
         Self { socket, reads }
     }
 

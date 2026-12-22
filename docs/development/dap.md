@@ -1692,6 +1692,12 @@ once it is, the reader reports the end of the stream, which is what the wire
 already treats as a session ending cleanly. it is **not** a deadline on the
 session — a connection with something to say is answered the moment it says it
 
+a client that has stopped **reading** is the same trouble the other way round:
+the thread writing to it is blocked once the buffers between them are full, and
+on windows no `shutdown` wakes that either. so an answer is written only while
+there is room for it, and a client that has read nothing for a second after the
+session ended is cut
+
 ## what is not built
 
 - **an `attach` to a program whose interpreter bpd carries no agent for** —

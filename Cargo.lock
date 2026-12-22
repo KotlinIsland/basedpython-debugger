@@ -147,6 +147,7 @@ version = "0.0.1-a9"
 dependencies = [
  "bpd_test",
  "getrandom",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

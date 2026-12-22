@@ -192,3 +192,38 @@ fn a_program_found_finishing_is_not_said_to_be_held_by_a_thread_let_go_since() {
     let ended = debuggee.run(&mut unheard).expect("it was run");
     assert!(matches!(ended, Running::Exited { .. }), "{ended:?}");
 }
+
+#[test]
+fn a_program_is_over_when_it_ends_whatever_it_left_running() {
+    // `close_fds=False` hands the child everything of this process's that can be
+    // inherited, which is what `os.system` does too. a control connection among
+    // it is open for as long as the child runs, and `os._exit` is an end that
+    // says nothing on the connection first
+    const LEAVES_ONE: &str = r#"import os, subprocess, sys
+
+subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    close_fds=False,
+)
+os._exit(3)
+"#;
+    let fixture = Fixture::new("leaves", LEAVES_ONE);
+    let mut debuggee = stopped(&fixture, &[]);
+    let began = std::time::Instant::now();
+    // bpd says it is not debugging the child, which is not what is asked here
+    match debuggee
+        .run(&mut bpd_test::reporting::Children::default())
+        .expect("the debuggee was resumed")
+    {
+        Running::Exited { status, .. } => assert_eq!(status.code(), Some(3)),
+        other => panic!("the program ended, and was answered with {other:?}"),
+    }
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(20),
+        "the end of the program was found after {:?}, which is when what it left ended",
+        began.elapsed()
+    );
+}

@@ -10,6 +10,8 @@ repository = { workspace = true }
 
 [dependencies]
 getrandom = { workspace = true }
+# std has no look at a socket that does not wait, on windows as much as on unix
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

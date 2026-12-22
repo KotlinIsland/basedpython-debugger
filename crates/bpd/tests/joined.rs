@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use bpd_core::socket::Socket;
 use bpd_test::debuggee::{Fixture, line_of};
 
 const BPD: &str = env!("CARGO_BIN_EXE_bpd");
@@ -1171,7 +1172,7 @@ struct Ide {
     endpoint: SocketAddr,
     token: String,
     /// the connection, once there is one
-    socket: Option<(TcpStream, BufReader<TcpStream>)>,
+    socket: Option<(Socket, BufReader<Socket>)>,
     /// whether the token has been presented
     presented: bool,
     seq: u64,
@@ -1422,19 +1423,20 @@ fn end(adapter: &mut Child) {
     drop(reaped);
 }
 
-fn connected(endpoint: SocketAddr) -> (TcpStream, BufReader<TcpStream>) {
-    let socket = TcpStream::connect(endpoint).expect("the adapter is listening there");
+fn connected(endpoint: SocketAddr) -> (Socket, BufReader<Socket>) {
+    let socket =
+        Socket::from(TcpStream::connect(endpoint).expect("the adapter is listening there"));
     socket
         .set_read_timeout(Some(PATIENCE))
         .expect("a connected socket takes a read timeout");
-    let reads = BufReader::new(socket.try_clone().expect("a connected socket clones"));
+    let reads = BufReader::new(socket.clone());
     (socket, reads)
 }
 
 /// an MCP client joined to an IDE's adapter, as the IDE's own MCP server is
 struct Agent {
-    socket: TcpStream,
-    reads: BufReader<TcpStream>,
+    socket: Socket,
+    reads: BufReader<Socket>,
     session: Option<String>,
     seq: u64,
 }

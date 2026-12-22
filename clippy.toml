@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::net::TcpStream::try_clone", reason = "on windows every process started after it inherits the clone, which keeps the connection open: share a `bpd_core::socket::Socket`" },
+    { path = "std::net::TcpListener::try_clone", reason = "on windows every process started after it inherits the clone, which keeps the port open: borrow the listener" },
+]

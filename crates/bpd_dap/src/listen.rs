@@ -60,6 +60,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bpd_core::socket::Socket;
+
 use crate::session::{Failed, Launcher, Transport};
 use crate::wire::{self, DAP, PROTOCOL_HEADER, TOKEN_HEADER, Writer};
 
@@ -337,6 +339,7 @@ impl Listening {
                 port: self.port,
                 source,
             })?;
+            let stream = Socket::from(stream);
             match self.admit(&stream, beside) {
                 Ok(admitted) if admitted.beside => say(&turn_away(
                     &stream,
@@ -360,7 +363,7 @@ impl Listening {
     /// the headers come back so the caller can put them in front of the rest of
     /// the stream: authenticating costs the client nothing, and the message it
     /// authenticated with is the `initialize` it was going to send anyway
-    fn admit(&self, stream: &TcpStream, beside: &dyn Beside) -> Result<Admitted, Refusal> {
+    fn admit(&self, stream: &Socket, beside: &dyn Beside) -> Result<Admitted, Refusal> {
         // a client waits on each answer before it asks again, and nagle would
         // hold an answer back until the client acknowledged the one before it,
         // which linux delays by up to 40ms. the control connection to the
@@ -368,9 +371,7 @@ impl Listening {
         stream
             .set_nodelay(true)
             .map_err(|error| format!("the connection would not take `TCP_NODELAY`: {error}"))?;
-        let reading = stream
-            .try_clone()
-            .map_err(|error| format!("the connection could not be split to read it: {error}"))?;
+        let reading = stream.clone();
         reading
             .set_read_timeout(Some(PRESENTATION))
             .map_err(|error| format!("the connection would not take a read timeout: {error}"))?;
@@ -435,14 +436,10 @@ impl Listening {
         launcher: &(dyn Launcher + Sync),
         say: &(dyn Fn(&str) + Send + Sync),
         beside: &dyn Beside,
-        stream: TcpStream,
+        stream: Socket,
         admitted: Admitted,
     ) -> Result<Option<std::process::ExitStatus>, Error> {
-        let extra = self.listener.try_clone().map_err(|source| Error::Accept {
-            port: self.port,
-            source,
-        })?;
-        extra
+        self.listener
             .set_nonblocking(true)
             .map_err(|source| Error::Accept {
                 port: self.port,
@@ -450,6 +447,7 @@ impl Listening {
             })?;
 
         let ended = Arc::new(AtomicBool::new(false));
+        let cut = Arc::new(AtomicBool::new(false));
         let transport = self.transport();
         // scoped, so `say` and `launcher` can be borrowed rather than owned:
         // what the later connections serve is a session of the **same**
@@ -459,12 +457,13 @@ impl Listening {
                 let later = Later {
                     listening: self,
                     ended: &ended,
+                    cut: &cut,
                     launcher,
                     say,
                     beside,
                     transport: &transport,
                 };
-                admit_the_rest(&later, &extra);
+                admit_the_rest(&later, &self.listener);
             });
 
             let input = Cursor::new(admitted.headers).chain(admitted.buffered);
@@ -506,7 +505,7 @@ impl Listening {
 /// deadline on the session: a connection with something to say is answered the
 /// moment it says it, exactly as before
 struct UntilTheSessionEnds {
-    reading: TcpStream,
+    reading: Socket,
     ended: Arc<AtomicBool>,
 }
 
@@ -530,12 +529,44 @@ impl io::Read for UntilTheSessionEnds {
     }
 }
 
+/// a later connection's writing end, which stops when the session has
+///
+/// a client that has stopped reading blocks the thread writing to it once the
+/// buffers between them are full, and **on windows no `shutdown` wakes one** —
+/// measured with each half and with both, and the adapter then never exited. so
+/// nothing is written until there is room for it, and while there is none this
+/// looks at whether the connection has been cut
+struct UntilItIsCut {
+    writing: Socket,
+    cut: Arc<AtomicBool>,
+}
+
+impl Write for UntilItIsCut {
+    fn write(&mut self, from: &[u8]) -> io::Result<usize> {
+        while !self.cut.load(Ordering::Relaxed) {
+            if self.writing.writable_within(SESSION_POLL)? {
+                // no more than there is sure to be room for: a blocking write
+                // of the whole of a long answer waits for the whole of it
+                return self.writing.write(&from[..from.len().min(AHEAD_BYTES)]);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "the session ended with the client reading nothing",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writing.flush()
+    }
+}
+
 /// a connection that presented this session's token
 struct Admitted {
     /// the first message's header bytes, exactly as they arrived
     headers: Vec<u8>,
     /// the rest of the connection, with whatever was read past the headers
-    buffered: BufReader<TcpStream>,
+    buffered: BufReader<Socket>,
     /// whether it asked for the front end beside DAP rather than for DAP
     beside: bool,
 }
@@ -566,10 +597,10 @@ impl From<String> for Refusal {
 fn serve_beside(
     beside: &dyn Beside,
     mut input: impl io::Read + Send,
-    output: TcpStream,
+    output: UntilItIsCut,
 ) -> Result<(), Failed> {
     let over = Arc::new(AtomicBool::new(false));
-    let closing = output.try_clone()?;
+    let closing = output.writing.clone();
     let (ahead, chunks) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD);
     std::thread::scope(|scope| {
         let reading = Arc::clone(&over);
@@ -691,7 +722,7 @@ fn admit_the_rest(later: &Later<'_>, listener: &TcpListener) {
                     let open = &open;
                     accepted += 1;
                     let number = accepted;
-                    scope.spawn(move || later.serve(open, number, stream, peer));
+                    scope.spawn(move || later.serve(open, number, stream.into(), peer));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL);
@@ -722,6 +753,8 @@ fn admit_the_rest(later: &Later<'_>, listener: &TcpListener) {
         while Instant::now() < until && !open.0.lock().expect(SERVING).is_empty() {
             std::thread::sleep(ACCEPT_POLL);
         }
+        later.cut.store(true, Ordering::Relaxed);
+        // and one already in a write that found less room than it was told of.
         // the writing half by name: macos answers a shutdown of both halves of a
         // socket whose reading half is already shut with `ENOTCONN`, and leaves
         // a write blocked in it blocked
@@ -736,6 +769,8 @@ fn admit_the_rest(later: &Later<'_>, listener: &TcpListener) {
 struct Later<'a> {
     listening: &'a Listening,
     ended: &'a Arc<AtomicBool>,
+    /// set once the last answers have had their time to be read
+    cut: &'a Arc<AtomicBool>,
     launcher: &'a (dyn Launcher + Sync),
     say: &'a (dyn Fn(&str) + Send + Sync),
     beside: &'a dyn Beside,
@@ -744,10 +779,11 @@ struct Later<'a> {
 
 impl Later<'_> {
     /// admit one, and serve it until it or the first client's session is over
-    fn serve(&self, open: &Open, number: u64, stream: TcpStream, peer: SocketAddr) {
+    fn serve(&self, open: &Open, number: u64, stream: Socket, peer: SocketAddr) {
         let Self {
             listening,
             ended,
+            cut,
             launcher,
             say,
             beside,
@@ -772,25 +808,9 @@ impl Later<'_> {
             ));
             return;
         }
-        let kept = match stream.try_clone() {
-            Ok(shutting) => open.keep(number, shutting),
-            Err(error) => {
-                // without a handle to shut it down, this
-                // connection would hold the adapter open after
-                // its client had gone
-                say(&turn_away(
-                    &stream,
-                    peer,
-                    &format!(
-                        "the connection could not be split, so it could \
-                         not be ended with the session: {error}"
-                    )
-                    .into(),
-                    beside,
-                ));
-                return;
-            }
-        };
+        // what it is shut down through, without which it would hold the adapter
+        // open after its client had gone
+        let kept = open.keep(number, stream.clone());
 
         let admitted = match listening.admit(&stream, beside) {
             Ok(admitted) => admitted,
@@ -829,10 +849,14 @@ impl Later<'_> {
             reading,
             ended: Arc::clone(ended),
         });
+        let output = UntilItIsCut {
+            writing: stream,
+            cut: Arc::clone(cut),
+        };
         if admitted.beside {
             if !beside.ready() {
                 say(&turn_away(
-                    &stream,
+                    &output.writing,
                     peer,
                     &Refusal {
                         beside: true,
@@ -843,7 +867,7 @@ impl Later<'_> {
                 return;
             }
             kept.answers_on_its_way_out();
-            if let Err(error) = serve_beside(beside, rest, stream) {
+            if let Err(error) = serve_beside(beside, rest, output) {
                 say(&format!(
                     "the {} connection from {peer} failed: {}",
                     beside.protocol(),
@@ -853,7 +877,7 @@ impl Later<'_> {
             return;
         }
         let input = Cursor::new(admitted.headers).chain(BufReader::new(rest));
-        let served = crate::adapter::serve(launcher, Box::new(input), Box::new(stream), transport);
+        let served = crate::adapter::serve(launcher, Box::new(input), Box::new(output), transport);
         if let Err(error) = served {
             // it is one session of several, so this is not the
             // adapter's outcome. saying nothing would leave a
@@ -869,10 +893,10 @@ impl Later<'_> {
 /// the later connections being served, and which half of each is shut down
 /// when the first client goes
 #[derive(Default)]
-struct Open(Mutex<BTreeMap<u64, (TcpStream, Shutdown)>>);
+struct Open(Mutex<BTreeMap<u64, (Socket, Shutdown)>>);
 
 impl Open {
-    fn keep(&self, number: u64, connection: TcpStream) -> Kept<'_> {
+    fn keep(&self, number: u64, connection: Socket) -> Kept<'_> {
         let shutting = (connection, Shutdown::Both);
         self.0.lock().expect(SERVING).insert(number, shutting);
         Kept { open: self, number }
@@ -947,6 +971,41 @@ fn turn_away(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_to_a_client_that_reads_nothing_ends_when_it_is_cut() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a loopback port is free");
+        let endpoint = listener.local_addr().expect("the listener is bound");
+        let client = TcpStream::connect(endpoint).expect("it is listening");
+        let (stream, _) = listener.accept().expect("it connected");
+        let cut = Arc::new(AtomicBool::new(false));
+        let mut writing = UntilItIsCut {
+            writing: stream.into(),
+            cut: Arc::clone(&cut),
+        };
+
+        // more in one go than the buffers between them hold, and for ever
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = vec![0; 4 << 20];
+            let ended = loop {
+                if let Err(error) = writing.write_all(&answer) {
+                    break error.kind();
+                }
+            };
+            tell.send(ended).expect("the test is waiting for it");
+        });
+        let early = told.recv_timeout(Duration::from_secs(1));
+        assert!(early.is_err(), "it ended with nobody cutting it: {early:?}");
+        cut.store(true, Ordering::Relaxed);
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(10)),
+            Ok(io::ErrorKind::ConnectionAborted),
+            "a write that was cut went on"
+        );
+        drop(client);
+    }
 
     /// a front end that is only ever named
     struct Named;

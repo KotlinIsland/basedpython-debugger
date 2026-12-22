@@ -40,6 +40,7 @@ pub mod refusal;
 pub mod replace;
 pub mod script;
 pub mod session;
+pub mod socket;
 pub mod source_map;
 pub mod spawn;
 pub mod stop;

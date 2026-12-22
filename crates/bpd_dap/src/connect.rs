@@ -44,6 +44,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bpd_core::socket::Socket;
+
 use crate::session::{Launcher, Transport};
 use crate::wire::{self, Writer};
 
@@ -178,7 +180,7 @@ pub fn serve(
     token: &str,
     launcher: &dyn Launcher,
 ) -> Result<Option<std::process::ExitStatus>, Error> {
-    let stream = dial(address)?;
+    let stream = Socket::from(dial(address)?);
     let failed = |source| Error::Client {
         address: address.to_string(),
         source,
@@ -186,7 +188,7 @@ pub fn serve(
     let connection = |source| failed(wire::Error::Connection { source });
 
     stream.set_nodelay(true).map_err(connection)?;
-    let reading = stream.try_clone().map_err(connection)?;
+    let reading = stream.clone();
     reading
         .set_read_timeout(Some(PATIENCE))
         .map_err(connection)?;
@@ -253,7 +255,7 @@ fn dial(address: &str) -> Result<TcpStream, Error> {
 /// on the session spends most of its life waiting for the program, and a read
 /// that timed out would end it
 struct FirstWordWithin {
-    reading: TcpStream,
+    reading: Socket,
     spoke: Arc<AtomicBool>,
 }
 
