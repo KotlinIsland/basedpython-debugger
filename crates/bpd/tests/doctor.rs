@@ -225,30 +225,30 @@ fn the_json_report_says_what_the_text_one_does_for_every_interpreter_present() {
 #[test]
 fn the_json_report_says_an_environment_that_disables_attaching() {
     // the one thing a version check cannot see: a program started from an
-    // environment with `PYTHON_DISABLE_REMOTE_DEBUG` set refuses every attach
-    let discovered = bpd_test::discovered();
-    let Some(capabilities) = discovered.require().into_iter().find(|capabilities| {
-        capabilities.remote_debug != bpd_core::python::RemoteDebug::MissingApi
-    }) else {
-        panic!("no interpreter here has PEP 768, so this cannot be measured")
-    };
-    let output = Command::new(BPD)
-        .args(["doctor", "--json"])
-        .arg(&capabilities.executable)
-        .env("PYTHON_DISABLE_REMOTE_DEBUG", "1")
-        .output()
-        .expect("the binary was built by the same cargo invocation as this test");
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("`--json` prints json");
-    assert!(
-        output.status.success(),
-        "the interpreter is still debuggable: {report}"
-    );
-    assert_eq!(
-        report["attach"]["interpreter"], "disabled_by_environment",
-        "{report}"
-    );
-    assert_eq!(report["attach"]["available"], false, "{report}");
+    // environment with `PYTHON_DISABLE_REMOTE_DEBUG` set refuses every attach.
+    // an interpreter with no PEP 768 has nothing for it to disable, and is said
+    // to be missing it whatever the environment holds
+    for capabilities in bpd_test::discovered().require() {
+        let expected = match capabilities.remote_debug {
+            bpd_core::python::RemoteDebug::MissingApi => "missing_api",
+            bpd_core::python::RemoteDebug::Available
+            | bpd_core::python::RemoteDebug::DisabledByEnvironment => "disabled_by_environment",
+        };
+        let output = Command::new(BPD)
+            .args(["doctor", "--json"])
+            .arg(&capabilities.executable)
+            .env("PYTHON_DISABLE_REMOTE_DEBUG", "1")
+            .output()
+            .expect("the binary was built by the same cargo invocation as this test");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("`--json` prints json");
+        assert!(
+            output.status.success(),
+            "the interpreter is still debuggable: {report}"
+        );
+        assert_eq!(report["attach"]["interpreter"], expected, "{report}");
+        assert_eq!(report["attach"]["available"], false, "{report}");
+    }
 }
 
 #[test]
