@@ -927,6 +927,7 @@ fn a_child_forked_by_an_agents_expression_leaves_its_parents_session_whole() {
     ide.disconnect();
 }
 
+#[cfg(unix)]
 #[test]
 fn an_agent_reaches_a_debugged_child_once_the_editor_has_taken_it_up() {
     const FORKS: &str = r"import os
