@@ -650,6 +650,16 @@ until it hears
     sent for a read too. a client that did not say it hears nothing, there being
     no other event for it, and reads the new values when it next asks
 
+which of the two ended a stop is read off the answer to the client's own request:
+a thread that answer names as let go is one the client ran, and any other stop
+that has gone is somebody else's doing and is said as `continued`
+
+while an agent's expression runs on a held thread, a request about that stop is
+refused saying so. a `continue` of it is taken and happens once the expression
+ends. `terminate` and `disconnect` do not wait for it, but for the `disconnect` that
+[gives an attached program back](attach.md#giving-it-back), which waits
+up to 10 s
+
 ### a stop holds one thread
 
 DAP defaults to whole-program stops. bpd's default is that a stop holds one
@@ -1302,6 +1312,15 @@ advertises `supportTerminateDebuggee` and honours it:
     resumed"*, which the intellij platform shows as an error on every Stop
     at a stop — see
     `a_terminate_answers_for_a_held_program_the_signal_ends_at_once`
+- **a handler that runs inside an expression still ends the program.** python
+    runs a signal's handler on the main thread wherever that is, and with it held
+    at a stop that can be in the middle of an `evaluate` — whose errors are the
+    answer to the question and not the program's. measured before this: the
+    handler ran, its `sys.exit(4)` became the expression's result, and the
+    program was killed five seconds later with 137. an exit or a
+    `KeyboardInterrupt` an expression ends in once the program has been asked to
+    end is raised again where the program was held, so it is the program's, with
+    the code it chose
 - **a stop during the grace is let go.** it holds a thread that runs no python,
     and the handler may be what that thread is in, so bpd lets it go rather
     than ending the program with its cleanup undone

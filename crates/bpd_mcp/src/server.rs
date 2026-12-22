@@ -624,7 +624,7 @@ impl<'a> Server<'a> {
                         deadline: Some(args.deadline()),
                     },
                 )?;
-                self.outcome(ran, &args.session, args.frames)
+                Ok(self.outcome(ran, &args.session, args.frames))
             }
             "step_over" => self.step(name, arguments, StepKind::Over),
             "step_in" => self.step(name, arguments, StepKind::In),
@@ -652,7 +652,7 @@ impl<'a> Server<'a> {
                         deadline: Some(args.deadline()),
                     },
                 )?;
-                self.outcome(ran, &args.session, args.frames)
+                Ok(self.outcome(ran, &args.session, args.frames))
             }
             "pause" => {
                 let args: Waiting = parse(name, arguments)?;
@@ -666,7 +666,7 @@ impl<'a> Server<'a> {
                         deadline: Some(args.deadline()),
                     },
                 )?;
-                let mut answer = self.outcome(ran, &args.session, args.frames)?;
+                let mut answer = self.outcome(ran, &args.session, args.frames);
                 answer["running"] = serde_json::json!(running);
                 if running.is_empty() {
                     // `running` is what the agent saw *excluding* what it is
@@ -1267,7 +1267,7 @@ impl<'a> Server<'a> {
                 deadline: Some(args.deadline()),
             },
         )?;
-        self.outcome(ran, &args.session, args.frames)
+        Ok(self.outcome(ran, &args.session, args.frames))
     }
 
     // ---- what the program did --------------------------------------------
@@ -1280,7 +1280,7 @@ impl<'a> Server<'a> {
     }
 
     /// what a control tool answers: the stop it produced, or why there is none
-    fn outcome(&mut self, running: Running, session: &str, frames: u32) -> Answered {
+    fn outcome(&mut self, running: Running, session: &str, frames: u32) -> serde_json::Value {
         let rebound = match &running {
             Running::Stopped { rebound, .. }
             | Running::Exited { rebound, .. }
@@ -1303,12 +1303,21 @@ impl<'a> Server<'a> {
                             stop: stop.stop,
                             settle: Threads::SETTLE,
                         },
-                    )? {
-                        Response::WorldStopped(world) => stopped["world"] = render::world(&world),
-                        other => unreachable!("stopping the world was answered with {other:?}"),
+                    ) {
+                        Ok(Response::WorldStopped(world)) => {
+                            stopped["world"] = render::world(&world);
+                        }
+                        Ok(other) => unreachable!("stopping the world was answered with {other:?}"),
+                        Err(reason) => stopped["world_unread"] = reason.into(),
                     }
                 }
-                self.with_frames(&mut stopped, session, stop.stop, frames)?;
+                // the stop was made whatever becomes of reading it, and this is
+                // the one answer it is in. somebody else at the same session can
+                // have let the thread go since, and a call that failed over that
+                // would leave the stop never said
+                if let Err(reason) = self.with_frames(&mut stopped, session, stop.stop, frames) {
+                    stopped["frames_unread"] = reason.into();
+                }
                 stopped
             }
             // `output_complete` is on every exit rather than only the unusual
@@ -1391,7 +1400,7 @@ impl<'a> Server<'a> {
             answer["rebound_data_breakpoints"] =
                 serde_json::json!(render::data_breakpoints(&watches, &self.requested_data));
         }
-        Ok(answer)
+        answer
     }
 
     /// whether a stop was made by a breakpoint whose policy is to hold every
@@ -3068,6 +3077,36 @@ mod tests {
             taken_off: None,
         }
         .in_session(session)
+    }
+
+    #[test]
+    fn a_stop_let_go_before_its_stack_was_read_is_still_said_with_why_there_is_none() {
+        let first = session(1);
+        let mut nothing = Nothing;
+        let mut server = Server::new(Form::Launching(&mut nothing), None, Arc::default());
+        // the wait found stop 1, and by the time its stack is asked for the
+        // person at the same session has resumed it
+        server.session = Some(Box::new(Two {
+            held: Vec::new(),
+            asked: Arc::default(),
+        }));
+        let found = server.outcome(
+            Running::Stopped {
+                stop: stop(first, 1),
+                rebound: Vec::new(),
+            },
+            &first.handle(),
+            5,
+        );
+        assert_eq!(found["outcome"], "stopped", "{found}");
+        assert_eq!(found["stop"], 1, "{found}");
+        assert!(found["frames"].is_null(), "{found}");
+        assert!(
+            found["frames_unread"]
+                .as_str()
+                .is_some_and(|why| why.contains("holds no stop 1")),
+            "{found}"
+        );
     }
 
     #[test]

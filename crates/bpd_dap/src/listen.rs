@@ -209,6 +209,13 @@ const NOTHING_TO_JOIN: &str = "no DAP client has started a program here yet, and
 /// which ends this at once
 const LINGER: Duration = Duration::from_millis(250);
 
+/// how long a call that was being answered as the session ended has to be read
+///
+/// a client that is there reads it at once. one that has stopped reading would
+/// hold the thread writing to it, and with it this process, for as long as it
+/// kept its end open
+const LAST_ANSWER: Duration = Duration::from_secs(1);
+
 /// an admitted connection that speaks something other than DAP
 pub struct Connection {
     /// what the client sends, from the byte after its header block
@@ -708,6 +715,18 @@ fn admit_the_rest(later: &Later<'_>, listener: &TcpListener) {
         // and one that was already closed is the request already satisfied
         for (connection, how) in open.0.lock().expect(SERVING).values() {
             let shut = connection.shutdown(*how);
+            drop(shut);
+        }
+        // the ones that still had something to say have had a chance to
+        let until = Instant::now() + LAST_ANSWER;
+        while Instant::now() < until && !open.0.lock().expect(SERVING).is_empty() {
+            std::thread::sleep(ACCEPT_POLL);
+        }
+        // the writing half by name: macos answers a shutdown of both halves of a
+        // socket whose reading half is already shut with `ENOTCONN`, and leaves
+        // a write blocked in it blocked
+        for (connection, _) in open.0.lock().expect(SERVING).values() {
+            let shut = connection.shutdown(Shutdown::Write);
             drop(shut);
         }
     });

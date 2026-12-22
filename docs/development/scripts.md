@@ -145,7 +145,7 @@ it ended there, and will guess
       "did": {
         "did": "ran_to",
         "line": 40,
-        "armed_as": 1,
+        "armed_as": 2147483647,
         "landed": { "landed": "stopped", "to": { "stop": 2, "…": "…" } },
         "disarmed": { "disarmed": "removed" }
       }

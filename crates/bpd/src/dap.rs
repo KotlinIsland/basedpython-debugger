@@ -276,6 +276,7 @@ impl Engine {
     fn attached(&self, debuggee: Arc<Turns<Debuggee>>, session: SessionId) -> Attached {
         self.shared.taken_up(session);
         Attached {
+            left: false,
             debuggee,
             shared: Arc::clone(&self.shared),
             session,
@@ -481,11 +482,13 @@ struct Attached {
     debuggee: Arc<Turns<Debuggee>>,
     shared: Arc<Shared>,
     session: SessionId,
+    /// whether the client this is for has gone, which is said once
+    left: bool,
 }
 
 impl Drop for Attached {
     fn drop(&mut self) {
-        self.shared.let_go(self.session);
+        Session::left(self);
     }
 }
 
@@ -535,6 +538,12 @@ impl Session for Attached {
 
     fn announced(&mut self, stops: &[Stop]) {
         self.shared.announced(self.session, stops);
+    }
+
+    fn left(&mut self) {
+        if !std::mem::replace(&mut self.left, true) {
+            self.shared.let_go(self.session);
+        }
     }
 
     fn interrupt(&self) -> Result<Box<dyn bpd_dap::Interrupt>, Failed> {

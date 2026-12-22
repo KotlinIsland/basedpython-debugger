@@ -104,6 +104,9 @@ impl Session for Willing {
     /// have been told
     fn announced(&mut self, _: &[Stop]) {}
 
+    /// and nobody to be told that the client has gone
+    fn left(&mut self) {}
+
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(Reaching))
     }
@@ -220,6 +223,9 @@ impl Session for Losing {
     /// this fake has one front end, so there is nobody to wait for the client to
     /// have been told
     fn announced(&mut self, _: &[Stop]) {}
+
+    /// and nobody to be told that the client has gone
+    fn left(&mut self) {}
 
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(Reaching))

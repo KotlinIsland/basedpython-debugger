@@ -23,125 +23,175 @@
 //! the whole of it, including the removal, and the transcript says what was
 //! armed and what became of it. the one case where it cannot be taken off is
 //! reported as [`Disarmed::StillArmed`] rather than left to be discovered
+//!
+//! ## it does not keep the engine to itself
+//!
+//! a script waits for the program for as long as its budget allows, and it can
+//! be one front end's while another is at the same engine. so it is handed a
+//! [`Driving`] rather than the debuggee: between two looks at the program, and
+//! between two steps, whoever runs the script may let go of the debuggee, take
+//! it back, and say that nobody is waiting for the transcript any more. what
+//! another front end did meanwhile is found the way anything the program did is
+//! — a stop it read is among the held ones, a thread it let go is a refusal
 
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bpd_core::{
     Answered, At, Binding, Bound, Budget, Content, Detail, Did, Disarmed, Evaluated, FrameId,
     Halted, HitCondition, Landed, Outcome, Predicate, Record, Refusal, Reporting, Resolved,
-    Running, Script, SourceBreakpoint, Step, StepKind, Stop, StopReason, Transcript, Which,
-    exit_code,
+    Running, Script, SessionId, SourceBreakpoint, Step, StepKind, Stop, StopReason, Transcript,
+    Which, exit_code,
 };
 
-use super::Debuggee;
+use bpd_protocol::message::{FromAgent, FromEngine};
+
+use super::{Attached, Debuggee, unexpected};
 use crate::{Error, Result};
 
-impl Debuggee {
-    /// run a whole debug script against the thread `stop` holds
+/// whoever runs a debug script, and has the debuggee while they do
+pub trait Driving {
+    /// the debuggee, which is the script's until [`Self::between`] is called
+    fn debuggee(&mut self) -> &mut Debuggee;
+
+    /// how long the script may wait for the program before [`Self::between`] is
+    /// called again, or `None` for as long as it takes
+    fn patience(&self) -> Option<Duration>;
+
+    /// between two steps, or two looks at a program that is running
     ///
-    /// the transcript is the answer, whatever became of the script. an error
-    /// out of here describes `bpd`'s own machinery — a socket, a process —
-    /// rather than the program, because everything the *program* did is a
-    /// record
-    pub(super) fn execute(
-        &mut self,
-        at: usize,
-        stop: u64,
-        script: &Script,
-        reporting: &mut dyn Reporting,
-    ) -> Result<Transcript> {
-        // examined before anything is touched. that a step tree can be read
-        // before it runs is the whole reason it is not submitted python
-        script
-            .examine()
-            .map_err(|reason| bpd_core::Error::ScriptRefused { reason })?;
+    /// the debuggee may be let go of here and taken back. `false` is nobody
+    /// waiting for the transcript any more, and the script does nothing further
+    fn between(&mut self) -> bool;
+}
 
-        let cursor = self.attached[at]
-            .held
-            .iter()
-            .find(|held| held.stop == stop)
-            .cloned()
-            .ok_or_else(|| bpd_core::Error::Refused {
-                reason: Refusal::NoSuchStop {
-                    stop,
-                    held: self.attached[at]
-                        .held
-                        .iter()
-                        .map(|held| held.stop)
-                        .collect(),
-                },
-            })?;
-
-        let own = own_id(&self.attached[at].armed, script)?;
-        let at_most = script.at_most();
-        let mut run = Run {
-            debuggee: self,
-            at,
-            reporting,
-            budget: script.budget,
-            until: Instant::now() + script.budget.wall(),
-            cursor,
-            records: Vec::new(),
-            rebound: Vec::new(),
-            bytes: 0,
-            spent: 0,
-            own,
-            doing: "the script",
-        };
-
-        let outcome = match run.block(&script.steps, "")? {
-            Flow::Carry => Outcome::Ran,
-            Flow::Over(outcome) => outcome,
-        };
-        Ok(Transcript {
-            at_most,
-            bytes: run.bytes,
-            records: run.records,
-            rebound: run.rebound,
-            outcome,
-        })
+/// the only front end there is, which keeps the debuggee throughout
+impl Driving for Debuggee {
+    fn debuggee(&mut self) -> &mut Debuggee {
+        self
     }
+
+    fn patience(&self) -> Option<Duration> {
+        None
+    }
+
+    fn between(&mut self) -> bool {
+        true
+    }
+}
+
+/// what an abandoned script is called
+const SCRIPT: &str = "a debug script";
+
+/// the session a script runs against, found again every time
+///
+/// another front end can have taken a session up or given one back since, so
+/// its place in the list is not something to keep
+fn attached(driving: &mut dyn Driving, session: SessionId) -> Result<&mut Attached> {
+    let debuggee = driving.debuggee();
+    let at = place(debuggee, session)?;
+    Ok(&mut debuggee.attached[at])
+}
+
+fn place(debuggee: &Debuggee, session: SessionId) -> Result<usize> {
+    let id = bpd_core::only_session(&debuggee.sessions(), Some(session), SCRIPT)?;
+    Ok(debuggee.index_of(id))
+}
+
+/// run a whole debug script against the thread `stop` holds
+///
+/// the transcript is the answer, whatever became of the script. an error out of
+/// here describes `bpd`'s own machinery — a socket, a process — rather than the
+/// program, because everything the *program* did is a record. the one other is
+/// [`Error::Abandoned`], when [`Driving::between`] says nobody is waiting
+pub fn run_script(
+    driving: &mut dyn Driving,
+    session: SessionId,
+    stop: u64,
+    script: &Script,
+    reporting: &mut dyn Reporting,
+) -> Result<Transcript> {
+    // examined before anything is touched. that a step tree can be read before
+    // it runs is the whole reason it is not submitted python
+    script
+        .examine()
+        .map_err(|reason| bpd_core::Error::ScriptRefused { reason })?;
+
+    let on = attached(driving, session)?;
+    let cursor = on
+        .held
+        .iter()
+        .find(|held| held.stop == stop)
+        .cloned()
+        .ok_or_else(|| bpd_core::Error::Refused {
+            reason: Refusal::NoSuchStop {
+                stop,
+                held: on.held.iter().map(|held| held.stop).collect(),
+            },
+        })?;
+    if on.scripted {
+        return Err(bpd_core::Error::ScriptRefused {
+            reason: bpd_core::script::Refused::AnotherIsRunning,
+        }
+        .into());
+    }
+
+    on.scripted = true;
+
+    let mut run = Run {
+        own: own_id(&on.armed),
+        driving,
+        session,
+        reporting,
+        budget: script.budget,
+        until: Instant::now() + script.budget.wall(),
+        cursor,
+        records: Vec::new(),
+        rebound: Vec::new(),
+        bytes: 0,
+        spent: 0,
+        doing: "the script",
+    };
+
+    let walked = run.block(&script.steps, "");
+    if walked.is_err() {
+        // there will be no transcript to carry them, and they are about the
+        // client's own breakpoints: the next look at the program reports them
+        let rebound = std::mem::take(&mut run.rebound);
+        if let Ok(on) = attached(run.driving, session) {
+            on.pending_rebinds.splice(0..0, rebound);
+        }
+    }
+    let left = run.leave();
+    let outcome = match (walked, left) {
+        (Ok(Flow::Carry), left) => left.map(|()| Outcome::Ran)?,
+        (Ok(Flow::Over(outcome)), left) => left.map(|()| outcome)?,
+        // nobody reads why it ended, and what is left behind in the program is
+        // the one thing there is to say
+        (Err(Error::Abandoned { .. }), Err(error)) | (Err(error), _) => return Err(error),
+    };
+    Ok(Transcript {
+        at_most: script.at_most(),
+        bytes: run.bytes,
+        records: run.records,
+        rebound: run.rebound,
+        outcome,
+    })
 }
 
 /// the id a `run_to` arms its own breakpoint under
 ///
 /// one no breakpoint of the client's set uses, so a stop that names it is
-/// unambiguously the script's. a set that already uses the largest id there is
-/// gets the script refused rather than a breakpoint whose reports belong to two
-/// things at once
-fn own_id(armed: &[SourceBreakpoint], script: &Script) -> Result<u32> {
-    let highest = armed
-        .iter()
-        .map(|breakpoint| breakpoint.id)
-        .max()
-        .unwrap_or(0);
-    if highest == u32::MAX {
-        // a script with no `run_to` arms nothing, so a set with no room left in
-        // it is not that script's problem — refusing it would be refusing a
-        // script that works
-        if arms(&script.steps) {
-            return Err(bpd_core::Error::ScriptRefused {
-                reason: bpd_core::script::Refused::NoBreakpointIdLeft { highest },
-            }
-            .into());
-        }
-        return Ok(u32::MAX);
-    }
-    Ok(highest + 1)
-}
-
-/// whether any step of this tree arms a breakpoint of the script's own
-fn arms(steps: &[Step]) -> bool {
-    steps.iter().any(|step| match step {
-        Step::RunTo { .. } => true,
-        Step::If {
-            then, otherwise, ..
-        } => arms(then) || arms(otherwise),
-        Step::While { body, .. } => arms(body),
-        _ => false,
-    })
+/// unambiguously the script's — and from the far end of the ids rather than the
+/// next one, because the client can replace its set while the script waits, and
+/// a client numbers its breakpoints upwards. the far end is where the ids still
+/// fit the signed 32 bits a DAP client may read one into
+fn own_id(armed: &[SourceBreakpoint]) -> u32 {
+    (1..=i32::MAX.unsigned_abs())
+        .rev()
+        .find(|id| !armed.iter().any(|breakpoint| breakpoint.id == *id))
+        .expect("a breakpoint set is held in memory, and two thousand million of them are not")
 }
 
 /// what the executor does after one step
@@ -207,13 +257,12 @@ impl Wanted {
 
 /// one script, part way through
 struct Run<'a> {
-    debuggee: &'a mut Debuggee,
+    driving: &'a mut dyn Driving,
     /// which of the debuggee's sessions this script is running against
     ///
-    /// resolved once, where the script was addressed, so every step of it goes
-    /// to the same process — a script whose steps drifted between sessions
-    /// would be a transcript of two programs
-    at: usize,
+    /// every step of it goes to the same process — a script whose steps drifted
+    /// between sessions would be a transcript of two programs
+    session: SessionId,
     reporting: &'a mut dyn Reporting,
     budget: Budget,
     /// when the wall clock budget runs out
@@ -247,7 +296,36 @@ impl Run<'_> {
         Ok(Flow::Carry)
     }
 
+    /// be done with the session, whatever the script came to
+    ///
+    /// a script that ended part way through a `run_to` has its own breakpoint
+    /// armed in a program that goes on without it. a session that has gone took
+    /// everything with it
+    fn leave(&mut self) -> Result<()> {
+        let debuggee = self.driving.debuggee();
+        if !debuggee.sessions().contains(&self.session) {
+            return Ok(());
+        }
+        let on = attached(self.driving, self.session)?;
+        on.scripted = false;
+        if on.own.take().is_none() {
+            return Ok(());
+        }
+        let set = on.armed.clone();
+        on.resolve_breakpoints(set, self.reporting).map(|_| ())
+    }
+
+    /// let somebody else have the debuggee, or stop because nobody is waiting
+    fn yielded(&mut self) -> Result<()> {
+        if self.driving.between() {
+            Ok(())
+        } else {
+            Err(Error::Abandoned { wanted: SCRIPT })
+        }
+    }
+
     fn one(&mut self, step: &Step, path: &str) -> Result<Flow> {
+        self.yielded()?;
         self.doing = step.name();
         match step {
             Step::If {
@@ -322,7 +400,7 @@ impl Run<'_> {
     fn stepped(&mut self, kind: StepKind, path: &str, from: At) -> Result<Flow> {
         let stop = self.cursor.stop;
         if let Err(error) =
-            self.debuggee.attached[self.at].step_thread(stop, kind, None, self.reporting)
+            attached(self.driving, self.session)?.step_thread(stop, kind, None, self.reporting)
         {
             return self.refused(path, from, error);
         }
@@ -332,7 +410,7 @@ impl Run<'_> {
 
     fn carried_on(&mut self, path: &str, from: At) -> Result<Flow> {
         let thread = self.cursor.thread;
-        let letting = self.debuggee.attached[self.at].let_go(
+        let letting = attached(self.driving, self.session)?.let_go(
             Which::Named {
                 threads: vec![thread],
             },
@@ -380,10 +458,11 @@ impl Run<'_> {
 
     fn walked(&mut self, top: Option<u32>, path: &str, from: At) -> Result<Flow> {
         let stop = self.cursor.stop;
-        let walked = match self.debuggee.attached[self.at].walk_stack(stop, top, self.reporting) {
-            Ok(walked) => walked,
-            Err(error) => return self.refused(path, from, error),
-        };
+        let walked =
+            match attached(self.driving, self.session)?.walk_stack(stop, top, self.reporting) {
+                Ok(walked) => walked,
+                Err(error) => return self.refused(path, from, error),
+            };
         Ok(self.then(
             path,
             from,
@@ -407,8 +486,8 @@ impl Run<'_> {
         path: &str,
         from: At,
     ) -> Result<Flow> {
-        let mut set = self.debuggee.attached[self.at].armed.clone();
-        set.push(SourceBreakpoint {
+        let on = attached(self.driving, self.session)?;
+        on.own = Some(SourceBreakpoint {
             id: self.own,
             file: file.to_path_buf(),
             line,
@@ -422,11 +501,14 @@ impl Run<'_> {
             suspend: bpd_core::Suspend::Thread,
         });
 
-        let resolved =
-            match self.debuggee.attached[self.at].resolve_breakpoints(set, self.reporting) {
-                Ok(resolved) => resolved,
-                Err(error) => return self.refused(path, from, error),
-            };
+        let set = on.armed.clone();
+        let resolved = match on.send_breakpoints(set, self.reporting) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                on.own = None;
+                return self.refused(path, from, error);
+            }
+        };
         let binding = resolved
             .into_iter()
             .find(|entry| entry.id == self.own)
@@ -458,14 +540,35 @@ impl Run<'_> {
         }
 
         let thread = self.cursor.thread;
-        let letting = self.debuggee.attached[self.at].let_go(
+        let letting = attached(self.driving, self.session)?.let_go(
             Which::Named {
                 threads: vec![thread],
             },
             self.reporting,
         );
-        if let Err(error) = letting {
-            return self.refused(path, from, error);
+        match letting {
+            Ok(_) => {}
+            // the thread is not the script's to run any more, and the breakpoint
+            // is still its own to take off
+            Err(Error::Session(refused)) => {
+                let disarmed = self.put_the_set_back(file, line, Disarmed::Removed)?;
+                return Ok(self.then(
+                    path,
+                    from,
+                    Did::RanTo {
+                        file: file.to_path_buf(),
+                        line,
+                        armed_as: self.own,
+                        binding,
+                        landed: None,
+                        disarmed,
+                    },
+                    Some(halted(Halted::Refused {
+                        reason: refused.to_string(),
+                    })),
+                ));
+            }
+            Err(error) => return Err(error),
         }
 
         let (landed, ending) = self.what_happened(Wanted::Breakpoint(self.own))?;
@@ -512,11 +615,13 @@ impl Run<'_> {
     /// it, and anything that changed about it while the program ran arrived as
     /// a rebinding on the wait that saw it
     fn put_the_set_back(&mut self, file: &Path, line: u32, done: Disarmed) -> Result<Disarmed> {
-        let set = self.debuggee.attached[self.at].armed.clone();
-        match self.debuggee.attached[self.at].resolve_breakpoints(set, self.reporting) {
+        let on = attached(self.driving, self.session)?;
+        on.own = None;
+        let set = on.armed.clone();
+        match on.resolve_breakpoints(set, self.reporting) {
             Ok(resolved) => {
                 debug_assert!(
-                    resolved.len() == self.debuggee.attached[self.at].armed.len(),
+                    resolved.len() == on.armed.len(),
                     "the set that went back is the one the client asked for"
                 );
                 Ok(done)
@@ -666,13 +771,32 @@ impl Run<'_> {
             stop: self.cursor.stop,
             depth: frame,
         };
-        self.debuggee.attached[self.at].evaluate_in(
-            frame,
-            expression,
-            detail,
-            false,
-            self.reporting,
-        )
+        let ticket = attached(self.driving, self.session)?.send_aside(
+            self.cursor.stop,
+            FromEngine::Evaluate {
+                frame,
+                expression: expression.to_string(),
+                detail,
+                statements: false,
+            },
+        )?;
+        loop {
+            let patience = self.driving.patience();
+            let answer =
+                attached(self.driving, self.session)?.collect(ticket, patience, self.reporting)?;
+            match answer {
+                Some(FromAgent::Evaluated { result, .. }) => return Ok(result),
+                Some(FromAgent::Refused { reason }) => {
+                    return Err(bpd_core::Error::Refused { reason }.into());
+                }
+                Some(other) => return Err(unexpected(&other, "the value of an expression")),
+                None => {}
+            }
+            if let Err(abandoned) = self.yielded() {
+                attached(self.driving, self.session)?.let_go_of(ticket);
+                return Err(abandoned);
+            }
+        }
     }
 
     // ---- letting the thread go -------------------------------------------
@@ -683,11 +807,41 @@ impl Run<'_> {
     /// program which never stops is spending exactly that, and a second
     /// deadline per step would be a second place to say the same thing
     fn what_happened(&mut self, wanted: Wanted) -> Result<(Landed, Option<Ending>)> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        let ran = self
-            .debuggee
-            .wait_for(self.at, Some(left), self.reporting)?;
-        self.keep_rebindings(&ran);
+        // what is news to the script is what comes after it let its thread go,
+        // whoever reads it: another front end's look can be what finds the stop
+        let on = attached(self.driving, self.session)?;
+        let known: Vec<u64> = on.held.iter().map(|held| held.stop).collect();
+        let finishings = on.finishing.0;
+
+        let ran = loop {
+            let on = attached(self.driving, self.session)?;
+            if let Some(stop) = on.held.iter().find(|held| !known.contains(&held.stop)) {
+                break Running::Stopped {
+                    stop: stop.clone(),
+                    rebound: Vec::new(),
+                };
+            }
+            if on.finishing.0 > finishings {
+                break Running::Finishing {
+                    threads: on.finishing.1.clone(),
+                    rebound: Vec::new(),
+                };
+            }
+
+            let left = self.until.saturating_duration_since(Instant::now());
+            let slice = self
+                .driving
+                .patience()
+                .map_or(left, |patience| patience.min(left));
+            let debuggee = self.driving.debuggee();
+            let at = place(debuggee, self.session)?;
+            let ran = debuggee.wait_for(at, Some(slice), self.reporting)?;
+            self.keep_rebindings(&ran);
+            if !matches!(ran, Running::StillRunning { .. }) || slice == left {
+                break ran;
+            }
+            self.yielded()?;
+        };
 
         Ok(match ran {
             Running::Stopped { stop, .. } => {

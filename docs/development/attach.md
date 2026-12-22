@@ -335,7 +335,10 @@ giving back, in this order:
     since a catch is a stop and a write arms its landing through
     `sys.monitoring`. a callback that begins once the give back has is told so
     on entry and returns at once. a thread still inside one after 10 s is said, and the tool id is
-    left held rather than freed under it
+    left held rather than freed under it. an expression being evaluated at a stop
+    is such a callback, whichever front end asked, and nothing can end it from
+    outside: measured, a `disconnect` with 4 s of one left was answered in 4 s,
+    and with 29 s left in 12 s, saying the tool id is still held
 4. every code object's events come off, the callbacks are unregistered, and the
     tool id is freed
 

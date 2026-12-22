@@ -217,6 +217,19 @@ pub enum Refusal {
         reason: crate::source_map::Unmapped,
     },
 
+    /// the thread that stop holds is running the program's code for a request
+    /// already made of it
+    ///
+    /// a stop holds one thread, and what is about it is answered on that
+    /// thread. waiting for it would be waiting for as long as an expression
+    /// somebody else asked for takes, so it is said instead
+    Busy {
+        /// the stop that was asked about
+        stop: u64,
+        /// what its thread is answering
+        answering: String,
+    },
+
     /// answering the request raised inside the agent
     ///
     /// nothing about what was asked was wrong, and nothing about the program
@@ -398,6 +411,14 @@ impl std::fmt::Display for Refusal {
                 formatter,
                 "{frame} is reported as basedpython source and cannot be moved \
                  to that line of it: {reason}"
+            ),
+            Self::Busy { stop, answering } => write!(
+                formatter,
+                "the thread stop {stop} holds is still answering {answering}, \
+                 which is running the program's code on it. what is about that \
+                 stop is answered on that thread and nowhere else, so ask again \
+                 once it is done. letting the thread go is taken now and happens \
+                 then"
             ),
             Self::CouldNotAnswer { wanted, error } => write!(
                 formatter,
@@ -642,6 +663,18 @@ mod tests {
                     "has no `fork`",
                     "bpd does have the other mechanism",
                     "for want of evidence",
+                ],
+            ),
+            (
+                Refusal::Busy {
+                    stop: 4,
+                    answering: "the evaluation".to_string(),
+                },
+                vec![
+                    "stop 4",
+                    "the evaluation",
+                    "ask again",
+                    "letting the thread go",
                 ],
             ),
             (

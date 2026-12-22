@@ -707,15 +707,39 @@ lines end in `\r\n`, and a blank one ends the block. after it both ways are what
 handshake, so its first line can be the `tools/call`
 
 nothing is remembered on a connection. one per call and one kept open are the
-same to bpd, calls on one connection are answered in order, and calls on several
-are answered at once — which is how one waits for the program while another reads
-it. what the program printed between two calls rides the next answer, whichever
+same to bpd, calls on one connection are answered in order, and a call on another
+does not wait for them — which is how one waits for the program while another
+reads it. what the program printed between two calls rides the next answer, whichever
 connection that is on
 
 **hanging up abandons the call.** a client that closes its end, or only its
 writing half, is one that has stopped waiting: a `wait` in flight is answered as
 abandoned, and nothing about the program changes. a thread the call had let go
 stays let go, and the stop it comes to is there for the next `wait`
+
+two calls run the program's own code for as long as it takes, and neither holds
+up the IDE or another connection meanwhile:
+
+- **`run_script`** hands the engine over between two looks at the program. when
+    its caller hangs up it goes no further: the step it was in is the last, and
+    the breakpoint a `run_to` had armed is taken off. one runs at a time against a
+    session, and a second is refused, since each would read the other's stops as
+    its own
+- **`evaluate`** runs its expression on the held thread, and **python code cannot
+    be stopped from outside**. hanging up abandons the answer and not the
+    expression. until it ends, whatever else is about that stop — the IDE's own
+    `variables` and `stackTrace` included — is refused saying the thread is still
+    answering, and a resume is taken at once and happens when it ends. everything
+    about the rest of the program is answered as usual
+
+**the editor's end comes first.** a `terminate` or a `disconnect` reaches a program
+that is part way through either, and a program with a handler for `SIGTERM` ends
+through it. an expression that never lets a signal be handled — a long call into C
+that does not check for one — is ended by the kill at the end of
+[the grace](dap.md#ending-the-program), as the same code would be outside bpd
+
+when the editor goes and the program runs on, every call here is answered as over
+rather than left to its deadline
 
 ### what an IDE lists before there is a session
 
@@ -748,6 +772,11 @@ the person and the agent act on one program, and each is shown what the other di
     [what the adapter sends](dap.md#when-the-session-has-another-front-end)
 - **a stop the person makes is `wait`'s.** at once when it is held already and
     no answer has returned it, whether it was a breakpoint, a step or a pause
+- **a stop somebody ends is still said.** the person can let a thread go between a
+    control tool finding its stop and reading its stack. the answer is the stop
+    all the same, with `frames_unread` in the place of `frames` saying why there
+    are none — or `world_unread` in the place of `world`, when the rest of the
+    program was to be held for it
 - **a report reaches both.** a logpoint's record, a child started, an event a
     catchpoint missed and what the program printed are the editor's and the next
     answer's, whichever of the two read them

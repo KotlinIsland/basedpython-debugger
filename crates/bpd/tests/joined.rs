@@ -36,10 +36,51 @@ raise SystemExit(3)
 const RUNNING: &str = r#"import os, time
 
 n = 0
-while not os.path.exists("go"):
+while not os.path.exists(os.path.join(os.path.dirname(__file__), "go")):
     n += 1
     time.sleep(0.005)
 "#;
+
+/// a program that says so when it is asked to end, and ends the way it chose
+const TIDY: &str = r#"import os, signal, sys, time
+
+
+def tidy(*_):
+    print("tidied up", flush=True)
+    sys.exit(4)
+
+
+signal.signal(signal.SIGTERM, tidy)
+here = os.path.dirname(__file__)
+n = 0
+while not os.path.exists(os.path.join(here, "go")):
+    n += 1
+    time.sleep(0.005)
+"#;
+
+/// every tool a joined connection may not use
+const EXPECTED_WITHHELD: [&str; 11] = [
+    "launch",
+    "attach",
+    "detach",
+    "terminate",
+    "set_breakpoints",
+    "set_exception_breakpoints",
+    "set_catchpoints",
+    "set_data_breakpoints",
+    "debug_children",
+    "just_my_code",
+    "watch_recompositions",
+];
+
+/// an expression that takes far longer than anybody at an IDE waits
+const SLOW: &str = "__import__('threading').Event().wait(45)";
+
+/// what the IDE is answered within while an agent's expression runs
+///
+/// an answer is tens of milliseconds away on an idle machine. what is being
+/// told apart is that and [`SLOW`], on a machine that is doing other things
+const PROMPT: Duration = Duration::from_secs(20);
 
 // ---- the two of them on one session ------------------------------------
 
@@ -414,6 +455,237 @@ fn the_editor_ending_the_session_answers_the_call_that_was_waiting_on_it() {
 
 #[cfg(unix)]
 #[test]
+fn the_editor_letting_the_program_run_on_ends_what_joined_its_session() {
+    let fixture = Fixture::new("joined", RUNNING);
+    let mut ide = Ide::start();
+    ide.debug(&fixture, &[]);
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    let waiting = agent.send_call("wait", &serde_json::json!({ "deadline_ms": 600_000 }));
+    let mut other = ide.agent();
+    other.session.clone_from(&agent.session);
+
+    ide.request(
+        "disconnect",
+        &serde_json::json!({ "terminateDebuggee": false }),
+    );
+    let answered = agent.answer_to(waiting);
+    assert_eq!(answered["result"]["isError"], true, "{answered}");
+    assert!(
+        Agent::text(&answered).contains("nothing is reading what its program does"),
+        "{answered}"
+    );
+    let refused = other.failure("pause", &serde_json::json!({ "deadline_ms": 600_000 }));
+    assert!(refused.contains("has gone"), "{refused}");
+
+    // the program is still running, which is what the answers above are about
+    let adapter = ide.adapter.as_mut().expect("the first client's adapter");
+    assert!(
+        adapter
+            .try_wait()
+            .expect("the adapter is a real child")
+            .is_none(),
+        "the program ended, so nothing above was about one that runs on"
+    );
+    std::fs::write(fixture.directory().join("go"), "").expect("the fixture is writable");
+    let mut adapter = ide.adapter.take().expect("the first client's adapter");
+    assert!(ended(&mut adapter).success());
+}
+
+// ---- an agent that does not get in the person's way ------------------------
+
+#[test]
+fn every_stop_an_agent_makes_reaches_an_editor_that_is_asking_about_the_last() {
+    const STEPS: usize = 60;
+    let program = format!(
+        "def f():\n    x = 0\n{}    return x\n\n\nf()\n",
+        "    x += 1\n".repeat(STEPS + 10)
+    );
+    let fixture = Fixture::new("joined", &program);
+    let mut ide = Ide::start();
+    ide.debug(&fixture, &[2]);
+    let thread = ide.event("stopped")["body"]["threadId"].clone();
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    agent.call("wait", &serde_json::json!({ "deadline_ms": 30_000 }));
+
+    let stepping = std::thread::spawn(move || {
+        for _ in 0..STEPS {
+            let stepped = agent.call("step_over", &serde_json::json!({ "deadline_ms": 30_000 }));
+            assert_eq!(stepped["outcome"], "stopped", "{stepped}");
+        }
+    });
+    // what an IDE does at a stop, over and over: the requests and the steps
+    // interleave every way there is
+    while !stepping.is_finished() {
+        ide.request("threads", &serde_json::json!({}));
+        ide.request("threads", &serde_json::json!({ "threadId": thread }));
+    }
+    stepping.join().expect("every step landed");
+    ide.request("threads", &serde_json::json!({}));
+    let count = |event: &str| {
+        ide.seen
+            .iter()
+            .filter(|message| message["event"] == event)
+            .count()
+    };
+    assert_eq!(
+        (count("continued"), count("stopped")),
+        (STEPS, STEPS + 1),
+        "each step is one run and one stop, and none of them was the IDE's"
+    );
+    ide.disconnect();
+}
+
+#[test]
+fn a_client_that_reads_nothing_does_not_keep_the_adapter() {
+    let fixture = Fixture::new("joined", RUNNING);
+    let mut ide = Ide::start();
+    ide.debug(&fixture, &[]);
+    let mut agent = ide.agent();
+    // answers enough to fill whatever the two sockets hold between them, so
+    // that the thread writing them is blocked in the middle of one
+    for _ in 0..100 {
+        agent.send("tools/list", &serde_json::json!({}));
+    }
+    let mut first = [0; 1];
+    agent
+        .socket
+        .peek(&mut first)
+        .expect("the first answer has started to arrive");
+    std::thread::sleep(Duration::from_secs(1));
+    ide.disconnect();
+    drop(agent);
+}
+
+/// a program held at a line of its loop, and what an agent has under way there
+fn held_with(tool: &str, arguments: &serde_json::Value) -> (Fixture, Ide, Agent, u64) {
+    let fixture = Fixture::new("joined", TIDY);
+    let mut ide = Ide::start();
+    ide.debug(&fixture, &[line_of(TIDY, "n += 1")]);
+    ide.event("stopped");
+    ide.breakpoints(&fixture, &[]);
+    let mut agent = ide.agent();
+    agent.find_the_session();
+    let mut arguments = arguments.clone();
+    if tool == "run_script" {
+        arguments["steps"][0]["file"] = fixture.path().display().to_string().into();
+    }
+    let sent = agent.send_call(tool, &arguments);
+    // long enough for it to be under way, which nothing says from outside
+    std::thread::sleep(Duration::from_secs(1));
+    (fixture, ide, agent, sent)
+}
+
+/// a script that waits for something that never happens
+fn never(condition: &str) -> serde_json::Value {
+    serde_json::json!({
+        "steps": [{ "step": "run_to", "line": line_of(TIDY, "n += 1"), "condition": condition }],
+        "budget": { "steps": 5, "wall_ms": 45_000, "bytes": 65536 },
+    })
+}
+
+/// the person presses Stop, and the program ends the way it means to
+#[cfg(unix)]
+fn stopped_by_the_person(mut ide: Ide) {
+    ide.request("terminate", &serde_json::json!({}));
+    assert_eq!(
+        ide.event("exited")["body"]["exitCode"],
+        4,
+        "the program was killed rather than let end: {:#?}",
+        ide.seen
+    );
+    assert!(ide.printed().contains("tidied up"), "{}", ide.printed());
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_the_program_its_own_way_while_an_agents_expression_runs() {
+    let (_fixture, ide, _agent, _) =
+        held_with("evaluate", &serde_json::json!({ "expression": SLOW }));
+    stopped_by_the_person(ide);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_the_program_its_own_way_while_an_agents_script_runs() {
+    let (_fixture, ide, _agent, _) = held_with("run_script", &never("n < 0"));
+    stopped_by_the_person(ide);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_ends_the_program_its_own_way_while_the_editors_expression_runs() {
+    let (_fixture, mut ide, _agent, _) = held_with("threads", &serde_json::json!({}));
+    let frame = ide.frame();
+    ide.send(
+        "evaluate",
+        &serde_json::json!({ "expression": SLOW, "frameId": frame }),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    stopped_by_the_person(ide);
+}
+
+#[test]
+fn an_expression_whose_caller_hung_up_is_let_be_and_the_thread_said_to_be_busy() {
+    let (_fixture, mut ide, agent, _) = held_with(
+        "evaluate",
+        &serde_json::json!({ "expression": "__import__('time').sleep(12) or 'slept'" }),
+    );
+    let session = agent.session.clone();
+    let began = Instant::now();
+    ide.request("threads", &serde_json::json!({}));
+    drop(agent);
+
+    let mut next = ide.agent();
+    next.session = session;
+    let busy = next.failure("evaluate", &serde_json::json!({ "expression": "n" }));
+    assert!(
+        busy.contains("is still answering") && began.elapsed() < Duration::from_secs(10),
+        "after {:?}: {busy}",
+        began.elapsed()
+    );
+
+    // it ends when the program's code does, and what it may have written is
+    // said to the IDE, whose variables view is from before it
+    let area = ide.event("invalidated");
+    assert!(area["body"]["areas"].is_array(), "{area}");
+    let after = next.call("evaluate", &serde_json::json!({ "expression": "1 + 1" }));
+    assert_eq!(after["result"]["value"]["content"]["text"], "2", "{after}");
+    ide.disconnect();
+}
+
+#[test]
+fn a_script_whose_caller_hung_up_ends_and_leaves_no_breakpoint_behind() {
+    let (fixture, mut ide, agent, _) = held_with(
+        "run_script",
+        &never("os.path.exists(os.path.join(here, 'armed'))"),
+    );
+    let began = Instant::now();
+    ide.request("threads", &serde_json::json!({}));
+    assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+    drop(agent);
+    std::thread::sleep(Duration::from_secs(2));
+
+    // what it was waiting for happens, and nothing is waiting for it
+    std::fs::write(fixture.directory().join("armed"), "").expect("the fixture is writable");
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::write(fixture.directory().join("go"), "").expect("the fixture is writable");
+    ide.event("exited");
+    let stops = ide
+        .seen
+        .iter()
+        .filter(|message| message["event"] == "stopped")
+        .count();
+    assert_eq!(
+        stops, 1,
+        "the script's breakpoint outlived it: {:#?}",
+        ide.seen
+    );
+    ide.disconnect();
+}
+
+#[test]
 fn an_agent_reaches_a_debugged_child_once_the_editor_has_taken_it_up() {
     const FORKS: &str = r"import os
 import signal
@@ -489,6 +761,14 @@ fn every_withheld_tool_is_refused_by_name_with_the_reason() {
     ide.event("stopped");
     let mut agent = ide.agent();
     agent.find_the_session();
+
+    // written out, because the list everything else here reads is the one that
+    // decides it: a tool that left it by accident would leave every check too
+    let withheld: Vec<&str> = bpd_mcp::WITHHELD
+        .iter()
+        .map(|withheld| withheld.name)
+        .collect();
+    assert_eq!(withheld, EXPECTED_WITHHELD);
 
     for withheld in bpd_mcp::WITHHELD {
         let refused = agent.failure(withheld.name, &serde_json::json!({}));
@@ -770,7 +1050,28 @@ impl Ide {
             .collect()
     }
 
+    /// the frame the one held thread is at
+    #[cfg(unix)]
+    fn frame(&mut self) -> serde_json::Value {
+        let threads = self.request("threads", &serde_json::json!({}));
+        let thread = threads["body"]["threads"][0]["id"].clone();
+        let stack = self.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+        stack["body"]["stackFrames"][0]["id"].clone()
+    }
+
+    /// send a request, and read its answer
     fn request(&mut self, command: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let sent = self.send(command, arguments);
+        loop {
+            let message = self.next_message();
+            if message["type"] == "response" && message["request_seq"] == sent {
+                assert_eq!(message["success"], true, "`{command}` failed: {message}");
+                return message;
+            }
+        }
+    }
+
+    fn send(&mut self, command: &str, arguments: &serde_json::Value) -> u64 {
         self.seq += 1;
         let sent = self.seq;
         let body = serde_json::json!({
@@ -788,13 +1089,7 @@ impl Ide {
             body.len()
         )
         .expect("the adapter is reading its end");
-        loop {
-            let message = self.next_message();
-            if message["type"] == "response" && message["request_seq"] == sent {
-                assert_eq!(message["success"], true, "`{command}` failed: {message}");
-                return message;
-            }
-        }
+        sent
     }
 
     /// the next `event` that has not been looked at, whether it has arrived yet
@@ -849,19 +1144,22 @@ impl Ide {
             "disconnect",
             &serde_json::json!({ "terminateDebuggee": true }),
         );
-        let mut adapter = self.adapter.take().expect("the first client disconnects");
-        let deadline = Instant::now() + PATIENCE;
-        while adapter
-            .try_wait()
-            .expect("the adapter is a real child")
-            .is_none()
-        {
-            if Instant::now() > deadline {
-                end(&mut adapter);
-                panic!("`bpd dap` did not end after its first client disconnected");
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        ended(&mut self.adapter.take().expect("the first client disconnects"));
+    }
+}
+
+/// how the adapter exited, which it does by itself
+fn ended(adapter: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(status) = adapter.try_wait().expect("the adapter is a real child") {
+            return status;
         }
+        if Instant::now() > deadline {
+            end(adapter);
+            panic!("`bpd dap` did not end after its first client disconnected");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

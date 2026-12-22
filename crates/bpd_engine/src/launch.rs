@@ -17,6 +17,7 @@
 //! which form is requested reaches the agent in the environment, beside the
 //! target, because `-c` leaves no room for anything structured
 
+mod aside;
 mod query;
 mod script;
 
@@ -36,6 +37,9 @@ use bpd_core::{
 };
 use bpd_protocol::env;
 use bpd_protocol::message::{FromAgent, FromEngine, Remapping};
+
+pub use aside::Asking;
+pub use script::{Driving, run_script};
 
 use crate::ending::Started;
 use crate::{Error, Interrupt, Listener, Result, Session, agent, mapping};
@@ -233,6 +237,26 @@ struct Attached {
     /// wait for the reason a log record is: a data breakpoint's silence is
     /// read as a place nobody wrote
     pending_unheld: Vec<Unheld>,
+    /// the program was found finishing with these threads held while something
+    /// else was waited for, and no wait has said so yet
+    pending_finishing: Option<Vec<u64>>,
+    /// the threads the program was last found finishing with, and how many
+    /// times it has been — whoever read it
+    ///
+    /// a debug script gives the engine up while it waits, so another front
+    /// end's wait can be what reads this one
+    finishing: (u64, Vec<u64>),
+    /// the breakpoint a debug script's `run_to` has armed for itself, while it
+    /// has
+    ///
+    /// beside [`Self::armed`] and sent with it every time: the client can
+    /// replace its own set while the script waits, and a replacement that took
+    /// this one off would leave the script waiting for a stop nothing makes
+    own: Option<SourceBreakpoint>,
+    /// whether a debug script is part way through against this session
+    scripted: bool,
+    /// what was asked of held threads without waiting for the answers
+    asides: aside::Asides,
     /// the verified source map this session's breakpoints go through
     ///
     /// `None` is the ordinary case — a program written in python has nothing to
@@ -450,10 +474,11 @@ impl Debuggee {
         request: Request,
         reporting: &mut dyn Reporting,
     ) -> Result<Response> {
+        let id = self.attached[at].session.id();
         match request {
-            Request::RunScript { stop, script } => Ok(Response::Transcript(
-                self.execute(at, stop, &script, reporting)?,
-            )),
+            Request::RunScript { stop, script } => Ok(Response::Transcript(run_script(
+                self, id, stop, &script, reporting,
+            )?)),
             Request::Query { stop, query } => Ok(Response::State(
                 self.attached[at].describe(stop, &query, reporting)?,
             )),
@@ -1509,29 +1534,11 @@ impl Debuggee {
         deadline: Option<Duration>,
         reporting: &mut dyn Reporting,
     ) -> Result<Running> {
-        for record in self.attached[at].pending_logs.drain(..) {
-            reporting.logged(record);
-        }
-        for child in self.attached[at].pending_spawns.drain(..) {
-            reporting.spawned(child);
-        }
-        for blindspot in self.attached[at].pending_blind.drain(..) {
-            reporting.blind_to(blindspot);
-        }
-        for joined in self.attached[at].pending_joined.drain(..) {
-            reporting.attached(joined);
-        }
-        for recomposed in self.attached[at].pending_recomposed.drain(..) {
-            reporting.recomposed(recomposed);
-        }
-        for missed in self.attached[at].pending_missed.drain(..) {
-            reporting.missed(missed);
-        }
-
-        for unheld in self.attached[at].pending_unheld.drain(..) {
-            reporting.unheld(unheld);
-        }
+        self.attached[at].say_what_was_kept(reporting);
         let mut rebound = std::mem::take(&mut self.attached[at].pending_rebinds);
+        if let Some(threads) = self.attached[at].pending_finishing.take() {
+            return Ok(Running::Finishing { threads, rebound });
+        }
 
         let started = Instant::now();
         let until = deadline.map(|deadline| started + deadline);
@@ -1582,10 +1589,16 @@ impl Debuggee {
                     return Ok(Running::Stopped { stop, rebound });
                 }
                 Some(FromAgent::Finishing { held }) => {
+                    self.attached[at].found_finishing(&held);
                     return Ok(Running::Finishing {
                         threads: held,
                         rebound,
                     });
+                }
+                // the answer to something another front end asked of a held
+                // thread, kept for it to collect
+                Some(FromAgent::Aside { stop, answer }) => {
+                    self.attached[at].asides.arrived(stop, *answer);
                 }
                 Some(FromAgent::BreakpointsResolved { resolved }) => {
                     rebound.extend(resolved);
@@ -1675,6 +1688,11 @@ impl Attached {
             pending_recomposed: Vec::new(),
             pending_missed: Vec::new(),
             pending_unheld: Vec::new(),
+            pending_finishing: None,
+            finishing: (0, Vec::new()),
+            own: None,
+            scripted: false,
+            asides: aside::Asides::none(),
             map: None,
             mapped: false,
             snapshots: Vec::new(),
@@ -1704,12 +1722,28 @@ impl Attached {
         Ok(bpd_core::only_stop(&self.held, self.exit_code()?, wanted)?)
     }
 
+    /// replace the client's breakpoints, and say how each of them resolved
     fn resolve_breakpoints(
         &mut self,
         breakpoints: Vec<SourceBreakpoint>,
         reporting: &mut dyn Reporting,
     ) -> Result<Vec<Resolved>> {
+        let own = self.own.as_ref().map(|own| own.id);
+        let mut resolved = self.send_breakpoints(breakpoints, reporting)?;
+        // a script's own is nobody else's to be told of
+        resolved.retain(|answer| Some(answer.id) != own);
+        Ok(resolved)
+    }
+
+    /// have the agent bind `breakpoints` and a script's own, and nothing else
+    fn send_breakpoints(
+        &mut self,
+        breakpoints: Vec<SourceBreakpoint>,
+        reporting: &mut dyn Reporting,
+    ) -> Result<Vec<Resolved>> {
         const EXPECTED: &str = "the breakpoints to resolve";
+
+        let breakpoints = self.with_its_own(breakpoints);
 
         // every report about a breakpoint, and every stop it causes, names it by
         // this id. two breakpoints sharing one would give the client a single
@@ -1973,25 +2007,7 @@ impl Attached {
         }
         // the session is about to go, and with it everything kept for the
         // client to collect later: it is told now instead
-        for record in self.pending_logs.drain(..) {
-            reporting.logged(record);
-        }
-        for child in self.pending_spawns.drain(..) {
-            reporting.spawned(child);
-        }
-        for blindspot in self.pending_blind.drain(..) {
-            reporting.blind_to(blindspot);
-        }
-        for recomposed in self.pending_recomposed.drain(..) {
-            reporting.recomposed(recomposed);
-        }
-        for missed in self.pending_missed.drain(..) {
-            reporting.missed(missed);
-        }
-
-        for unheld in self.pending_unheld.drain(..) {
-            reporting.unheld(unheld);
-        }
+        self.say_what_was_kept(reporting);
         self.session.send(&FromEngine::Detach)?;
         loop {
             match self.session.next_event()? {
@@ -2017,6 +2033,7 @@ impl Attached {
                 }),
                 Some(FromAgent::Pausing { running }) => reporting.pausing(running),
                 Some(FromAgent::Unheld { unheld }) => reporting.unheld(unheld),
+                Some(FromAgent::Aside { stop, answer }) => self.asides.arrived(stop, *answer),
                 Some(FromAgent::Detached { failed }) => {
                     assert!(
                         self.held.is_empty(),
@@ -2032,6 +2049,31 @@ impl Attached {
                 Some(other) => return Err(unexpected(&other, EXPECTED)),
                 None => return Err(Error::AgentGone { expected: EXPECTED }),
             }
+        }
+    }
+
+    /// hand over what the program said while something else was waited for
+    fn say_what_was_kept(&mut self, reporting: &mut dyn Reporting) {
+        for record in self.pending_logs.drain(..) {
+            reporting.logged(record);
+        }
+        for child in self.pending_spawns.drain(..) {
+            reporting.spawned(child);
+        }
+        for blindspot in self.pending_blind.drain(..) {
+            reporting.blind_to(blindspot);
+        }
+        for joined in self.pending_joined.drain(..) {
+            reporting.attached(joined);
+        }
+        for recomposed in self.pending_recomposed.drain(..) {
+            reporting.recomposed(recomposed);
+        }
+        for missed in self.pending_missed.drain(..) {
+            reporting.missed(missed);
+        }
+        for unheld in self.pending_unheld.drain(..) {
+            reporting.unheld(unheld);
         }
     }
 
@@ -2245,7 +2287,7 @@ impl Attached {
             // the whole set rather than the breakpoints of the files being
             // replaced: a re-staged tree can hold a `.by` it did not, or drop
             // one, and the set is sorted against the tree as it is now
-            let sent = mapping::send(Some(&map), self.armed.clone());
+            let sent = mapping::send(Some(&map), self.with_its_own(self.armed.clone()));
             Some((map, sent))
         } else {
             None
@@ -2578,6 +2620,11 @@ impl Attached {
         expected: &'static str,
         reporting: &mut dyn Reporting,
     ) -> Result<FromAgent> {
+        // first, because what it was already answered is its answer whatever
+        // has become of the stop since
+        if let Some(answered) = self.aside_of(request, expected) {
+            return answered;
+        }
         if self.held.is_empty() {
             // a program that has ended cannot be asked anything at all, and one
             // that is running can be asked about itself. which of the two this
@@ -2649,41 +2696,79 @@ impl Attached {
         self.session.send(request)?;
 
         loop {
-            match self.session.next_event()? {
-                Some(FromAgent::Logged { record }) => self.pending_logs.push(record),
-                Some(FromAgent::Spawned { child }) => self.pending_spawns.push(child),
-                Some(FromAgent::BlindTo { blindspot }) => self.pending_blind.push(blindspot),
-                Some(FromAgent::Missed { missed }) => self.pending_missed.push(missed),
-                Some(FromAgent::Unheld { unheld }) => self.pending_unheld.push(unheld),
-                Some(FromAgent::Recomposed {
-                    record,
-                    dropped_before,
-                }) => self.pending_recomposed.push(Recomposed {
-                    record,
-                    dropped_before,
-                }),
-                Some(FromAgent::BreakpointsResolved { resolved })
-                    if !matches!(request, FromEngine::SetBreakpoints { .. }) =>
+            let event = match self.session.next_event()? {
+                // the one that is this request's answer, rather than news of a
+                // file being loaded
+                Some(answer @ FromAgent::BreakpointsResolved { .. })
+                    if matches!(request, FromEngine::SetBreakpoints { .. }) =>
                 {
-                    self.pending_rebinds.extend(resolved);
+                    return Ok(answer);
                 }
-                Some(FromAgent::Stopped { stop }) => {
-                    self.held.push(stop.in_session(self.session.id()));
+                Some(answer @ FromAgent::Pausing { .. })
+                    if matches!(request, FromEngine::Pause) =>
+                {
+                    return Ok(answer);
                 }
-                // an interrupt can arm a pause at any moment, including while
-                // an answer is on its way. it is not the answer to this
-                // request, and it is not something to drop either: an empty
-                // `running` is how a client learns that nothing is coming
-                Some(FromAgent::Pausing { running }) if !matches!(request, FromEngine::Pause) => {
-                    reporting.pausing(running);
-                }
+                Some(event) => event,
+                None => return Err(Error::AgentGone { expected }),
+            };
+            match self.keep_for_later(event, reporting) {
+                None => {}
                 Some(FromAgent::Refused { reason }) => {
                     return Err(bpd_core::Error::Refused { reason }.into());
                 }
                 Some(answer) => return Ok(answer),
-                None => return Err(Error::AgentGone { expected }),
             }
         }
+    }
+
+    /// keep what the agent said that answers nothing, and hand back what does
+    fn keep_for_later(
+        &mut self,
+        event: FromAgent,
+        reporting: &mut dyn Reporting,
+    ) -> Option<FromAgent> {
+        match event {
+            FromAgent::Logged { record } => self.pending_logs.push(record),
+            FromAgent::Spawned { child } => self.pending_spawns.push(child),
+            FromAgent::BlindTo { blindspot } => self.pending_blind.push(blindspot),
+            FromAgent::Missed { missed } => self.pending_missed.push(missed),
+            FromAgent::Unheld { unheld } => self.pending_unheld.push(unheld),
+            FromAgent::Recomposed {
+                record,
+                dropped_before,
+            } => self.pending_recomposed.push(Recomposed {
+                record,
+                dropped_before,
+            }),
+            FromAgent::BreakpointsResolved { resolved } => self.pending_rebinds.extend(resolved),
+            FromAgent::Stopped { stop } => self.held.push(stop.in_session(self.session.id())),
+            // the program can run to its end on one thread while another is
+            // held and being asked something
+            FromAgent::Finishing { held } => {
+                self.found_finishing(&held);
+                self.pending_finishing = Some(held);
+            }
+            FromAgent::Aside { stop, answer } => self.asides.arrived(stop, *answer),
+            // an interrupt can arm a pause at any moment, including while an
+            // answer is on its way. it is not the answer to this request, and
+            // it is not something to drop either: an empty `running` is how a
+            // client learns that nothing is coming
+            FromAgent::Pausing { running } => reporting.pausing(running),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn found_finishing(&mut self, threads: &[u64]) {
+        self.finishing = (self.finishing.0 + 1, threads.to_vec());
+    }
+
+    /// `breakpoints` and the one a debug script has armed for itself, which is
+    /// what the agent is sent
+    fn with_its_own(&self, mut breakpoints: Vec<SourceBreakpoint>) -> Vec<SourceBreakpoint> {
+        breakpoints.extend(self.own.clone());
+        breakpoints
     }
 
     /// let everything go, for a `Run` — where the agent being gone is an answer

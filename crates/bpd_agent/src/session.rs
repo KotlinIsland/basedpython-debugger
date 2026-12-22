@@ -131,11 +131,12 @@ fn answer(
     ticket: &stops::Ticket,
     thread: u64,
     request: FromEngine,
+    reply: &dyn Fn(FromAgent),
 ) -> PyResult<Answered> {
     match request {
         FromEngine::Stack { top, .. } => {
             let answer = stopped.stack(top)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::Variables {
             frame,
@@ -144,22 +145,22 @@ fn answer(
             selection,
         } => {
             let answer = stopped.variables(frame, scope, detail, &selection)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::Retainers { frame, expression } => {
-            attach::send(&stopped.retainers(frame, &expression)?);
+            reply(stopped.retainers(frame, &expression)?);
         }
         FromEngine::Facts {
             frame,
             names,
             limit,
-        } => attach::send(&stopped.facts(frame, names, limit)?),
+        } => reply(stopped.facts(frame, names, limit)?),
         FromEngine::TemplateContext { frame, detail } => {
-            attach::send(&stopped.template_context(frame, detail)?);
+            reply(stopped.template_context(frame, detail)?);
         }
         FromEngine::Source { frame, around } => {
             let answer = stopped.source(frame, around)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::Evaluate {
             frame,
@@ -168,7 +169,7 @@ fn answer(
             statements,
         } => {
             let answer = stopped.evaluate(frame, &expression, detail, statements)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::SetVariable {
             frame,
@@ -178,26 +179,26 @@ fn answer(
             detail,
         } => {
             let answer = stopped.set_variable(frame, scope, &name, &value, detail)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::SetNextStatement { frame, line } => {
             let answer = stopped.set_next_statement(frame, line)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::RestartFrame { frame, again } => {
             return restarting(python, stopped, ticket, thread, frame, again);
         }
         FromEngine::StepInTargets { frame } => {
             let answer = stopped.step_in_targets(frame)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::DataBreakpointInfo { frame, target } => {
             let answer = stopped.data_breakpoint_info(frame, target)?;
-            attach::send(&answer);
+            reply(answer);
         }
         FromEngine::StopTheWorld { settle_ms, .. } => {
             let answer = stop_the_world(python, thread, ticket.stop, settle_ms)?;
-            attach::send(&answer);
+            reply(answer);
         }
         // a held thread is attached and already here, so it answers these
         // itself rather than handing them to [`crate::unheld`]'s thread. what
@@ -499,17 +500,25 @@ pub(crate) fn stop_taking_off(
         // the GIL is given back for the whole of the wait. the rest of the
         // program runs while this thread is held, on every build
         let command = python.detach(|| ticket.next());
-        let request = match command {
+        let (request, aside) = match command {
             stops::Command::Resume => break,
             stops::Command::Step(kind, target) => {
                 stepping = Some((kind, target));
                 break;
             }
-            stops::Command::Answer(request) => request,
+            stops::Command::Answer(request) => (request, false),
+            stops::Command::Aside(request) => (request, true),
+        };
+        let reply = |answer: FromAgent| {
+            if aside {
+                stops::answer_aside(ticket.stop, answer);
+            } else {
+                attach::send(&answer);
+            }
         };
 
         let wanted = request.wanted();
-        match answer(python, &mut stopped, &ticket, thread, request) {
+        match answer(python, &mut stopped, &ticket, thread, request, &reply) {
             Ok(Answered::StayHeld) => {}
             // the thread let itself go rather than being told to: the restart is
             // already armed on it, and there is nothing more this stop can be
@@ -523,7 +532,7 @@ pub(crate) fn stop_taking_off(
             // and an exception leaving one is raised into the program at the
             // line it is stopped on — as though the program had raised it — with
             // the stop's registry entry and the world's parking left behind
-            Err(error) => attach::send(&FromAgent::Refused {
+            Err(error) => reply(FromAgent::Refused {
                 reason: bpd_core::Refusal::CouldNotAnswer {
                     wanted: wanted.to_string(),
                     error: conditions::capture(python, &error),
@@ -541,6 +550,15 @@ pub(crate) fn stop_taking_off(
     // stop it belongs to, and there is nothing here for one from an older stop
     // to be answered against
     drop(stopped);
+
+    // the one exception that does leave here. the program was asked to end and
+    // its signal handler ran inside an evaluation of bpd's, so the exit it
+    // raised was caught as what the evaluation did. it is the program's, and
+    // with nothing evaluating it would have been raised at this line
+    if let Some(exit) = conditions::exit_of_the_programs(python) {
+        refresh_events(python)?;
+        return Err(exit);
+    }
 
     // armed while this thread is still inside the callback, so the first event
     // the program reaches after it returns is already being watched for

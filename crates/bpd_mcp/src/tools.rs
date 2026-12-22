@@ -976,8 +976,8 @@ pub fn tools() -> Vec<Tool> {
                 code to read: bpd is not its parent, so what it exited with is \
                 not bpd's to give, and both are refused by name rather than \
                 invented.\n\n\
-                every tool but `launch`, `attach` and this one requires the \
-                `session` of one of these, as the handle given here."
+                a tool that is about one of these programs requires its \
+                `session`, as the handle given here."
                 .to_string(),
             schema: object(serde_json::json!({}), &[]),
         },

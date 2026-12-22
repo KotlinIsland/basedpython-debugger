@@ -2235,6 +2235,9 @@ impl Session for FakeSession {
     /// have been told
     fn announced(&mut self, _: &[Stop]) {}
 
+    /// and nobody to be told that the client has gone
+    fn left(&mut self) {}
+
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(FakeInterrupt {
             asked: Arc::clone(&self.asked),

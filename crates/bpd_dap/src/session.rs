@@ -135,6 +135,13 @@ pub trait Session: Send {
     /// it does not until the client has finished configuring the session
     fn announced(&mut self, stops: &[Stop]);
 
+    /// the client has gone, and the program runs on with nobody watching it
+    ///
+    /// said before the adapter waits for that program to end, which can be a
+    /// long time: another front end that joined this client's session has no
+    /// session to be joined to from here on, and is owed that now
+    fn left(&mut self);
+
     /// a handle that reaches the program while this session is waiting on it
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed>;
 }

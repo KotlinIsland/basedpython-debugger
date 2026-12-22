@@ -670,6 +670,7 @@ pub(crate) fn detach() -> bool {
     stops::abandon();
     crate::stream::abandon();
     crate::unheld::abandon();
+    crate::conditions::abandon();
     true
 }
 

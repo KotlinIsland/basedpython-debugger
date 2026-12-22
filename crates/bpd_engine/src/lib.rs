@@ -33,8 +33,8 @@ use bpd_protocol::{TOKEN_LEN, frame, message};
 
 pub use ending::{Ending, Passed, pass_on};
 pub use launch::{
-    Debuggee, Forwarders, Invocation, Launched, Program, Stdin, launch, launch_in_terminal,
-    launch_piped,
+    Asking, Debuggee, Driving, Forwarders, Invocation, Launched, Program, Stdin, launch,
+    launch_in_terminal, launch_piped, run_script,
 };
 
 /// the result type for engine operations
@@ -291,6 +291,23 @@ pub enum Error {
     AgentGone {
         /// what the engine was waiting for
         expected: &'static str,
+    },
+
+    /// a request made aside has been sent, and its answer has not come
+    ///
+    /// never out of this crate: it is how a request that is part way through
+    /// gives the engine back — see [`Asking`]
+    #[error("{expected} was asked for and has not been answered yet")]
+    Outstanding {
+        /// what was asked for
+        expected: &'static str,
+    },
+
+    /// whoever asked is not waiting for the answer any more
+    #[error("{wanted} was abandoned: whoever asked for it is not waiting any more")]
+    Abandoned {
+        /// what was being done for them
+        wanted: &'static str,
     },
 
     /// an interval was asked for that does not fit the wire
@@ -1049,6 +1066,18 @@ impl Interrupt {
             }
             .into());
         };
+        // said first, so that the agent can tell the exit the program's handler
+        // raises from one an expression did. an agent that has gone has nothing
+        // to tell apart
+        match write_to(
+            &mut self.writing.lock().expect(
+                "nothing panics holding the writing end: every path through it is a frame write",
+            ),
+            &FromEngine::Ending { at: now() },
+        ) {
+            Ok(()) | Err(Error::AgentGone { .. }) => {}
+            Err(error) => return Err(error),
+        }
         ending::ask_to_end(held);
         Ok(())
     }
@@ -1096,6 +1125,15 @@ impl Interrupt {
         })?;
         Ok(())
     }
+}
+
+/// nanoseconds since the unix epoch, which the agent reads the same clock for
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_nanos()).ok())
+        .expect("the clock is between 1970 and 2554")
 }
 
 #[cfg(test)]

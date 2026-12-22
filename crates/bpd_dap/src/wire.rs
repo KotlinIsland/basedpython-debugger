@@ -235,7 +235,10 @@ fn read_header_block<R: BufRead>(input: &mut R, raw: &mut Vec<u8>) -> Result<Opt
 
     loop {
         let start = raw.len();
-        let read = match input.read_until(b'\n', raw) {
+        // no further than one byte past the bound: a line that never ends is
+        // not a line to be measured once it has
+        let left = (MAX_HEADER_BYTES + 1).saturating_sub(raw.len()) as u64;
+        let read = match input.by_ref().take(left).read_until(b'\n', raw) {
             Ok(read) => read,
             // **the client is gone, said the way windows says it.** a process
             // that exits closes its socket on unix and the read below sees
@@ -264,6 +267,8 @@ fn read_header_block<R: BufRead>(input: &mut R, raw: &mut Vec<u8>) -> Result<Opt
             };
         }
         if raw.len() > MAX_HEADER_BYTES {
+            let line = String::from_utf8_lossy(&raw[start..]);
+            block.seen.extend(line.chars().take(QUOTED));
             return Err(Error::HeadersTooLong {
                 headers: block.seen,
             });
@@ -870,6 +875,34 @@ mod tests {
         assert!(
             matches!(error, Error::HeadersTooLong { .. }),
             "got {error:?}"
+        );
+    }
+
+    /// a peer that sends one byte for ever, and counts what is taken of it
+    struct Endless(usize);
+
+    impl Read for Endless {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += into.len();
+            assert!(
+                self.0 < 1 << 20,
+                "a header line with no end was read for a megabyte"
+            );
+            into.fill(b'x');
+            Ok(into.len())
+        }
+    }
+
+    #[test]
+    fn a_header_line_that_never_ends_is_bounded_as_well() {
+        let mut peer = BufReader::new(Endless(0));
+        let Err(Error::HeadersTooLong { headers }) = read_header_block(&mut peer, &mut Vec::new())
+        else {
+            panic!("a line past the bound is refused as headers that are too long");
+        };
+        assert!(
+            headers.starts_with("xxx") && headers.len() <= QUOTED,
+            "it says what it was sent, and not all of it: {headers}"
         );
     }
 

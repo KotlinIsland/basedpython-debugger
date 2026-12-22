@@ -479,6 +479,17 @@ pub enum FromAgent {
         /// what stood in the way
         reason: Refusal,
     },
+
+    /// the answer to a [`FromEngine::Aside`]
+    ///
+    /// it names the stop because it is the one answer the engine may be reading
+    /// something else ahead of: nothing else here says which request it is to
+    Aside {
+        /// the stop the request was about, held or since let go
+        stop: u64,
+        /// what the request was answered with, a refusal included
+        answer: Box<FromAgent>,
+    },
 }
 
 /// the build's map and breakpoint set, to install as its code is replaced
@@ -568,6 +579,30 @@ pub enum FromEngine {
     SetDataBreakpoints {
         /// the whole set
         breakpoints: Vec<bpd_core::DataBreakpoint>,
+    },
+
+    /// a request about one stop whose answer is not waited for
+    ///
+    /// answering it can run the program's code, which takes as long as it
+    /// takes. everything else goes on being answered meanwhile — by another
+    /// thread, because the one this names is busy — and
+    /// [`FromAgent::Aside`] is the answer, whenever it comes. a second request
+    /// about the same stop is refused until then
+    Aside {
+        /// what is asked, which names a stop or a frame
+        asked: Box<FromEngine>,
+    },
+
+    /// the program is about to be sent the `SIGTERM` that asks it to end
+    ///
+    /// nothing is answered. a signal handler runs on whatever the main thread
+    /// is running, and at a stop that can be an evaluation of the debugger's —
+    /// so the exit the handler raises lands in the evaluation rather than in
+    /// the program. this is how the agent tells that exit from one an
+    /// expression raised of its own accord
+    Ending {
+        /// when the program was asked, in nanoseconds since the unix epoch
+        at: u64,
     },
 
     /// hold the next thread of the debuggee that reaches a line
@@ -985,7 +1020,30 @@ impl FromEngine {
             | Self::StepInTargets { .. }
             | Self::DataBreakpointInfo { .. }
             | Self::Retainers { .. }
-            | Self::SetVariable { .. } => None,
+            | Self::SetVariable { .. }
+            // what is asked aside is about a stop, and the last says something
+            // to the agent's own reader
+            | Self::Aside { .. }
+            | Self::Ending { .. } => None,
+        }
+    }
+
+    /// the stop this request is about, when it is answered on the thread one
+    /// holds and leaves it held
+    #[must_use]
+    pub const fn stop(&self) -> Option<u64> {
+        match self {
+            Self::Stack { stop, .. } | Self::StopTheWorld { stop, .. } => Some(*stop),
+            Self::Variables { frame, .. }
+            | Self::Facts { frame, .. }
+            | Self::TemplateContext { frame, .. }
+            | Self::Evaluate { frame, .. }
+            | Self::Retainers { frame, .. }
+            | Self::Source { frame, .. }
+            | Self::SetVariable { frame, .. }
+            | Self::StepInTargets { frame }
+            | Self::DataBreakpointInfo { frame, .. } => Some(frame.stop),
+            _ => None,
         }
     }
 
@@ -999,6 +1057,8 @@ impl FromEngine {
     #[must_use]
     pub const fn wanted(&self) -> &'static str {
         match self {
+            Self::Aside { asked } => asked.wanted(),
+            Self::Ending { .. } => "the end of the program",
             Self::Resume { .. } => "the resume",
             Self::Step { .. } => "the step",
             Self::Pause => "the pause",

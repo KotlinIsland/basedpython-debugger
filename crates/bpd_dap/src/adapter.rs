@@ -3520,6 +3520,9 @@ impl Adapter {
             self.respond(message, None)?;
             return self.event("terminated", &serde_json::json!({}));
         }
+        if let Some(session) = self.session.as_mut() {
+            session.left();
+        }
         let cleared = if self.session.is_some() && !self.exited {
             self.ask(Request::SetBreakpoints {
                 breakpoints: Vec::new(),
@@ -3580,6 +3583,7 @@ impl Adapter {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
+        session.left();
         // a stop the cleared set did not prevent — the entry stop of a program
         // never let go, a thread already on its way into one, a program that
         // ended with threads held — is let go, and the program waited on again.
@@ -4531,8 +4535,6 @@ impl Adapter {
             .filter(|stop| !self.announced.iter().any(|known| known.stop == stop.stop))
             .cloned()
             .collect();
-        // set before the loop below, which asks the session for more: the ask
-        // announces in its turn, and would otherwise announce these again
         self.announced = held;
 
         for stop in let_go {
@@ -4567,15 +4569,31 @@ impl Adapter {
             };
             let whole_program = if all {
                 let settle = self.configuration().settle();
-                let stopped = match self.ask(Request::StopTheWorld {
+                // asked without announcing anything on the way back: this is
+                // the announcement, and one inside it would tell another front
+                // end the client knows of a stop it has not been sent yet
+                let answered = self.put(Request::StopTheWorld {
                     stop: stop.stop,
                     settle,
-                })? {
-                    Response::WorldStopped(stopped) => stopped,
-                    other => unreachable!("stopping the world was answered with {other:?}"),
-                };
-                self.say_what_runs_on(stop.stop, &stopped.native)?;
-                stopped.native.is_empty()
+                })?;
+                match answered {
+                    Ok(Response::WorldStopped(stopped)) => {
+                        self.say_what_runs_on(stop.stop, &stopped.native)?;
+                        stopped.native.is_empty()
+                    }
+                    Ok(other) => unreachable!("stopping the world was answered with {other:?}"),
+                    // another front end can have let the thread go since the
+                    // stop was read. the stop was made, and the client is told
+                    // of it and at the next look of its end
+                    Err(error) => {
+                        self.say(&format!(
+                            "stop {}: the rest of the program was not held: {}\n",
+                            stop.stop,
+                            describe(error.as_ref())
+                        ))?;
+                        false
+                    }
+                }
             } else {
                 false
             };
@@ -4708,13 +4726,11 @@ impl Adapter {
 
     // ---- the plumbing ---------------------------------------------------
 
-    /// ask the session for something, rendering a failure as a refusal
+    /// ask the session for something, and tell the client what came of it
     ///
-    /// the request is addressed before it is sent, and the rule for what to
-    /// address it to is [`bpd_core::Addressed::of`] — in the core, because both
-    /// front ends have to apply it. a request that is about a stop goes to the
-    /// session that stop was reported from, and one that is about the program
-    /// names none, which is the only session this connection serves
+    /// a request answered on one thread can arrive with another thread's stop
+    /// behind it. saying nothing about that one would leave a client believing a
+    /// thread is running that is not
     fn ask(&mut self, request: Request) -> Result<Response, Aborted> {
         self.dispatched(request)?.map_err(|error| failed(&error))
     }
@@ -4726,11 +4742,49 @@ impl Adapter {
             .is_some_and(|session| session.program_is_over(error))
     }
 
-    /// ask the session for something, and keep a failure as the session gave it
+    /// [`Self::ask`], keeping a failure as the session gave it
     ///
-    /// for a request whose answer depends on what the failure was. everything
-    /// else goes through [`Self::ask`]
+    /// for a request whose answer depends on what the failure was
     fn dispatched(&mut self, request: Request) -> Result<Result<Response, Failed>, Aborted> {
+        let about = request.stop();
+        let answered = match self.put(request)? {
+            Ok(answered) => answered,
+            Err(error) => return Ok(Err(error)),
+        };
+        // what this request ended is what its own answer says it let go, and
+        // never what is no longer held: another front end can end a stop
+        // between any two looks at what is, and the client is owed that one
+        let let_go: Vec<u64> = match &answered {
+            Response::Resumed { threads } => self
+                .announced
+                .iter()
+                .filter(|stop| threads.contains(&stop.thread))
+                .map(|stop| stop.stop)
+                .collect(),
+            Response::Restarted(
+                bpd_core::Restarted::Arranged(_)
+                | bpd_core::Restarted::Unwinding(_)
+                | bpd_core::Restarted::Retrying(_),
+            ) => about.into_iter().collect(),
+            _ => Vec::new(),
+        };
+        // `begun` rather than `configured`: the requests that arm the held
+        // configuration are asked *between* the two, with the entry stop
+        // already held, and announcing it there would tell a client that asked
+        // for its program to run that it is stopped at the first statement.
+        // [`Self::announce_after`] holds to that for every look
+        self.announce_after(&let_go)?;
+        Ok(Ok(answered))
+    }
+
+    /// ask the session for something, and say nothing of what else came of it
+    ///
+    /// the request is addressed before it is sent, and the rule for what to
+    /// address it to is [`bpd_core::Addressed::of`] — in the core, because both
+    /// front ends have to apply it. a request that is about a stop goes to the
+    /// session that stop was reported from, and one that is about the program
+    /// names none, which is the only session this connection serves
+    fn put(&mut self, request: Request) -> Result<Result<Response, Failed>, Aborted> {
         let mut events = Events::new(
             &self.output,
             self.client.understands.contains(RECOMPOSITION_EVENT),
@@ -4753,35 +4807,7 @@ impl Adapter {
             .dispatch(Addressed::of(request, &held), &mut events);
         let joined = events.finish().map_err(Aborted::Wire)?;
         self.tell_the_client_to_start(&joined)?;
-        let answered = match answered {
-            Ok(answered) => answered,
-            Err(error) => return Ok(Err(error)),
-        };
-        // a request answered on one thread can arrive with another thread's stop
-        // behind it. saying nothing about that one would leave a client
-        // believing a thread is running that is not
-        //
-        // `begun` rather than `configured`: the requests that arm the held
-        // configuration are asked *between* the two, with the entry stop
-        // already held, and announcing it there would tell a client that asked
-        // for its program to run that it is stopped at the first statement.
-        // [`Self::announce_after`] holds to that for every look, and here it
-        // saves working out what ended for nobody
-        if self.begun {
-            // what this request ended is what was held before it and is not now
-            let still = self
-                .session
-                .as_ref()
-                .map(|session| session.held())
-                .unwrap_or_default();
-            let asked: Vec<u64> = held
-                .iter()
-                .filter(|stop| !still.iter().any(|held| held.stop == stop.stop))
-                .map(|stop| stop.stop)
-                .collect();
-            self.announce_after(&asked)?;
-        }
-        Ok(Ok(answered))
+        Ok(answered)
     }
 
     /// whether a debugged child could be delivered on this connection at all

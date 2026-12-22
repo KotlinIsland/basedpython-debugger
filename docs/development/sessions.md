@@ -144,6 +144,14 @@ by the same handles. `crates/bpd/src/joined.rs` is where the two meet, and
 [the MCP adapter](mcp.md#joined-to-the-session-an-editor-is-running) says how a
 connection is made, what each front end is told of the other, and what is refused
 
+the two take turns with the engine, in the order they asked. what a joined agent asks
+that can run the program's code — a variable, an expression, a state query — is
+asked **aside**: the turn is given up while the answer is outstanding, so an agent's
+expression never stands between the editor and the rest of the program. a held
+thread takes one such question at a time, and the next is refused saying what it
+is still answering. it is not so the other way round: the editor's adapter waits
+for the editor's own expression, and a call here waits for its turn meanwhile
+
 a handle names the process that minted it, so a client with several `bpd dap`
 processes — an IDE with several programs running — sends each call to the one
 whose `sessions` lists its handle. sent to another, it is refused by name

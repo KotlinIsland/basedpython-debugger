@@ -315,14 +315,12 @@ pub enum Refused {
         limit: u32,
     },
 
-    /// there is no breakpoint id left for a `run_to` to arm its own under
+    /// another script is part way through against the same program
     ///
-    /// the script's breakpoint has to be distinguishable from the client's in
-    /// every report about it, so it takes an id no breakpoint of the set has
-    NoBreakpointIdLeft {
-        /// the highest id the breakpoint set already uses
-        highest: u32,
-    },
+    /// each waits for the program and reads any stop it makes as its own step's
+    /// landing or as something in the way, so two at once would each halt on
+    /// what the other did
+    AnotherIsRunning,
 }
 
 impl std::fmt::Display for Refused {
@@ -333,12 +331,10 @@ impl std::fmt::Display for Refused {
                 "this script nests {depth} blocks deep and bpd walks at most \
                  {limit}. flatten it, or submit it as two scripts"
             ),
-            Self::NoBreakpointIdLeft { highest } => write!(
-                formatter,
-                "a `run_to` arms a breakpoint of its own, under an id no \
-                 breakpoint of the set uses, and the set already uses {highest} \
-                 — the largest there is. set the breakpoints again with smaller \
-                 ids"
+            Self::AnotherIsRunning => formatter.write_str(
+                "another debug script is running against this program, and one \
+                 script reads what the other makes the program do as its own. \
+                 submit this one again once that has been answered",
             ),
         }
     }

@@ -24,7 +24,15 @@
 //! a stop is returned to an agent once the adapter says its client has been
 //! told of it. the person's editor shows a stop before an agent steps away from
 //! it, and a breakpoint whose policy is to hold the whole program has held it
+//!
+//! ## nobody waits for an agent's expression
+//!
+//! the two take turns with the engine, and an expression or a debug script
+//! takes as long as the program's code does. so neither is waited for inside a
+//! turn: [`Held`] hands the engine over every [`TURN`] while one is under way,
+//! and the person's Stop is never behind either of them
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -35,9 +43,9 @@ use bpd_core::{
     Request, Resolved, Response, Running, SessionId, Spawn, Stop, Unheld, Which,
 };
 use bpd_dap::Elsewhere;
-use bpd_engine::Debuggee;
+use bpd_engine::{Asking, Debuggee, Driving};
 
-use crate::turns::Turns;
+use crate::turns::{Turn, Turns};
 
 /// what a connection says in its `X-Bpd-Protocol` header to be an MCP one
 const PROTOCOL: &str = "mcp";
@@ -53,6 +61,13 @@ const LOOK_UP: Duration = Duration::from_millis(50);
 /// takes a look from after that: one from before says nothing of what arrived
 /// since. the adapter looks every 25ms unless something holds it up
 const GRACE: Duration = Duration::from_secs(2);
+
+/// how long an MCP request keeps the engine before it lets the DAP client at it
+///
+/// what most expressions are done within, so that the DAP client mostly finds
+/// the thread it asks about free, and short enough that a person does not see
+/// it
+const TURN: Duration = Duration::from_millis(50);
 
 /// how long a call is held for a session the DAP client is just setting up
 ///
@@ -266,9 +281,16 @@ impl Shared {
             },
         );
 
+        let finished = debuggee.finished_unwatched(on);
         let mut state = self.state();
         state.held_are(debuggee.held());
         if let Some(served) = state.sessions.get_mut(&on) {
+            // an expression whose caller hung up has only now finished, and
+            // what the DAP client read at that stop is from before it
+            served
+                .owed
+                .elsewhere
+                .extend(finished.into_iter().map(|stop| Elsewhere::Wrote { stop }));
             match &mut answered {
                 Ok(Response::Ran(running)) => {
                     let (Running::Stopped { rebound, .. }
@@ -444,6 +466,98 @@ struct View {
     before: Option<(SessionId, BTreeSet<u64>)>,
 }
 
+/// an MCP request's turn with the engine, handed over while it takes its time
+struct Held<'a> {
+    view: &'a View,
+    named: SessionId,
+    turn: Option<Turn<'a, Debuggee>>,
+    /// when this turn began
+    since: Instant,
+    /// what the program said that the DAP client is owed
+    owed: &'a RefCell<Vec<Report>>,
+}
+
+/// why there is a turn to use
+const TAKEN: &str = "the turn is only gone while the next one is being taken";
+
+impl Held<'_> {
+    /// record what the turn found, for the DAP client and everybody waiting
+    fn tell(&mut self) {
+        let held = self.debuggee().held();
+        let mut state = self.view.shared.state();
+        state.held_are(held);
+        if let Some(served) = state.sessions.get_mut(&self.named) {
+            served.owed.reports.append(&mut self.owed.borrow_mut());
+        }
+    }
+
+    fn answer(
+        &mut self,
+        request: Request,
+        reporting: &mut dyn Reporting,
+    ) -> Result<Response, bpd_engine::Error> {
+        let named = self.named;
+        if let Request::RunScript { stop, script } = &request {
+            return bpd_engine::run_script(self, named, *stop, script, reporting)
+                .map(Response::Transcript);
+        }
+        let wanted = request.name();
+        let Some(mut asking) = Asking::of(named, &request) else {
+            return self
+                .debuggee()
+                .dispatch(Addressed::to(named, request), reporting);
+        };
+        loop {
+            let patience = TURN.saturating_sub(self.since.elapsed());
+            if let Some(answered) = self
+                .debuggee()
+                .ask_aside(&mut asking, patience, reporting)?
+            {
+                return Ok(answered);
+            }
+            if !self.between() {
+                self.debuggee().let_be(&asking);
+                return Err(bpd_engine::Error::Abandoned { wanted });
+            }
+        }
+    }
+
+    /// whether anybody is waiting for the answer, in a session that goes on
+    fn wanted(&self) -> bool {
+        !self.view.over.load(Ordering::Relaxed)
+            && self
+                .view
+                .shared
+                .state()
+                .sessions
+                .get(&self.named)
+                .is_some_and(|served| served.connections > 0 && served.lost.is_none())
+    }
+}
+
+impl Driving for Held<'_> {
+    fn debuggee(&mut self) -> &mut Debuggee {
+        self.turn.as_mut().expect(TAKEN)
+    }
+
+    fn patience(&self) -> Option<Duration> {
+        Some(TURN.saturating_sub(self.since.elapsed()))
+    }
+
+    fn between(&mut self) -> bool {
+        if self.wanted() && self.since.elapsed() >= TURN {
+            self.tell();
+            // let go of before the next is asked for, which is what puts this
+            // behind whoever is waiting
+            drop(self.turn.take());
+            self.view.shared.changed.notify_all();
+            self.turn = Some(self.view.debuggee.take());
+            self.since = Instant::now();
+        }
+        self.wanted()
+    }
+}
+
 impl View {
     /// make one request of the engine for `named`, and record what it did
     ///
@@ -455,7 +569,7 @@ impl View {
         request: Request,
         reporting: &mut dyn Reporting,
     ) -> Result<(Response, BTreeSet<u64>), Failed> {
-        let mut debuggee = self.debuggee.take();
+        let debuggee = self.debuggee.take();
         self.shared.state().serving(named)?;
 
         let stop = request.stop();
@@ -471,59 +585,68 @@ impl View {
             .map(|held| held.thread);
         let scripted = matches!(request, Request::RunScript { .. });
 
-        let mut owed = Vec::new();
-        let answered = debuggee.dispatch(
-            Addressed::to(named, request),
+        let owed = RefCell::new(Vec::new());
+        let mut turn = Held {
+            view: self,
+            named,
+            turn: Some(debuggee),
+            since: Instant::now(),
+            owed: &owed,
+        };
+        let answered = turn.answer(
+            request,
             &mut Both {
                 reader: reporting,
-                other: |report| owed.push(report),
+                other: |report| owed.borrow_mut().push(report),
             },
         );
 
-        let held = debuggee.held();
+        turn.tell();
+        let held = turn.debuggee().held();
         let mut state = self.shared.state();
-        state.held_are(held.clone());
-        if let Some(served) = state.sessions.get_mut(&named) {
-            served.owed.reports.append(&mut owed);
-            if let Ok(answered) = &answered {
-                served.owed.rebound.extend_from_slice(match answered {
-                    Response::Transcript(ran) => &ran.rebound,
-                    Response::Replaced(replaced) => &replaced.rebound,
-                    _ => &[],
+        if let Some(served) = state.sessions.get_mut(&named)
+            && let Ok(answered) = &answered
+        {
+            served.owed.rebound.extend_from_slice(match answered {
+                Response::Transcript(ran) => &ran.rebound,
+                Response::Replaced(replaced) => &replaced.rebound,
+                _ => &[],
+            });
+            if let Some(stop) = stop.filter(|stop| of(&held, named).contains(stop)) {
+                served.owed.elsewhere.extend(match answered {
+                    Response::Jumped(jumped) => Some(Elsewhere::Jumped {
+                        stop,
+                        jumped: jumped.clone(),
+                    }),
+                    Response::Restarted(restarted) => Some(Elsewhere::Restarted {
+                        stop,
+                        restarted: restarted.clone(),
+                    }),
+                    Response::WorldStopped(stopped) => Some(Elsewhere::WorldStopped {
+                        stop,
+                        stopped: stopped.clone(),
+                    }),
+                    _ if writes => Some(Elsewhere::Wrote { stop }),
+                    _ => None,
                 });
-                if let Some(stop) = stop.filter(|stop| of(&held, named).contains(stop)) {
-                    served.owed.elsewhere.extend(match answered {
-                        Response::Jumped(jumped) => Some(Elsewhere::Jumped {
-                            stop,
-                            jumped: jumped.clone(),
-                        }),
-                        Response::Restarted(restarted) => Some(Elsewhere::Restarted {
-                            stop,
-                            restarted: restarted.clone(),
-                        }),
-                        Response::WorldStopped(stopped) => Some(Elsewhere::WorldStopped {
-                            stop,
-                            stopped: stopped.clone(),
-                        }),
-                        _ if writes => Some(Elsewhere::Wrote { stop }),
-                        _ => None,
-                    });
-                }
-                if scripted {
-                    // the transcript is where the agent reads of it
-                    served.returned.extend(
-                        held.iter()
-                            .filter(|held| held.session == named && Some(held.thread) == thread)
-                            .map(|held| held.stop),
-                    );
-                }
+            }
+            if scripted {
+                // the transcript is where the agent reads of it
+                served.returned.extend(
+                    held.iter()
+                        .filter(|held| held.session == named && Some(held.thread) == thread)
+                        .map(|held| held.stop),
+                );
             }
         }
         drop(state);
-        drop(debuggee);
+        drop(turn);
         self.shared.changed.notify_all();
 
-        Ok((answered?, of(&before, named)))
+        match answered {
+            Err(bpd_engine::Error::Abandoned { .. }) => Err(over(named)),
+            answered => Ok((answered?, of(&before, named))),
+        }
     }
 
     /// wait for the DAP adapter to find something `seen` does not hold
@@ -716,8 +839,13 @@ impl bpd_mcp::Session for View {
             let Err(refused) = state.serving(session) else {
                 return Ok(());
             };
+            // a client that has gone is not one that is still setting up
+            let gone = state
+                .sessions
+                .get(&session)
+                .is_some_and(|served| served.connections == 0);
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || self.over.load(Ordering::Relaxed) {
+            if gone || left.is_zero() || self.over.load(Ordering::Relaxed) {
                 return Err(refused);
             }
             state = self

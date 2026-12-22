@@ -29,7 +29,7 @@
 //! the flag is per thread. another thread reaching the same breakpoint at the
 //! same moment is a real hit and is treated as one
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bpd_core::{
@@ -814,6 +814,53 @@ fn parse_template(template: &str) -> Result<Vec<Raw>, String> {
     Ok(segments)
 }
 
+/// when the program was asked to end, in nanoseconds since the unix epoch, and
+/// zero for as long as it has not been — see
+/// [`bpd_protocol::message::FromEngine::Ending`]
+static ASKED_TO_END: AtomicU64 = AtomicU64::new(0);
+
+/// the engine is about to send the program a `SIGTERM`
+pub(crate) fn ending(asked: u64) {
+    ASKED_TO_END.store(asked, Ordering::SeqCst);
+}
+
+/// forget that the process this one was forked from was asked to end
+#[cfg(unix)]
+pub(crate) fn abandon() {
+    ASKED_TO_END.store(0, Ordering::SeqCst);
+}
+
+thread_local! {
+    /// the last exception ordinary code does not catch that an evaluation of
+    /// bpd's on this thread ended in, and when
+    static LEFT_BY: RefCell<Option<(PyErr, u64)>> = const { RefCell::new(None) };
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_nanos()).ok())
+        .expect("the clock is between 1970 and 2554")
+}
+
+/// the exit a signal handler of the program's raised into an evaluation of
+/// bpd's on this thread, once, if one did
+///
+/// what the evaluation raised of its own accord is its answer and nothing more,
+/// so this is only one that ended after the program was asked to end, and only
+/// an exception that is no `Exception` — `SystemExit`, `KeyboardInterrupt`, a
+/// program's own. an `Exception` out of an expression is a mistake in the
+/// expression, and the program never made it
+///
+/// the engine says when it asked rather than the agent noting when it heard,
+/// because the signal can be there first
+pub(crate) fn exit_of_the_programs(python: Python<'_>) -> Option<PyErr> {
+    let (error, ended) = LEFT_BY.with(RefCell::take)?;
+    let asked = ASKED_TO_END.load(Ordering::SeqCst);
+    (asked != 0 && ended >= asked).then(|| error.clone_ref(python))
+}
+
 /// read an exception off the object, without importing anything
 ///
 /// `traceback.format_exception` would be the obvious way and it is the wrong
@@ -822,6 +869,9 @@ fn parse_template(template: &str) -> Result<Vec<Raw>, String> {
 /// `traceback` when it otherwise would not have is a debuggee the debugger
 /// changed
 pub(crate) fn capture(python: Python<'_>, error: &PyErr) -> PythonError {
+    if !error.is_instance_of::<pyo3::exceptions::PyException>(python) {
+        LEFT_BY.with(|left| left.replace(Some((error.clone_ref(python), now()))));
+    }
     let value = error.value(python);
     let kind = value.get_type().fully_qualified_name().map_or_else(
         |_| "<an exception whose type has no name>".to_string(),

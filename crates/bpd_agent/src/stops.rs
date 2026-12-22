@@ -26,6 +26,8 @@ use crate::{attach, pause};
 pub(crate) enum Command {
     /// answer this, and stay held
     Answer(FromEngine),
+    /// answer this as a [`FromAgent::Aside`], and stay held
+    Aside(FromEngine),
     /// stop being held
     Resume,
     /// stop being held, and be held again where this step lands — into the
@@ -82,6 +84,12 @@ struct Entry {
     /// whether the thread was held with no python frame on it, which a step
     /// cannot start from
     frameless: bool,
+    /// what the thread is answering aside, while it is — see
+    /// [`FromEngine::Aside`]
+    ///
+    /// the thread takes nothing off its mailbox until it is done, so a request
+    /// posted meanwhile would be waited on for as long as that takes
+    aside: Option<&'static str>,
 }
 
 /// the last stop number handed out, so no two stops share one
@@ -190,6 +198,7 @@ pub(crate) fn enter(
         thread,
         mailbox: Arc::clone(&mailbox),
         frameless,
+        aside: None,
     });
 
     attach::send(&FromAgent::Stopped {
@@ -234,6 +243,20 @@ pub(crate) fn leave(stop: u64) {
     }
 }
 
+/// answer what was asked aside of `stop`
+///
+/// the thread is free again before the answer goes out, so a client that reads
+/// it and asks something else at once is not told the thread is busy
+pub(crate) fn answer_aside(stop: u64, answer: FromAgent) {
+    if let Some(entry) = registry().held.iter_mut().find(|entry| entry.stop == stop) {
+        entry.aside = None;
+    }
+    attach::send(&FromAgent::Aside {
+        stop,
+        answer: Box::new(answer),
+    });
+}
+
 /// the stop holding a thread, if bpd is holding it
 pub(crate) fn held_for(thread: u64) -> Option<u64> {
     registry()
@@ -269,6 +292,17 @@ pub(crate) fn route(request: FromEngine) {
         deliver(Address::Any, request);
         return;
     }
+    let request = match request {
+        FromEngine::Aside { asked } => {
+            aside(*asked);
+            return;
+        }
+        FromEngine::Ending { at } => {
+            crate::conditions::ending(at);
+            return;
+        }
+        request => request,
+    };
 
     let address = match &request {
         FromEngine::Resume { which } => {
@@ -301,6 +335,14 @@ pub(crate) fn route(request: FromEngine) {
             "the debugger asked a program it started to detach, which only a \
              program it attached to can",
         ),
+        request => addressed(request),
+    };
+    deliver(address, request);
+}
+
+/// the thread a request about one stop is answered on
+fn addressed(request: &FromEngine) -> Address {
+    match request {
         FromEngine::Stack { stop, .. } | FromEngine::StopTheWorld { stop, .. } => {
             Address::Stop(*stop)
         }
@@ -321,45 +363,98 @@ pub(crate) fn route(request: FromEngine) {
         other => attach::lost(&format!(
             "the debugger asked for {other:?}, which this agent does not understand"
         )),
+    }
+}
+
+/// hand a request to the thread it is about, to be answered whenever it is done
+fn aside(request: FromEngine) {
+    let address = addressed(&request);
+    let (Address::Stop(stop) | Address::Frame(FrameId { stop, .. })) = address else {
+        unreachable!("only a request about one stop is asked aside, and this was {request:?}")
     };
-    deliver(address, request);
+    let mut registry = registry();
+    let refused = match registry.held.iter_mut().find(|entry| entry.stop == stop) {
+        Some(entry) => match entry.aside {
+            None => {
+                entry.aside = Some(request.wanted());
+                entry.mailbox.post(Command::Aside(request));
+                return;
+            }
+            // an answer names the stop and no more, so the engine keeps to one
+            // at a time. a refusal here would read as the answer to the other
+            Some(answering) => attach::lost(&format!(
+                "the debugger asked for {} aside of stop {stop}, whose thread is \
+                 still answering {answering}",
+                request.wanted()
+            )),
+        },
+        None => not_held(address, &registry),
+    };
+    drop(registry);
+    attach::send(&FromAgent::Aside {
+        stop,
+        answer: Box::new(FromAgent::Refused { reason: refused }),
+    });
+}
+
+fn busy(stop: u64, answering: &str) -> Refusal {
+    Refusal::Busy {
+        stop,
+        answering: answering.to_string(),
+    }
+}
+
+/// why nothing answers a request about a stop that is not held
+fn not_held(address: Address, registry: &Registry) -> Refusal {
+    let held = registry.stops();
+    match address {
+        Address::Stop(stop) => Refusal::NoSuchStop { stop, held },
+        Address::Frame(frame) => Refusal::StaleFrame { frame, held },
+        Address::Any => unreachable!("a request about the process names no stop to be held"),
+    }
 }
 
 fn deliver(address: Address, request: FromEngine) {
     let registry = registry();
     let found = match address {
         // the lowest-numbered held stop, so which thread answers a
-        // process-wide question is decided rather than raced
-        Address::Any => registry.held.iter().min_by_key(|entry| entry.stop),
+        // process-wide question is decided rather than raced. one that is
+        // answering something aside would answer this only after it
+        Address::Any => registry
+            .held
+            .iter()
+            .filter(|entry| entry.aside.is_none())
+            .min_by_key(|entry| entry.stop),
         Address::Stop(stop) => registry.held.iter().find(|entry| entry.stop == stop),
         Address::Frame(frame) => registry.held.iter().find(|entry| entry.stop == frame.stop),
     };
 
     match found {
+        Some(&Entry {
+            stop,
+            aside: Some(answering),
+            ..
+        }) => {
+            drop(registry);
+            attach::send(&FromAgent::Refused {
+                reason: busy(stop, answering),
+            });
+        }
         Some(entry) => {
             let mailbox = Arc::clone(&entry.mailbox);
             drop(registry);
             mailbox.post(Command::Answer(request));
         }
         None => {
-            let reason = match address {
-                // nothing is held and the answer is about the process, so it is
-                // answered on a thread of the agent's own while the program
-                // goes on running
-                Address::Any => {
-                    drop(registry);
-                    crate::unheld::answer(request);
-                    return;
-                }
-                Address::Stop(stop) => Refusal::NoSuchStop {
-                    stop,
-                    held: registry.stops(),
-                },
-                Address::Frame(frame) => Refusal::StaleFrame {
-                    frame,
-                    held: registry.stops(),
-                },
-            };
+            // no held thread is free and the answer is about the process, so it
+            // is answered on a thread of the agent's own while the program goes
+            // on running
+            if matches!(address, Address::Any) {
+                drop(registry);
+                crate::unheld::answer(request);
+                return;
+            }
+            let reason = not_held(address, &registry);
             drop(registry);
             attach::send(&FromAgent::Refused { reason });
         }

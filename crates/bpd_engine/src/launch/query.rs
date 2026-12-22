@@ -113,7 +113,14 @@ impl Attached {
             .held
             .iter()
             .find(|held| held.stop == stop)
-            .expect("the stack walk answered, so this stop is held")
+            // the walk answered, and between that and this another front end
+            // can have let the thread go
+            .ok_or_else(|| bpd_core::Error::Refused {
+                reason: bpd_core::Refusal::NoSuchStop {
+                    stop,
+                    held: self.held.iter().map(|held| held.stop).collect(),
+                },
+            })?
             .clone();
 
         let mut reading = Reading {
