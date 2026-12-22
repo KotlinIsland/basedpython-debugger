@@ -3745,10 +3745,12 @@ impl Adapter {
                 },
             ),
         };
+        let asked = target.to_string();
         let body = match self.ask(Request::DataBreakpointInfo { frame, target })? {
             Response::DataBreakpointInfo(Watchable::Place { place }) => serde_json::json!({
                 "dataId": place.id,
                 "description": place.to_string(),
+                DATA_NAME_FIELD: asked,
                 "accessTypes": ["write"],
                 // a place is one dict of one process, and a session that
                 // restored it into another would be watching nothing
@@ -5414,8 +5416,29 @@ fn stopped_body(reason: &StopReason, thread: i64, whole_program: bool) -> serde_
     {
         body[EXCEPTION_CLASS_FIELD] = serde_json::json!(rule);
     }
+    if let StopReason::DataBreakpoint { writes, .. } = reason {
+        body[WRITES_FIELD] = writes.iter().map(rendered_write).collect();
+    }
     body
 }
+
+/// the field of a `stopped` event with each write a data breakpoint's stop was
+/// made for
+///
+/// the `description` says the same in a sentence, for a client that shows only
+/// that. one that draws the old value beside the new, or goes to the line of
+/// the write, needs them apart, and DAP has no field for either. MCP carries
+/// the writes whole in the stop's reason
+const WRITES_FIELD: &str = "bpdWrites";
+
+/// the field of a `dataBreakpointInfo` answer with what was asked about, the
+/// way python writes it: `config.timeout`
+///
+/// the `description` says which dict the place is in, which is exact and is not
+/// what a person called it. a client that asked by `variablesReference` cannot
+/// write this itself, because the steps it opened do not say which are
+/// attributes and which are entries
+const DATA_NAME_FIELD: &str = "bpdName";
 
 /// the field of a `stopped` event naming the catchpoints that made it
 ///
@@ -5747,6 +5770,29 @@ fn said_of(write: &Written) -> String {
         held(&write.before),
         held(&write.after),
     )
+}
+
+/// one write, as [`WRITES_FIELD`] carries it
+///
+/// `dataId` is the place's, which a client set the breakpoint with. `before` is
+/// null for a key the write added and `after` for one it removed
+fn rendered_write(write: &Written) -> serde_json::Value {
+    let held = |held: &Kept| match held {
+        Kept::Absent => serde_json::Value::Null,
+        Kept::Value { value } => serde_json::json!({
+            "value": summary(value),
+            "type": value.kind,
+        }),
+    };
+    serde_json::json!({
+        "dataId": write.place.id,
+        "change": write.change,
+        "before": held(&write.before),
+        "after": held(&write.after),
+        "source": located_source_of(&write.file, write.line, None),
+        "line": write.line,
+        "function": write.function,
+    })
 }
 
 /// one step of a variables path, as a data breakpoint's target carries it

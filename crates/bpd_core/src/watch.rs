@@ -50,6 +50,19 @@ pub enum Target {
     },
 }
 
+/// the target the way python writes it: `config.timeout`, `boxes["first"].x`
+impl std::fmt::Display for Target {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Variable { name, path, .. } => {
+                formatter.write_str(name)?;
+                path.iter().try_for_each(|hop| write!(formatter, "{hop}"))
+            }
+            Self::Expression { expression } => formatter.write_str(expression),
+        }
+    }
+}
+
 /// one step from a value to something it holds, as a variables view takes it
 ///
 /// each step names what it reaches the way python itself does: an attribute

@@ -47,7 +47,10 @@ breakpoint names that id, and a set that leaves a place out forgets it
 
 in DAP the `dataId` is the place's id, `accessTypes` is `["write"]` and
 `canPersist` is `false`, because a place is an object of this process and means
-nothing in the next. ids of data breakpoints and of source breakpoints are minted
+nothing in the next. the answer has `bpdName` too, what was asked about the way
+python writes it — `config.timeout`, `boxes["first"].x` — since a client that
+asked by `variablesReference` cannot tell the attributes it opened from the
+entries. ids of data breakpoints and of source breakpoints are minted
 from one counter, because a `breakpoint` event names a breakpoint by its id
 alone. a data breakpoint sent again unchanged keeps its id. `asAddress`, `bytes`
 and `mode` are refused by name — bpd watches a key, never an address or a range
@@ -129,7 +132,27 @@ is held:
 `counter` in the globals of module `__main__` changed by `bump` at app.py:12: 1 before, 2 after — held at app.py:13, after the write
 ```
 
-and `hitBreakpointIds` names every data breakpoint the landing answers for
+and `hitBreakpointIds` names every data breakpoint the landing answers for. the
+same writes are on the event as data, in `bpdWrites`, for a client that draws the
+old value beside the new or goes to the line of the write, which DAP has no field
+for:
+
+```json
+{
+  "dataId": "place-1",
+  "change": "modified",
+  "before": { "value": "1", "type": "int" },
+  "after": { "value": "2", "type": "int" },
+  "source": { "name": "app.py", "path": "/work/app.py" },
+  "line": 12,
+  "function": "bump"
+}
+```
+
+`dataId` is the place the write was made to, the one its breakpoints were set
+with. `before` is `null` for a key the write added and `after` for one it
+removed. `change` is `added`, `modified`, `deleted`, `cleared` or `cloned`, as it
+is in MCP, where a stop's reason carries the writes whole
 
 the values a write kept are let go of **after** the thread is let go, never
 while the stop is being made: an object whose last reference was the key has its

@@ -119,6 +119,7 @@ over_each_transport!(
     a_module_namespace_spends_nothing_on_what_was_not_opened,
     a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote,
     a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed,
+    a_write_that_adds_or_removes_a_key_has_no_value_on_that_side,
     a_catchpoint_the_launch_carries_is_armed_before_the_program_runs_a_line,
     a_catchpoint_whose_condition_raised_is_named_on_the_stop_it_made,
     a_name_a_client_can_evaluate_is_given_and_one_it_would_misread_is_not,
@@ -3869,6 +3870,7 @@ fn a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote(transpor
     assert_eq!(info["body"]["canPersist"], false);
     let data_id = info["body"]["dataId"].clone();
     assert!(data_id.is_string(), "{info}");
+    assert_eq!(info["body"]["bpdName"], "counter", "{info}");
     assert_eq!(
         info["body"]["description"], "`counter` in the globals of module `__main__`",
         "{info}"
@@ -3934,6 +3936,24 @@ fn a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote(transpor
             && said.contains("0 before, 1 after"),
         "{said}"
     );
+    // and the same write as data, for a client that draws it rather than quoting
+    // the sentence. `dataId` is the one the breakpoint was set with
+    assert_eq!(
+        written["body"]["bpdWrites"],
+        serde_json::json!([{
+            "dataId": data_id,
+            "change": "modified",
+            "before": { "value": "0", "type": "int" },
+            "after": { "value": "1", "type": "int" },
+            "source": {
+                "name": fixture.path().file_name().and_then(|name| name.to_str()),
+                "path": fixture.path(),
+            },
+            "line": line_of(WATCHED, "# writes counter"),
+            "function": "bump",
+        }]),
+        "{written}"
+    );
     let thread = written["body"]["threadId"].clone();
     let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
     assert_eq!(
@@ -3949,6 +3969,85 @@ fn a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote(transpor
         "the program read what it wrote: {}",
         client.output()
     );
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+/// a key added, and then removed
+const COMES_AND_GOES: &str = r#"box = {}
+start = 1  # held here
+box["key"] = "a"  # adds it
+del box["key"]  # removes it
+"#;
+
+fn a_write_that_adds_or_removes_a_key_has_no_value_on_that_side(transport: Transport) {
+    let fixture = Fixture::new("comes_and_goes", COMES_AND_GOES);
+    let mut client = Client::start(transport);
+
+    client.request("initialize", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": fixture.path() },
+            "breakpoints": [ { "line": line_of(COMES_AND_GOES, "# held here") } ],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+
+    let stopped = client.event("stopped");
+    assert!(
+        stopped["body"]["bpdWrites"].is_null(),
+        "no write made a line breakpoint's stop: {stopped}"
+    );
+    let thread = stopped["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    let frame = stack["body"]["stackFrames"][0]["id"].clone();
+    let info = client.request(
+        "dataBreakpointInfo",
+        &serde_json::json!({ "name": "box['key']", "frameId": frame }),
+    );
+    assert_eq!(info["success"], true, "{info}");
+    assert_eq!(
+        info["body"]["bpdName"], "box['key']",
+        "an expression is named as the client wrote it: {info}"
+    );
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({ "source": { "path": fixture.path() }, "breakpoints": [] }),
+    );
+    let set = client.request(
+        "setDataBreakpoints",
+        &serde_json::json!({ "breakpoints": [ { "dataId": info["body"]["dataId"] } ] }),
+    );
+    assert_eq!(set["body"]["breakpoints"][0]["verified"], true, "{set}");
+
+    for (change, marker, absent, held) in [
+        ("added", "# adds it", "before", "after"),
+        ("deleted", "# removes it", "after", "before"),
+    ] {
+        client.request("continue", &serde_json::json!({ "threadId": thread }));
+        let written = client.event("stopped");
+        let write = &written["body"]["bpdWrites"][0];
+        assert_eq!(write["change"], change, "{written}");
+        assert_eq!(write["line"], line_of(COMES_AND_GOES, marker), "{written}");
+        assert!(
+            write
+                .as_object()
+                .is_some_and(|write| write.contains_key(absent))
+                && write[absent].is_null(),
+            "said, and said to be nothing: {written}"
+        );
+        assert_eq!(write[held]["type"], "str", "{written}");
+    }
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
 }
@@ -4022,6 +4121,10 @@ fn a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed(tra
         &serde_json::json!({ "variablesReference": first, "name": "x" }),
     );
     assert_eq!(info["success"], true, "{info}");
+    assert_eq!(
+        info["body"]["bpdName"], r#"boxes["first"].x"#,
+        "named the way python writes it: {info}"
+    );
     let address = client.request(
         "evaluate",
         &serde_json::json!({ "expression": "hex(id(boxes['first']))", "frameId": frame }),
