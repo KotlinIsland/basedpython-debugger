@@ -94,8 +94,8 @@ fn bound(resolved: &Resolved) -> (u32, &[Site]) {
         Binding::Unbound { reason } => {
             panic!("breakpoint {} did not bind: {reason}", resolved.id)
         }
-        Binding::Watching { .. } => {
-            unreachable!("breakpoint {} is a source breakpoint", resolved.id)
+        Binding::Watching { .. } | Binding::WatchingAttribute { .. } => {
+            unreachable!("breakpoint {} is on a source line", resolved.id)
         }
     }
 }
@@ -113,8 +113,8 @@ fn unbound(resolved: &Resolved) -> &Unbound {
              {nodes:?}, and was not supposed to bind at all",
             resolved.id
         ),
-        Binding::Watching { .. } => {
-            unreachable!("breakpoint {} is a source breakpoint", resolved.id)
+        Binding::Watching { .. } | Binding::WatchingAttribute { .. } => {
+            unreachable!("breakpoint {} is on a source line", resolved.id)
         }
     }
 }
@@ -1032,7 +1032,9 @@ fn a_path_that_differs_only_in_case_is_never_bound_to_a_different_file() {
             matches!(reason, Unbound::Unresolvable { .. }),
             "the filesystem says that path is not there, and got {reason}"
         ),
-        Binding::Watching { .. } => unreachable!("breakpoint 2 is a source breakpoint"),
+        Binding::Watching { .. } | Binding::WatchingAttribute { .. } => {
+            unreachable!("breakpoint 2 is on a source line")
+        }
         Binding::BoundInTemplate { nodes, .. } => {
             panic!("a python file bound as a django template, in {nodes:?}")
         }

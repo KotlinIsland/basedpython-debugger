@@ -26,8 +26,9 @@
 //!   a data breakpoint watches a key of a dict, through cpython's dict
 //!   watchers, and never a range of memory: an address in a cpython process
 //!   names an object's header, and a write to the object is not a write there.
-//!   the one access a breakpoint can have is a write, so there is no mode to
-//!   choose
+//!   the one access a data breakpoint can have is a write, so there is no mode
+//!   to choose. a **source** breakpoint has modes, and `breakpointModes` lists
+//!   them
 //! - **`supportsDelayedStackTraceLoading`** — [`bpd_core::Request::Stack`]
 //!   bounds a walk by how many frames from the top, and has no way to start
 //!   part way down. a client that paged from the middle would be answered from
@@ -38,6 +39,76 @@
 //!   signal a process can send another that it may handle and then end on its
 //!   own. the capability is the promise of a graceful end, and on windows
 //!   nothing keeps it
+
+use bpd_core::WatchAccess;
+
+/// one thing a source breakpoint can be asked to do with its line
+struct Mode {
+    name: &'static str,
+    label: &'static str,
+    description: &'static str,
+    access: Option<WatchAccess>,
+}
+
+/// every mode a source breakpoint can have
+///
+/// the ordinary one is on the list, because a client that offers the modes as a
+/// choice needs one to choose to go back to it. a breakpoint with no `mode` is
+/// that one too
+const MODES: [Mode; 4] = [
+    Mode {
+        name: "line",
+        label: "line",
+        description: "stop when the line is about to run",
+        access: None,
+    },
+    Mode {
+        name: "attributeAccess",
+        label: "attribute read or written",
+        description: "stop where the attribute this line declares is read, written or deleted, \
+                      on the class or any instance of it",
+        access: Some(WatchAccess::ReadWrite),
+    },
+    Mode {
+        name: "attributeRead",
+        label: "attribute read",
+        description: "stop where the attribute this line declares is read, on the class or any \
+                      instance of it",
+        access: Some(WatchAccess::Read),
+    },
+    Mode {
+        name: "attributeWrite",
+        label: "attribute written",
+        description: "stop where the attribute this line declares is written or deleted, on the \
+                      class or any instance of it",
+        access: Some(WatchAccess::Write),
+    },
+];
+
+/// what a source breakpoint's `mode` asks for, or the refusal for one that is
+/// not advertised
+///
+/// refused rather than taken for a line breakpoint: a client that named a mode
+/// would be told its breakpoint is set, and it would be another one
+pub(crate) fn mode(asked: &serde_json::Value) -> Result<Option<WatchAccess>, String> {
+    if asked.is_null() {
+        return Ok(None);
+    }
+    MODES
+        .iter()
+        .find(|mode| asked.as_str() == Some(mode.name))
+        .map(|mode| mode.access)
+        .ok_or_else(|| {
+            let known: Vec<String> = MODES
+                .iter()
+                .map(|mode| format!("`{}`", mode.name))
+                .collect();
+            format!(
+                "{asked} is not a mode a breakpoint can have. they are {}",
+                known.join(", ")
+            )
+        })
+}
 
 /// the `initialize` response body
 pub fn capabilities() -> serde_json::Value {
@@ -118,6 +189,17 @@ pub fn capabilities() -> serde_json::Value {
         // false, because a place is one dict of one process
         "supportsDataBreakpoints": true,
 
+        // what a source breakpoint's `mode` may be — see `mode`
+        "breakpointModes": MODES
+            .iter()
+            .map(|mode| serde_json::json!({
+                "mode": mode.name,
+                "label": mode.label,
+                "description": mode.description,
+                "appliesTo": ["source"],
+            }))
+            .collect::<Vec<_>>(),
+
         "exceptionBreakpointFilters": [
             {
                 "filter": "raised",
@@ -143,6 +225,32 @@ pub fn capabilities() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_mode_advertised_is_one_a_breakpoint_can_be_set_with_and_no_other_is() {
+        let advertised = capabilities();
+        let modes = advertised["breakpointModes"]
+            .as_array()
+            .expect("the modes are a list");
+        let taken: Vec<Option<WatchAccess>> = modes
+            .iter()
+            .map(|one| mode(&one["mode"]).expect("an advertised mode is taken"))
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                None,
+                Some(WatchAccess::ReadWrite),
+                Some(WatchAccess::Read),
+                Some(WatchAccess::Write)
+            ]
+        );
+        assert_eq!(mode(&serde_json::Value::Null), Ok(None));
+        for wrong in [serde_json::json!("hardware"), serde_json::json!(1)] {
+            let refused = mode(&wrong).expect_err("it is not advertised");
+            assert!(refused.contains("`attributeRead`"), "{refused}");
+        }
+    }
 
     #[test]
     fn nothing_is_advertised_as_true_unless_a_request_implements_it() {

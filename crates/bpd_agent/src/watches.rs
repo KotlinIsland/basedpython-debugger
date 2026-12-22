@@ -79,8 +79,8 @@
 //! exactly as it does with the gil. that is one native call per instruction on
 //! every thread for as long as one is set, which is the price of an answer
 //! that is true — the same one gdb pays for a watchpoint it has no hardware
-//! for. `INSTRUCTION` is never answered with `DISABLE`, so nothing a landing
-//! needs is ever forgotten
+//! for. `INSTRUCTION` is never answered with `DISABLE` while one is set or a
+//! landing waits, so nothing a landing needs is ever forgotten
 //!
 //! ## a write no thread can be held for is said
 //!
@@ -1759,7 +1759,19 @@ pub(crate) fn apply(python: Python<'_>, requests: Vec<DataBreakpoint>) -> PyResu
     drop(forgotten);
     drop(dropped_plans);
     session::refresh_events(python)?;
-    Ok(resolved)
+    offer_forgotten_instructions(python).map(|()| resolved)
+}
+
+/// have every instruction offered again, once a write may land on any of them
+///
+/// a landing is the writing frame's next instruction, whichever it is, and the
+/// attribute breakpoints have had the interpreter forget the ones that use
+/// nothing they watch. none is forgotten while a data breakpoint is set
+fn offer_forgotten_instructions(python: Python<'_>) -> PyResult<()> {
+    if wants_exits() && crate::attributes::armed() {
+        events::restart(python)?;
+    }
+    Ok(())
 }
 
 /// give the table up in a forked child

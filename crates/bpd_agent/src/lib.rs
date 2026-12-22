@@ -11,6 +11,7 @@
 
 mod armed;
 mod attach;
+mod attributes;
 mod breakpoints;
 mod bytecode;
 mod catches;
@@ -514,6 +515,10 @@ fn on_py_start<'py>(
     // moves no frame from a `PY_START` — see `crate::held`
     let _held = held::unmovable(bpd_core::HeldIn::Start);
 
+    // before the render hook below returns: django's own code can use a watched
+    // attribute like any other
+    attributes::entered(python, code)?;
+
     // the one code object this event is armed *locally* on, and the one place
     // in the agent where deciding needs the frame — the question is which
     // django node is about to render, and the node is only reachable there.
@@ -774,14 +779,18 @@ fn on_line<'py>(
 /// free-threaded build with a data breakpoint set has it armed for the whole
 /// program instead — see [`watches`]
 ///
-/// there is no breakpoint, pause or stopped world to consider here the way
+/// it is also armed on the code that uses a watched attribute, for as long as one
+/// is — see [`attributes`] — and there every instruction that uses none is
+/// answered with `DISABLE`
+///
+/// there is no line breakpoint, pause or stopped world to consider here the way
 /// there is on a line: all three are decided at lines, and the line this lands
 /// mid-way through has already been offered to them
 #[pyfunction]
 fn on_instruction<'py>(
     python: Python<'py>,
     code: &Bound<'py, PyAny>,
-    _offset: i32,
+    offset: u32,
 ) -> PyResult<Bound<'py, PyAny>> {
     // a session being given back is not in any callback it can see: see
     // [`events::Inside`]
@@ -798,10 +807,31 @@ fn on_instruction<'py>(
         let _held = held::unmovable(bpd_core::HeldIn::Instruction);
         written_here(python, watches::Frame::GoesOn)?;
     }
-    if !steps::armed_here() {
-        return Ok(python.None().into_bound(python));
+    // asked whatever an attribute breakpoint decides, as a line asks it: a step
+    // that landed here has to be taken off either way
+    let landed = if steps::armed_here() {
+        steps::reached_instruction(python)?
+    } else {
+        None
+    };
+    match attributes::here(code.as_ptr() as usize, offset) {
+        attributes::Here::Used(site) => {
+            // a breakpoint decides the reason, for the reason one does on a line
+            if attribute_used_here(python, code, site)? {
+                return Ok(python.None().into_bound(python));
+            }
+        }
+        // an operation may want any instruction, and so does a landing — the
+        // same rule, and the same window on a free-threaded build, that a line
+        // has
+        attributes::Here::Nothing
+            if landed.is_none() && !armed::armed_anywhere() && !watches::wants_exits() =>
+        {
+            return Ok(events::disable(python));
+        }
+        attributes::Here::Nothing | attributes::Here::NotMine => {}
     }
-    let Some(kind) = steps::reached_instruction(python)? else {
+    let Some(kind) = landed else {
         return Ok(python.None().into_bound(python));
     };
     let _held = held::unmovable(bpd_core::HeldIn::Instruction);
@@ -829,6 +859,60 @@ fn on_instruction<'py>(
     // object's instrumentation off, and a location forgotten here would be one
     // the next step out into this caller was never offered
     Ok(python.None().into_bound(python))
+}
+
+/// decide the breakpoints on an attribute the running frame is about to use, and
+/// say whether this thread was held for one
+///
+/// what a line does for the breakpoints bound to it, in the same order and for
+/// the same reasons — see [`on_line`]
+fn attribute_used_here(
+    python: Python<'_>,
+    code: &Bound<'_, PyAny>,
+    site: bytecode::attributes::Site,
+) -> PyResult<bool> {
+    if conditions::evaluating() {
+        return Ok(false);
+    }
+    let frame = events::current_frame(python)?;
+    let Some(using) = attributes::used(code, &frame, site)? else {
+        return Ok(false);
+    };
+    let _held = held::unmovable(bpd_core::HeldIn::Instruction);
+    let at = sources::locate(frames::filename(code)?, frames::line_now(&frame)?);
+    let thread = events::thread_ident(python)?;
+    let Fired {
+        stopping,
+        acted,
+        failure,
+    } = fire_the_breakpoints(python, Some(using.plans.clone()), &at.file, at.line, thread)?;
+    session::announce_rebinding(breakpoints::arm_after(python, &acted)?);
+
+    let reason = if let Some((breakpoint, raised)) = failure {
+        StopReason::EvaluationFailed {
+            breakpoint,
+            part: raised.part,
+            expression: raised.expression,
+            file: at.file,
+            line: at.line,
+            error: raised.error,
+        }
+    } else if stopping.is_empty() {
+        return Ok(false);
+    } else {
+        // rendering a value is bpd's doing, and so is anything its `__repr__`
+        // writes
+        let _bpds = watches::bpds_own();
+        StopReason::AttributeAccess {
+            breakpoints: stopping,
+            accessed: Box::new(using.accessed(python)?),
+            file: at.file,
+            line: at.line,
+        }
+    };
+    let taken_off = left_armed_here(python)?;
+    session::stop_taking_off(python, taken_off, thread, reason)?;
+    Ok(true)
 }
 
 /// take off whatever this thread had armed, because something is about to hold it
@@ -1143,6 +1227,7 @@ fn on_py_return<'py>(
 }
 
 /// the `PY_RESUME` callback, armed for the program while a step in is in flight
+/// or an attribute is watched
 ///
 /// resuming a generator or a coroutine enters a frame without starting one, so
 /// this is the event a step in needs for `next(gen)` and for the second `await`
@@ -1151,7 +1236,7 @@ fn on_py_return<'py>(
 #[pyfunction]
 fn on_py_resume<'py>(
     python: Python<'py>,
-    _code: &Bound<'py, PyAny>,
+    code: &Bound<'py, PyAny>,
     _offset: i32,
 ) -> PyResult<Bound<'py, PyAny>> {
     // a session being given back is not in any callback it can see: see
@@ -1160,10 +1245,13 @@ fn on_py_resume<'py>(
         return Ok(python.None().into_bound(python));
     };
     let _ours = catches::ours();
+    attributes::entered(python, code)?;
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
-    Ok(python.None().into_bound(python))
+    // the code has been looked at, so nothing needs this resumption again until
+    // something is armed — which offers it again
+    Ok(may_forget_a_code_object(python))
 }
 
 /// the `PY_THROW` callback, the third way a frame is entered
@@ -1174,7 +1262,7 @@ fn on_py_resume<'py>(
 #[pyfunction]
 fn on_py_throw<'py>(
     python: Python<'py>,
-    _code: &Bound<'py, PyAny>,
+    code: &Bound<'py, PyAny>,
     _offset: i32,
     _thrown: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -1184,9 +1272,12 @@ fn on_py_throw<'py>(
         return Ok(python.None().into_bound(python));
     };
     let _ours = catches::ours();
+    attributes::entered(python, code)?;
     if steps::armed_here() {
         steps::entered_frame(python)?;
     }
+    // never `DISABLE`: `PY_THROW` is not one of the events cpython lets a tool
+    // disable at a location, and answering it raises
     Ok(python.None().into_bound(python))
 }
 

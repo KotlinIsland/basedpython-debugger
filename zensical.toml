@@ -66,6 +66,7 @@ development = [
     "development/breakpoints.md",
     "development/catchpoints.md",
     "development/data-breakpoints.md",
+    "development/attribute-breakpoints.md",
     "development/state.md",
     "development/stepping.md",
     "development/jumps.md",

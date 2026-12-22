@@ -117,6 +117,7 @@ over_each_transport!(
     a_comment_indented_under_a_def_is_refused_rather_than_moved_out_of_it,
     an_object_read_with_its_repr_still_opens_onto_its_attributes,
     a_module_namespace_spends_nothing_on_what_was_not_opened,
+    a_breakpoint_with_an_attribute_mode_stops_where_the_attribute_is_used,
     a_data_breakpoint_holds_the_thread_that_wrote_and_says_what_it_wrote,
     a_data_breakpoint_through_a_dicts_entry_watches_the_entry_the_view_showed,
     a_write_that_adds_or_removes_a_key_has_no_value_on_that_side,
@@ -4048,6 +4049,112 @@ fn a_write_that_adds_or_removes_a_key_has_no_value_on_that_side(transport: Trans
     client.request("continue", &serde_json::json!({ "threadId": thread }));
     client.event("exited");
     client.event("terminated");
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+/// an attribute declared, then used in two ways
+const USED: &str = r#"class Config:
+    timeout = 30  # declares
+
+
+def shorten(config):
+    config.timeout = 5  # writes it
+
+
+config = Config()
+shorten(config)
+print("timeout", config.timeout, flush=True)  # reads it
+"#;
+
+fn a_breakpoint_with_an_attribute_mode_stops_where_the_attribute_is_used(transport: Transport) {
+    let fixture = Fixture::new("used", USED);
+    let mut client = Client::start(transport);
+    let initialized = client.request("initialize", &serde_json::json!({}));
+    let modes: Vec<&str> = initialized["body"]["breakpointModes"]
+        .as_array()
+        .expect("the modes are advertised")
+        .iter()
+        .filter_map(|mode| mode["mode"].as_str())
+        .collect();
+    assert_eq!(
+        modes,
+        ["line", "attributeAccess", "attributeRead", "attributeWrite"]
+    );
+    client.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(), "python": interpreter(), "stopOnEntry": true,
+        }),
+    );
+    client.event("initialized");
+    client.request("configurationDone", &serde_json::json!({}));
+    let thread = client.event("stopped")["body"]["threadId"].clone();
+
+    let mut set = |line: u32, mode: &str| {
+        client.request(
+            "setBreakpoints",
+            &serde_json::json!({
+                "source": { "path": fixture.path() },
+                "breakpoints": [ { "line": line, "mode": mode } ],
+            }),
+        )
+    };
+    let declares = line_of(USED, "# declares");
+    let unknown = set(declares, "hardware");
+    assert_eq!(unknown["success"], false, "{unknown}");
+    assert!(
+        unknown["message"]
+            .as_str()
+            .is_some_and(|said| said.contains("`attributeRead`")),
+        "{unknown}"
+    );
+    let nothing = set(line_of(USED, "# reads it"), "attributeRead");
+    let refused = &nothing["body"]["breakpoints"][0];
+    assert_eq!(refused["verified"], false, "{nothing}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|said| said.contains("declares no attribute")),
+        "{nothing}"
+    );
+    let answer = set(declares, "attributeAccess");
+    let watching = answer["body"]["breakpoints"][0].clone();
+    assert_eq!(watching["verified"], true, "{answer}");
+    assert_eq!(watching["line"], declares, "{answer}");
+    assert!(
+        watching["message"]
+            .as_str()
+            .is_some_and(|said| said.contains("`Config.timeout`")),
+        "{answer}"
+    );
+
+    for (marker, frame, says) in [
+        ("# writes it", "shorten", ["30", "being assigned is 5"]),
+        ("# reads it", "<module>", ["read", ": 5"]),
+    ] {
+        client.request("continue", &serde_json::json!({ "threadId": thread }));
+        let stopped = client.event("stopped");
+        assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+        assert_eq!(
+            stopped["body"]["hitBreakpointIds"],
+            serde_json::json!([watching["id"]]),
+            "{stopped}"
+        );
+        let said = stopped["body"]["description"]
+            .as_str()
+            .expect("a stop is described");
+        assert!(says.iter().all(|part| said.contains(part)), "{said}");
+        let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+        let top = &stack["body"]["stackFrames"][0];
+        assert_eq!(top["name"], frame, "{stack}");
+        assert_eq!(top["line"], line_of(USED, marker), "{stack}");
+    }
+
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("exited");
+    client.event("terminated");
+    assert!(client.output().contains("timeout 5"), "{}", client.output());
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
 }

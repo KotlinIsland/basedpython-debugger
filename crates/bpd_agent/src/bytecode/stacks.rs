@@ -115,7 +115,7 @@ fn marked(
     read: &[Instruction],
     table: &[Handler],
 ) -> PyResult<HashMap<u32, Vec<Kind>>> {
-    let dis = python.import("dis")?;
+    let dis = crate::stdlib::dis(python)?;
     let index_of: HashMap<u32, usize> = read
         .iter()
         .enumerate()

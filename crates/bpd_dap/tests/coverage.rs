@@ -405,6 +405,26 @@ fn a_suspend_policy_reaches_the_session_on_the_breakpoint_at_its_location() {
 }
 
 #[test]
+fn a_breakpoints_mode_reaches_the_session_as_the_access_it_stops_on() {
+    let asked = Asked::default();
+    drive(&asked);
+    let recorded = asked.lock().expect("the recorder is not poisoned");
+    // line 9 named no mode, and an adapter that gave it one would be setting
+    // another breakpoint than the client asked for
+    let accesses: Vec<(u32, Option<bpd_core::WatchAccess>)> = recorded
+        .breakpoints
+        .iter()
+        .map(|breakpoint| (breakpoint.line, breakpoint.access))
+        .collect();
+    assert!(
+        accesses.contains(&(3, Some(bpd_core::WatchAccess::Write)))
+            && accesses.contains(&(9, None)),
+        "`{}` never reached the session: {accesses:?}",
+        Facet::AttributeAccess.name()
+    );
+}
+
+#[test]
 fn a_rule_from_bpd_set_exception_classes_reaches_the_session_with_its_own_library_choice() {
     // the claim `reach_of_facet` makes about `Facet::ExceptionClassLibraries`.
     // the launch left `justMyCode` on, so an option ignores library files and
@@ -1367,7 +1387,7 @@ fn drive_until(asked: &Asked, ending: Told) -> Transcript {
         serde_json::json!({
             "source": { "path": "/tmp/fake.py" },
             "breakpoints": [
-                { "line": 3, "condition": "total > 1" },
+                { "line": 3, "condition": "total > 1", "mode": "attributeWrite" },
                 // and one that waits for the first, named by **file and line**
                 // rather than by id: this adapter re-mints breakpoint ids on
                 // every `setBreakpoints`, so an id from an earlier response is

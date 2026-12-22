@@ -1722,6 +1722,68 @@ print("done", flush=True)
 "#;
 
 #[cfg(unix)]
+/// an attribute declared, then used in two ways
+const USED: &str = r#"class Config:
+    timeout = 30  # declares
+
+
+def shorten(config):
+    config.timeout = 5  # writes it
+
+
+config = Config()
+shorten(config)
+print("timeout", config.timeout, flush=True)  # reads it
+"#;
+
+#[test]
+fn a_breakpoint_with_an_access_answers_with_the_use_it_stopped_before() {
+    let fixture = Fixture::new("used", USED);
+    let mut client = Client::start();
+    client.ask(
+        "initialize",
+        &serde_json::json!({ "protocolVersion": bpd_mcp::LEGACY_VERSION }),
+    );
+    client.call(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    let set = client.call(
+        "set_breakpoints",
+        &serde_json::json!({ "breakpoints": [
+            { "file": fixture.path(), "line": line_of(USED, "# declares"), "access": "read_write" },
+            { "file": fixture.path(), "line": line_of(USED, "# writes it"), "access": "read" },
+        ] }),
+    );
+    let watching = &set["breakpoints"][0];
+    assert_eq!(
+        watching["watching_attribute"],
+        serde_json::json!({ "names": ["timeout"], "class": "Config", "access": "read_write" }),
+        "{set}"
+    );
+    assert_eq!(
+        set["breakpoints"][1]["unbound"]["unbound"], "declares_no_attribute",
+        "{set}"
+    );
+
+    let written = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    let reason = &written["reason"]["attribute_access"];
+    assert_eq!(reason["breakpoints"], serde_json::json!([1]), "{written}");
+    assert_eq!(reason["line"], line_of(USED, "# writes it"), "{written}");
+    let accessed = &reason["accessed"];
+    assert_eq!(accessed["kind"], "write", "{written}");
+    assert_eq!(accessed["name"], "timeout", "{written}");
+    assert_eq!(accessed["found"]["found"], "class", "{written}");
+    assert_eq!(accessed["storing"]["content"]["text"], "5", "{written}");
+    assert_eq!(written["frames"][0]["function"], "shorten", "{written}");
+
+    let read = client.call("continue_", &serde_json::json!({ "deadline_ms": GENEROUS }));
+    let accessed = &read["reason"]["attribute_access"]["accessed"];
+    assert_eq!(accessed["kind"], "read", "{read}");
+    assert_eq!(accessed["found"]["found"], "instance", "{read}");
+    assert_eq!(accessed["found"]["value"]["content"]["text"], "5", "{read}");
+}
+
 #[test]
 fn a_detach_gives_the_program_back_with_none_of_its_catchpoints_or_data_breakpoints() {
     // a give back puts every setting a session can change back to what a fresh

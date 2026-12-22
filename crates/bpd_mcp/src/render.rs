@@ -470,6 +470,12 @@ pub fn restarted(restarted: &Restarted) -> serde_json::Value {
     rendered
 }
 
+/// the names one line declares, any of which a breakpoint on them stops for
+fn either(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    names.join(" or ")
+}
+
 /// what replacing a file's code did to the process, or what stopped it
 ///
 /// the refusals are rendered as their own sentences rather than summarised.
@@ -559,6 +565,12 @@ pub fn replaced(replacement: &Replacements) -> serde_json::Value {
                     one.id
                 )
             }
+            Binding::WatchingAttribute { names, class, .. } => format!(
+                "breakpoint {} stops where {} of `{class}` is used, and was resolved again \
+                 against the code that is running",
+                one.id,
+                either(names)
+            ),
             Binding::Unbound { reason } => {
                 format!("breakpoint {} is **unbound** now: {reason}", one.id)
             }
@@ -700,6 +712,28 @@ pub fn breakpoints(
                     rendered["bound"] = false.into();
                     rendered["unbound"] = serde_json::json!(reason);
                     rendered["says"] = reason.to_string().into();
+                }
+                Binding::WatchingAttribute {
+                    names,
+                    class,
+                    line,
+                    access,
+                    evaluation,
+                } => {
+                    // not `bound`: that says the line stops, and this one does not
+                    rendered["watching_attribute"] = serde_json::json!({
+                        "names": names,
+                        "class": class,
+                        "access": access,
+                    });
+                    rendered["line"] = (*line).into();
+                    rendered["evaluation"] = serde_json::json!(evaluation);
+                    rendered["says"] = format!(
+                        "stops before a {access} of {} on `{class}`, a subclass or an instance, \
+                         and not on this line",
+                        either(names)
+                    )
+                    .into();
                 }
                 Binding::Watching { .. } => unreachable!(
                     "breakpoint {} is a source breakpoint, and only a data \

@@ -33,6 +33,8 @@ a debugger for python and [basedpython](https://github.com/KotlinIsland/basedpyt
     debugged child stops, so nothing turns it on for you — and with it off the
     child is still *reported*, which is what turns an unbound breakpoint into a
     reason
+- **attribute breakpoints** — set on the line that declares `b = 1`, stopping
+    before each `a.b` that reads or writes it, on every instance of the class
 - **basedpython aware** — `.by` breakpoints bind to the generated line and
     report both locations, and a `.by` frame carries where the interpreter really
     is. the map is verified against a hash of **both** artefacts before it

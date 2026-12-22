@@ -263,6 +263,24 @@ fn a_suspend_policy_reaches_the_session_on_its_breakpoint() {
 }
 
 #[test]
+fn the_access_a_breakpoint_stops_on_reaches_the_session() {
+    let asked = Asked::default();
+    drive(&asked);
+    let recorded = asked.lock().expect("the recorder is not poisoned");
+    let accesses: Vec<(u32, Option<bpd_core::WatchAccess>)> = recorded
+        .breakpoints
+        .iter()
+        .map(|breakpoint| (breakpoint.line, breakpoint.access))
+        .collect();
+    assert!(
+        accesses.contains(&(3, Some(bpd_core::WatchAccess::Write)))
+            && accesses.contains(&(9, None)),
+        "`{}` never reached the session: {accesses:?}",
+        Facet::AttributeAccess.name()
+    );
+}
+
+#[test]
 fn every_capability_carried_inside_a_request_reaches_the_session() {
     let asked = Asked::default();
     let client = drive(&asked);
@@ -576,6 +594,7 @@ fn drive_with(asked: &Asked, extra: &[(&str, serde_json::Value)], ending: Told) 
                 "condition": "total > 1",
                 // the capability DAP has no route for
                 "hits": { "hits": "every", "count": 3 },
+                "access": "write",
             }, {
                 // and one that waits for the first, by its **position** in this
                 // list: the server numbers breakpoints by where they appear, so

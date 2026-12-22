@@ -364,7 +364,9 @@ fn held_at(driven: &mut Driven, file: &Path, line: u32) -> Stop {
             );
         }
         Binding::Unbound { reason } => panic!("the breakpoint did not bind: {reason}"),
-        Binding::Watching { .. } => unreachable!("breakpoint 1 is a source breakpoint"),
+        Binding::Watching { .. } | Binding::WatchingAttribute { .. } => {
+            unreachable!("breakpoint 1 is a source breakpoint")
+        }
     }
 
     let stop = match driven.run() {

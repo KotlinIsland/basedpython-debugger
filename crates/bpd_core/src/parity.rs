@@ -318,11 +318,20 @@ pub enum Facet {
     /// and not `config["timeout"]` or `self.state`, which is how a person and
     /// an agent both name a place they have not opened yet
     WatchExpression,
+
+    /// stopping where the attribute a line declares is used —
+    /// [`SourceBreakpoint::access`]
+    ///
+    /// a field of a breakpoint, and a capability all the same: a front end
+    /// without it can stop on lines and on writes of one object's attribute,
+    /// and has no way to ask who **reads** an attribute, or who touches it on
+    /// an instance that does not exist yet
+    AttributeAccess,
 }
 
 impl Facet {
     /// every facet, for a test that has to cover all of them
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::HitCondition,
         Self::ValueBounds,
         Self::Session,
@@ -348,6 +357,7 @@ impl Facet {
         Self::GracefulEnd,
         Self::AttachToRunning,
         Self::WatchExpression,
+        Self::AttributeAccess,
     ];
 
     /// what to call this capability in a message about it
@@ -381,6 +391,7 @@ impl Facet {
             Self::GracefulEnd => "asking the program to end the way it can handle",
             Self::AttachToRunning => "attaching to a python process that is already running",
             Self::WatchExpression => "watching the place an expression names",
+            Self::AttributeAccess => "stopping where the attribute a line declares is used",
             Self::ExceptionClassLibraries => {
                 "a class's exception rule ignoring library files on its own"
             }

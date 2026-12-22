@@ -585,7 +585,9 @@ impl Resolved {
     pub const fn is_of_a_watch(&self) -> bool {
         match &self.binding {
             Binding::Watching { .. } => true,
-            Binding::Bound { .. } | Binding::BoundInTemplate { .. } => false,
+            Binding::Bound { .. }
+            | Binding::BoundInTemplate { .. }
+            | Binding::WatchingAttribute { .. } => false,
             Binding::Unbound { reason } => match reason {
                 Unbound::NoSuchPlace { .. }
                 | Unbound::PlaceFreed { .. }
@@ -608,17 +610,20 @@ impl Resolved {
                 | Unbound::LogMessageInvalid { .. }
                 | Unbound::RanBeforeAttach { .. }
                 | Unbound::ChangedSinceLoaded { .. }
-                | Unbound::NotReadable { .. } => false,
+                | Unbound::NotReadable { .. }
+                | Unbound::DeclaresNoAttribute { .. }
+                | Unbound::OperandsNotReadable => false,
             },
         }
     }
 }
 
-/// what kind of access a data breakpoint stops on
+/// what kind of access a breakpoint stops on
 ///
-/// DAP's three. only [`Self::Write`] can be watched — a dict watcher is told
-/// about mutations and never about reads — and the other two are refused when
-/// the breakpoint is set rather than set and silent
+/// DAP's three. a breakpoint on an attribute's use takes any of them. a data
+/// breakpoint can only watch [`Self::Write`] — a dict watcher is told about
+/// mutations and never about reads — and the other two are refused when it is
+/// set rather than set and silent
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatchAccess {
@@ -629,6 +634,23 @@ pub enum WatchAccess {
     Read,
     /// the place is read or written
     ReadWrite,
+}
+
+impl WatchAccess {
+    /// whether a use of this kind is one of them
+    ///
+    /// a delete is a write, as it is to a data breakpoint
+    #[must_use]
+    pub const fn includes(self, kind: crate::attribute::AccessKind) -> bool {
+        use crate::attribute::AccessKind;
+        match (self, kind) {
+            (Self::ReadWrite, _)
+            | (Self::Read, AccessKind::Read)
+            | (Self::Write, AccessKind::Write | AccessKind::Delete) => true,
+            (Self::Read, AccessKind::Write | AccessKind::Delete)
+            | (Self::Write, AccessKind::Read) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for WatchAccess {

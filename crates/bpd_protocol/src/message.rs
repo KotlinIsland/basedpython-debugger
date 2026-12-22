@@ -1211,6 +1211,8 @@ mod tests {
                         count: NonZeroU32::new(2).expect("2 is not zero"),
                     })
                     .logging("value is {value}"),
+                SourceBreakpoint::at(8, "/tmp/program.py", 2)
+                    .accessing(bpd_core::WatchAccess::ReadWrite),
             ],
         };
         let answer = FromAgent::BreakpointsResolved {

@@ -173,6 +173,7 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         // one of the two ways the tool names what to watch, the other being a
         // scope, a name and the steps a variables answer was opened down
         Facet::WatchExpression => Reach::Direct("`expression` on `data_breakpoint_info`"),
+        Facet::AttributeAccess => Reach::Direct("`access` on each breakpoint of `set_breakpoints`"),
         Facet::Suspend => Reach::Direct("`suspend` on each breakpoint of `set_breakpoints`"),
         Facet::ExceptionClassLibraries => {
             Reach::Direct("`libraries` on each of `set_exception_breakpoints`'s `classes`")

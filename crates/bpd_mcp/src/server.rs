@@ -1191,6 +1191,7 @@ impl<'a> Server<'a> {
                     log: wanted.log,
                     after: wanted.after,
                     suspend: wanted.suspend,
+                    access: wanted.access,
                 }
             })
             .collect();
@@ -1411,7 +1412,9 @@ impl<'a> Server<'a> {
                 catchpoints.contains(&catchpoint.id) && catchpoint.suspend == bpd_core::Suspend::All
             });
         }
-        let bpd_core::StopReason::Breakpoint { breakpoints, .. } = reason else {
+        let (bpd_core::StopReason::Breakpoint { breakpoints, .. }
+        | bpd_core::StopReason::AttributeAccess { breakpoints, .. }) = reason
+        else {
             return false;
         };
         self.requested.iter().any(|breakpoint| {
@@ -2441,6 +2444,10 @@ struct Wanted {
     /// what a hit holds — see [`bpd_core::Suspend`]
     #[serde(default)]
     suspend: bpd_core::Suspend,
+    /// stop where the attribute the line declares is used — see
+    /// [`SourceBreakpoint::access`]
+    #[serde(default)]
+    access: Option<WatchAccess>,
 }
 
 #[derive(serde::Deserialize)]

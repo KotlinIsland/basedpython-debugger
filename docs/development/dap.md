@@ -1136,6 +1136,14 @@ what cannot be watched is answered with a null `dataId` and the reason in
 frame that made it, and its `description` says what each write changed. a place
 whose dict is freed is a `breakpoint` event, `changed`, the moment it happens
 
+`breakpointModes` lists what a source breakpoint's `mode` may be: `line`, and
+`attributeRead`, `attributeWrite` and `attributeAccess`, which stop where the
+attribute the line declares is used rather than on the line —
+[attribute breakpoints](attribute-breakpoints.md). their stop is reason
+`breakpoint`, with the use and the value in its `description`. DAP keys bpd's
+suspend policies and `after` by a file and a line, so a line breakpoint and an
+attribute breakpoint on one line share them
+
 `gotoTargets` and `goto` are [set next statement](jumps.md), and `restartFrame`
 is restart frame. a target is minted only for a location in the file a held
 thread is **executing**, and the `stopped` event that follows either of them
@@ -1174,7 +1182,7 @@ not advertised, and why:
 | `supportsDelayedStackTraceLoading`                                                                   | `Request::Stack` bounds a walk from the top and cannot start part way down. a client paging from the middle would be answered from a walk that started at the top anyway        |
 | `supportsTerminateRequest`                                                                           | there is no *graceful* end. `disconnect` ends the debuggee, and a second request that did the same thing under a name promising more would be a promise nothing keeps           |
 | `supportsSetExpression`, `supportsFunctionBreakpoints`, `supportsStepBack`, `supportsRestartRequest` | no capability behind them exists                                                                                                                                                |
-| `supportsDataBreakpointBytes`, `breakpointModes`                                                     | a data breakpoint watches a key of a dict, never an address or a range of bytes, and a write is the only access it can see. `asAddress`, `bytes` and `mode` are refused by name |
+| `supportsDataBreakpointBytes`                                                                        | a data breakpoint watches a key of a dict, never an address or a range of bytes, and a write is the only access it can see. `asAddress`, `bytes` and `mode` are refused by name |
 
 `attach` naming `processId` attaches to a python program that is already
 running, through PEP 768 — [attaching to a running program](attach.md). the

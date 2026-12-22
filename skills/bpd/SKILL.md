@@ -94,6 +94,10 @@ breakpoint through the IDE's own tools, and the session stops at it
     `"hits": {"hits": "exactly", "count": 3}`, with a `condition` when only some
     hits should qualify. the debuggee evaluates both, so it costs one round trip
     instead of n
+- **do not hunt for who uses an attribute.** put a breakpoint on the line that
+    declares it, with `"access": "read"`, `"write"` or `"read_write"`: it stops
+    before every use python code makes of it, on any instance, and says what
+    holds the value
 - **do not step and evaluate in turn.** `run_script` takes a tree of steps with
     its own branching and returns the transcript of every one of them. a
     `while` loop over `step_over` with a python predicate is one call

@@ -91,9 +91,9 @@ and what is refused, each with a reason that names the thing in the way:
 
 **a read is refused.** `read` and `readWrite` in DAP, `read` and `read_write` in
 MCP, are answered with the breakpoint unbound and the reason: a dict watcher is
-told about mutations and never about reads. watching a read would need a
-`LOAD_*` hook on every code object that might read the name, which is a
-different feature with a different cost and is not built
+told about mutations and never about reads. the reads of a class's attribute are
+what an [attribute breakpoint](attribute-breakpoints.md) stops on, set on the line
+that declares it
 
 **the place is fixed when it is named.** `a.b.c` watches `c` in the dict `a.b`
 was at that moment, whatever `a.b` comes to mean later. an expression is
@@ -384,7 +384,9 @@ with nothing watched:
 
 ## what is not built
 
-- **watching a read**, which cpython's dict watchers cannot see
+- **watching a read**, which cpython's dict watchers cannot see. an
+    [attribute breakpoint](attribute-breakpoints.md) does, for an attribute a class
+    declares
 - **a function's local**, which since PEP 667 is not in a dict
 - **a list element**, a slot, a property and a non-`str` key, for the reasons
     above

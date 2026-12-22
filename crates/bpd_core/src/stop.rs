@@ -252,6 +252,22 @@ pub enum StopReason {
         line: u32,
     },
 
+    /// the attribute a breakpoint's line declares is about to be used
+    ///
+    /// a breakpoint with an [`access`](crate::SourceBreakpoint::access). the
+    /// thread is held **before** the read, the write or the delete runs, part
+    /// way through the line that makes it
+    AttributeAccess {
+        /// every breakpoint that decided to stop here, smallest id first
+        breakpoints: Vec<u32>,
+        /// what is about to happen, and to what
+        accessed: Box<crate::attribute::Accessed>,
+        /// the `co_filename` of the code object about to make the access
+        file: String,
+        /// the line it is on
+        line: u32,
+    },
+
     /// a step the debugger asked for completed
     ///
     /// this says what **one thread** did. every other thread in the process

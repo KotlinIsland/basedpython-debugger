@@ -9,6 +9,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use crate::exception::PythonError;
+use crate::watch::WatchAccess;
 
 /// a breakpoint as the client asked for it
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,6 +70,15 @@ pub struct SourceBreakpoint {
     /// [`Suspend::Thread`]
     #[serde(default)]
     pub suspend: Suspend,
+    /// stop where the attribute this line **declares** is used, instead of on
+    /// the line
+    ///
+    /// the line is one that declares an attribute of a class — `b = 1` in its
+    /// body, `self.e = …` in a method of it — and every other part of the
+    /// breakpoint means what it means on a line, answered in the frame that is
+    /// about to make the access. a delete is a write. see [`crate::attribute`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<WatchAccess>,
 }
 
 /// what a breakpoint's hit holds
@@ -110,7 +120,15 @@ impl SourceBreakpoint {
             log: None,
             after: None,
             suspend: Suspend::Thread,
+            access: None,
         }
+    }
+
+    /// stop where the attribute the line declares is used, rather than on it
+    #[must_use]
+    pub const fn accessing(mut self, access: WatchAccess) -> Self {
+        self.access = Some(access);
+        self
     }
 
     /// the same, armed only once the breakpoint `after` has been hit
@@ -315,6 +333,28 @@ pub enum Binding {
     Watching {
         /// the key and the dict
         place: crate::watch::Place,
+        /// how the condition will be answered on every hit
+        evaluation: Evaluation,
+    },
+
+    /// a use of the attribute the line declares will stop the thread making it
+    ///
+    /// a [`SourceBreakpoint::access`]'s binding, and a separate variant because
+    /// nothing will stop at the line. what is behind it is the class's own code,
+    /// which is where the attribute's name and its class were read from. the
+    /// places that use the attribute are found as the program enters them, so
+    /// there is no list of them to give
+    WatchingAttribute {
+        /// the attributes the line declares, as the interpreter names them —
+        /// `x = y = 1` declares two
+        names: Vec<String>,
+        /// `__qualname__` of the class that declares them
+        class: String,
+        /// the line, which is the one asked for: a declaration is not looked
+        /// for on another line
+        line: u32,
+        /// which uses stop
+        access: WatchAccess,
         /// how the condition will be answered on every hit
         evaluation: Evaluation,
     },
@@ -667,8 +707,25 @@ pub enum Unbound {
     /// breakpoint, which would stop on something other than what was asked
     ReadsAreNotSeen {
         /// what was asked for
-        access: crate::watch::WatchAccess,
+        access: WatchAccess,
     },
+
+    /// a breakpoint on an attribute's use is on a line that declares none
+    ///
+    /// it does not move to one that does: the next declaration is another
+    /// attribute, and a breakpoint on that is not what was asked for
+    DeclaresNoAttribute {
+        /// the path as the client gave it
+        file: PathBuf,
+        /// the line that was asked for
+        line: u32,
+    },
+
+    /// the object an attribute is used on cannot be read on this interpreter
+    ///
+    /// it is on the operand stack, whose place in a frame is measured rather
+    /// than assumed, and on this build the measurement matched nothing
+    OperandsNotReadable,
 
     /// the log message cannot be used
     LogMessageInvalid {
@@ -766,6 +823,11 @@ impl Unbound {
             // reads are not something a dict watcher is told about, and that
             // does not change while the program runs
             Self::ReadsAreNotSeen { .. } => false,
+            // the file is loaded, and what its lines declare does not change
+            // while it runs
+            Self::DeclaresNoAttribute { .. } => false,
+            // the interpreter does not become another build
+            Self::OperandsNotReadable => false,
         }
     }
 }
@@ -1024,6 +1086,21 @@ impl std::fmt::Display for Unbound {
                     None => write!(formatter, ": {reason}"),
                 }
             }
+            Self::DeclaresNoAttribute { file, line } => write!(
+                formatter,
+                "line {line} of `{}` declares no attribute of a class. one that \
+                 does binds a name in a class body — `b = 1`, `c: int`, a `def` — \
+                 or stores through a method's first parameter, as `self.e = 1` \
+                 does. a name of a module is not an attribute of a class: stop \
+                 where one is written with a data breakpoint",
+                file.display()
+            ),
+            Self::OperandsNotReadable => formatter.write_str(
+                "bpd could not find where this interpreter's frames keep their \
+                 operands, which is where the object an attribute is used on is \
+                 read from. a breakpoint on a line, or a data breakpoint on one \
+                 object's attribute, does not need it",
+            ),
             Self::NoSuchPlace { .. } | Self::PlaceFreed { .. } | Self::ReadsAreNotSeen { .. } => {
                 self.about_a_watch(formatter)
             }
@@ -1154,6 +1231,13 @@ mod tests {
             (
                 Unbound::NoSourceMap { file: file.clone() },
                 "by run --launcher",
+            ),
+            (
+                Unbound::DeclaresNoAttribute {
+                    file: file.clone(),
+                    line: 7,
+                },
+                "line 7 of `/tmp/program.py` declares no attribute",
             ),
             (
                 Unbound::Unmappable {
@@ -1350,10 +1434,18 @@ mod tests {
             ),
             (
                 Unbound::ReadsAreNotSeen {
-                    access: crate::watch::WatchAccess::Read,
+                    access: WatchAccess::Read,
                 },
                 false,
             ),
+            (
+                Unbound::DeclaresNoAttribute {
+                    file: PathBuf::from("/tmp/app.py"),
+                    line: 3,
+                },
+                false,
+            ),
+            (Unbound::OperandsNotReadable, false),
         ]
     }
 

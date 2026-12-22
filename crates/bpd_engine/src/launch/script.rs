@@ -508,6 +508,8 @@ impl Run<'_> {
             after: None,
             // and it holds the thread it is waiting for, which is what it is for
             suspend: bpd_core::Suspend::Thread,
+            // a `run_to` goes to a line, not to a use of what it declares
+            access: None,
         });
 
         let set = on.armed.clone();

@@ -1311,6 +1311,21 @@ reached by `dataBreakpointInfo` and `setDataBreakpoints` in DAP and
 `watch` group of the overhead benchmark. see
 [data breakpoints](docs/development/data-breakpoints.md)
 
+### attribute breakpoints · done
+
+stop where an attribute is **read** or written, from the line that declares it.
+"what still uses `Config.timeout`" is a question about a class, asked before there
+is an instance to put a data breakpoint on
+
+**built**, on `INSTRUCTION` events on the code that names the attribute and
+nothing else, armed as a frame of it is entered. the object is read off the
+operand stack before the access is made, and counts when the lookup goes through
+the class that declares the name
+
+what it does not see is what no instruction does: `getattr`, C code, a `match`
+pattern, a write into `__dict__`. see
+[attribute breakpoints](docs/development/attribute-breakpoints.md)
+
 ## not planned
 
 - cpython 3.12 or older

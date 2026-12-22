@@ -82,9 +82,9 @@ use bpd_core::watch::{
     DataBreakpoint, Held as Kept, Hop, Target, WatchAccess, Watchable, Write as Written,
 };
 use bpd_core::{
-    Addressed, Binding, Detail, Evaluated, Forwarded, FrameId, LogRecord, Progress, Reporting,
-    Request, Resolved, Response, Running, Scope, Selection, SessionId, SourceBreakpoint, StepKind,
-    Stop, StopReason, Suspend, Value, Which, exit_code,
+    Accessed, Addressed, Binding, Detail, Evaluated, Forwarded, FrameId, LogRecord, Progress,
+    Reporting, Request, Resolved, Response, Running, Scope, Selection, SessionId, SourceBreakpoint,
+    StepKind, Stop, StopReason, Suspend, Value, Which, exit_code,
 };
 
 use crate::capabilities::capabilities;
@@ -1853,6 +1853,7 @@ impl Adapter {
                 condition: requested["condition"].as_str().map(ToString::to_string),
                 log: requested["logMessage"].as_str().map(ToString::to_string),
                 after,
+                access: crate::capabilities::mode(&requested["mode"])?,
             });
         }
 
@@ -4573,7 +4574,8 @@ impl Adapter {
             // a breakpoint's own policy decides for the stops it makes, and the
             // session's `stopTheWorld` for every other stop
             let all = match &stop.reason {
-                StopReason::Breakpoint { breakpoints, .. } => {
+                StopReason::Breakpoint { breakpoints, .. }
+                | StopReason::AttributeAccess { breakpoints, .. } => {
                     self.breakpoints.holds_everything(breakpoints)
                 }
                 StopReason::Caught { catchpoints, .. } => {
@@ -5386,6 +5388,23 @@ fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
             ),
             breakpoints.clone(),
         ),
+        // a source breakpoint of the client's, so the reason is a breakpoint's.
+        // the thread is held part way through the line, before the access, and
+        // the description is where that and the attribute are said
+        StopReason::AttributeAccess {
+            breakpoints,
+            accessed,
+            file,
+            line,
+        } => (
+            "breakpoint",
+            format!(
+                "{} — held at {}",
+                used(accessed),
+                bpd_core::place(file, *line)
+            ),
+            breakpoints.clone(),
+        ),
         // `StopReason` is `#[non_exhaustive]`: a reason this adapter has not
         // been taught is reported as itself rather than as one it knows
         other => ("pause", format!("{other:?}"), Vec::new()),
@@ -5725,12 +5744,37 @@ fn rendered_binding(resolved: &Resolved, requested: &SourceBreakpoint) -> serde_
             // bind on import
             "reason": if reason.will_bind_later() { "pending" } else { "failed" },
         }),
+        Binding::WatchingAttribute {
+            names,
+            class,
+            line,
+            access,
+            ..
+        } => serde_json::json!({
+            "id": resolved.id,
+            "verified": true,
+            "line": line,
+            "source": source_of(&requested.file.display().to_string()),
+            "message": watching_attribute(names, class, *access),
+        }),
         Binding::Watching { .. } => unreachable!(
             "breakpoint {} is a source breakpoint, and only a data breakpoint is \
              answered as watching a place",
             resolved.id
         ),
     }
+}
+
+/// what a breakpoint on an attribute's use stops for
+fn watching_attribute(names: &[String], class: &str, access: WatchAccess) -> String {
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| format!("`{class}.{name}`"))
+        .collect();
+    format!(
+        "stops before a {access} of {}, and not on this line",
+        names.join(" or ")
+    )
 }
 
 /// a data breakpoint as the client is told it
@@ -5753,6 +5797,18 @@ fn rendered_watch(resolved: &Resolved) -> serde_json::Value {
             resolved.id
         ),
     }
+}
+
+/// one use of an attribute, as the sentence a `stopped` event carries
+fn used(accessed: &Accessed) -> String {
+    let mut said = accessed.to_string();
+    if let Some(value) = accessed.found.value() {
+        said = format!("{said}: {}", summary(value));
+    }
+    if let Some(value) = &accessed.storing {
+        said = format!("{said}. the value being assigned is {}", summary(value));
+    }
+    said
 }
 
 /// one write, as the sentence a `stopped` event carries
@@ -6281,6 +6337,9 @@ struct Wanted {
     /// client actually knows, and they are resolved to whatever id the
     /// predecessor holds *now*, when the request is built
     after: Option<(PathBuf, u32)>,
+    /// which uses of the attribute the line declares it stops on, rather than on
+    /// the line — DAP's `mode`
+    access: Option<WatchAccess>,
 }
 
 /// the breakpoints each file last asked for
@@ -6326,6 +6385,7 @@ impl FileBreakpoints {
                 breakpoint.condition.clone_from(&wanted.condition);
                 breakpoint.log.clone_from(&wanted.log);
                 breakpoint.after.clone_from(&None);
+                breakpoint.access = wanted.access;
                 breakpoint
             })
             .collect();
@@ -6518,6 +6578,7 @@ mod tests {
             Path::new("/a.py"),
             &[Wanted {
                 after: None,
+                access: None,
                 line: 1,
                 condition: None,
                 log: None,
@@ -6527,6 +6588,7 @@ mod tests {
             Path::new("/b.py"),
             &[Wanted {
                 after: None,
+                access: None,
                 line: 2,
                 condition: Some("x > 1".to_string()),
                 log: None,
@@ -6555,6 +6617,7 @@ mod tests {
             .insert((PathBuf::from("/a.py"), 1), Suspend::Thread);
         let wanted = |line| Wanted {
             after: None,
+            access: None,
             line,
             condition: None,
             log: None,

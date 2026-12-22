@@ -21,7 +21,7 @@
 //! the comparison includes each one's own front end rather than only its event
 //! path. that is what a user pays either way
 //!
-//! there are five groups, and they answer five different questions:
+//! there are six groups, and they answer six different questions:
 //!
 //! - **`session`** — wall clock for the whole thing. what somebody waits for
 //! - **`run`** — the program's own clock over its own work, so the fixed cost of
@@ -34,6 +34,10 @@
 //!   to watch each of three keys — one written fifty times, one of the dict the
 //!   loop writes on every iteration that is never written itself, and one of a
 //!   dict the loop never touches
+//! - **`attribute`** — what an attribute breakpoint costs, on the program's own
+//!   clock: the `reads` workload bare, and under `bpd` with a breakpoint on an
+//!   attribute read fifty times, on one of the same name as what the loop reads
+//!   that belongs to another class, and on a name the loop never uses
 //! - **`start`** — wall clock for the `startup` workload, bare and under
 //!   `bpd`: the `session` group's first two rows, kept where debugpy is not
 //!   needed, so that what a change puts on the way to the program's first line
@@ -186,6 +190,38 @@ const WATCHES: &[(&str, Option<&str>, u32)] = &[
     (
         "bpd, a data breakpoint on a dict never written",
         Some("untouched['key']"),
+        0,
+    ),
+];
+
+/// the workload the `attribute` rows are measured on
+///
+/// a loop that reads one name on one object a million times, in a function of
+/// its own. every read of a watched **name** in code that runs is looked at, so
+/// a watched attribute of another class under the same name is the dearest a
+/// breakpoint that never stops can be
+const READS: &str = include_str!("workloads/reads.py");
+
+/// which declarations the attribute rows watch the reads of, and how many times
+/// each is read
+///
+/// asserted, as the other rows' are. `same name` is declared on a class the loop
+/// never touches, and `other name` is a name the loop never uses, so what the
+/// first has over the second is the instruction events and nothing else
+const DECLARED: &[(&str, &str, u32)] = &[
+    (
+        "bpd, an attribute read fifty times",
+        "# read fifty times",
+        50,
+    ),
+    (
+        "bpd, an attribute of the same name on another class",
+        "# the same name",
+        0,
+    ),
+    (
+        "bpd, an attribute the loop never names",
+        "# another name",
         0,
     ),
 ];
@@ -574,6 +610,20 @@ fn watched(script: &Path, interpreter: &Path, source: &str, watching: Option<&st
     );
     client.send("continue", &serde_json::json!({ "threadId": thread }));
 
+    let (hits, said) = run_out(&mut client, script, "data breakpoint");
+    client.finish();
+    Ran {
+        reported: reported(script, &said),
+        hits,
+        answered: 0,
+    }
+}
+
+/// let a program run to its end, continuing from every stop, and say how many
+/// there were and what it printed
+///
+/// every stop is asserted to be for `reason`, and the program to have ended well
+fn run_out(client: &mut Client, script: &Path, reason: &str) -> (u32, String) {
     let mut hits = 0;
     let mut exit = None;
     let mut said = String::new();
@@ -582,8 +632,8 @@ fn watched(script: &Path, interpreter: &Path, source: &str, watching: Option<&st
         match event["event"].as_str() {
             Some("stopped") => {
                 assert_eq!(
-                    event["body"]["reason"], "data breakpoint",
-                    "the only breakpoint left is the data breakpoint: {event}"
+                    event["body"]["reason"], reason,
+                    "the only breakpoint left is the one being measured: {event}"
                 );
                 hits += 1;
                 client.send(
@@ -608,7 +658,39 @@ fn watched(script: &Path, interpreter: &Path, source: &str, watching: Option<&st
          measured something other than the workload",
         script.display()
     );
+    (hits, said)
+}
 
+/// run a program under `bpd dap` with a breakpoint on the reads of an attribute
+fn accessed(script: &Path, interpreter: &Path, source: &str, declared: &str) -> Ran {
+    let mut client = Client::start(bpd_adapter());
+    client.request(
+        "initialize",
+        &serde_json::json!({
+            "adapterID": "bpd-bench",
+            "pathFormat": "path",
+            "linesStartAt1": true,
+            "columnsStartAt1": true,
+        }),
+    );
+    client.send(
+        "launch",
+        &serde_json::json!({ "program": script, "python": interpreter }),
+    );
+    client.event("initialized");
+    let set = client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": script },
+            "breakpoints": [ { "line": line_of(source, declared), "mode": "attributeRead" } ],
+        }),
+    );
+    assert_eq!(
+        set["body"]["breakpoints"][0]["verified"], true,
+        "`{declared}` has to declare an attribute, or this row watches nothing: {set}"
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+    let (hits, said) = run_out(&mut client, script, "breakpoint");
     client.finish();
     Ran {
         reported: reported(script, &said),
@@ -1184,9 +1266,49 @@ fn announce(session: &Session) {
     );
 }
 
+/// what watching the reads of an attribute costs a program that reads one
+///
+/// the `attribute` group, on the program's own clock: `reads`, bare and with
+/// each of [`DECLARED`]. it needs no debugpy, for the reason [`watching`] does not
+fn accessing(criterion: &mut Criterion) {
+    let interpreter = under_test();
+    let fixture = Fixture::new("reads", READS);
+    let script = fixture.path();
+    let mut group = criterion.benchmark_group("attribute");
+    one_process_per_sample(&mut group);
+
+    group.bench_function("bare", |bencher| {
+        bencher.iter_custom(|iterations| {
+            (0..iterations)
+                .map(|_| bare(&interpreter.executable, &script).reported)
+                .sum::<Duration>()
+        });
+    });
+    for &(what, declared, hits) in DECLARED {
+        group.bench_function(what, |bencher| {
+            bencher.iter_custom(|iterations| {
+                (0..iterations)
+                    .map(|_| {
+                        let ran = accessed(&script, &interpreter.executable, READS, declared);
+                        assert_eq!(
+                            ran.hits, hits,
+                            "`{declared}` stopped the program {} times and the program \
+                             reads it {hits}, so this row is not the measurement it claims",
+                            ran.hits
+                        );
+                        ran.reported
+                    })
+                    .sum::<Duration>()
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     watching,
+    accessing,
     starting,
     whole_session,
     run_cost,

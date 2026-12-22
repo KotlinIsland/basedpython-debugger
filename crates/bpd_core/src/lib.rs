@@ -22,6 +22,7 @@
 //! in that sense: they are how one definition of a type reaches the agent
 //! without a second definition to convert to
 
+pub mod attribute;
 pub mod audit;
 pub mod breakpoint;
 pub mod catch;
@@ -48,6 +49,7 @@ pub mod thread;
 pub mod value;
 pub mod watch;
 
+pub use attribute::{AccessKind, Accessed, Found, Owner};
 pub use breakpoint::{
     Binding, Evaluation, HitCondition, LogRecord, NoArming, Resolved, Site, SourceBreakpoint,
     Suspend, Unbound,

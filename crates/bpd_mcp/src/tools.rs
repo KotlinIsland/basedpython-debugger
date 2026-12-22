@@ -652,6 +652,29 @@ pub fn tools() -> Vec<Tool> {
                                         `log` is written and what waits for it is \
                                         armed, and the program runs on",
                                 },
+                                "access": {
+                                    "type": "string",
+                                    "enum": ["read", "write", "read_write"],
+                                    "description": "stop where the **attribute** \
+                                        this line declares is used, and not on \
+                                        the line. the line is one that gives a \
+                                        class an attribute: `b = 1`, `c: int` or \
+                                        a `def` in its body, or `self.e = …` in \
+                                        a method. every `value.b` python code \
+                                        runs on the class, a subclass or any \
+                                        instance is held **before** it happens, \
+                                        with what holds the value and, for a \
+                                        write, what is about to be stored. a \
+                                        delete is a write. a class that has its \
+                                        own `b` in front of this one is another \
+                                        attribute. what is not seen: `getattr`, \
+                                        `setattr`, C code, a `match` pattern and \
+                                        a write into `__dict__` — for those, a \
+                                        data breakpoint watches the writes of \
+                                        one object. conditions, `hits`, `log` \
+                                        and the rest mean what they mean on a \
+                                        line, in the frame making the access",
+                                },
                             }),
                             &["file", "line"],
                         ),

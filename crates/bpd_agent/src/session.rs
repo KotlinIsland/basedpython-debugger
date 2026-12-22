@@ -73,7 +73,8 @@ pub(crate) fn log(record: LogRecord) {
 ///   exception leaving the outermost frame is found. it **cannot** be a local
 ///   event — `set_local_events` refuses it — so a step pays for it process wide
 /// - `PY_RESUME` and `PY_THROW` are the other two ways a frame is entered, which
-///   a step in follows
+///   a step in follows, and where code that uses a watched attribute is found —
+///   see [`crate::attributes`]
 /// - `RAISE` is the exception breakpoint, and cannot be local either. a restart
 ///   entering its fresh frame wants it too: the caller raising on its line is
 ///   the restart ending
@@ -90,8 +91,10 @@ pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
             py_start: true,
             line: world::parking() || pause::pausing() || crate::trail::recording(),
             py_unwind: following || exceptions::uncaught_armed() || watches::wants_exits(),
-            py_throw: entering,
-            py_resume: entering,
+            // and the code a watched attribute is used in is looked at as a
+            // frame of it is entered
+            py_throw: entering || crate::attributes::armed(),
+            py_resume: entering || crate::attributes::armed(),
             instruction: watches::wants_every_instruction(),
             // and a restart's caller re-executing its line, which raising
             // ends — see `restarts::raised`
@@ -116,7 +119,8 @@ pub(crate) fn refresh_code(python: Python<'_>, code: &Bound<'_, PyAny>) -> PyRes
             | armed::local(address)
             | templates::local(address)
             | crate::tasks::local(address)
-            | watches::local(address),
+            | watches::local(address)
+            | crate::attributes::local(address),
     )
 }
 

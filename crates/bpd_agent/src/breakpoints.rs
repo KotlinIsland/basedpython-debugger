@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 
 use crate::conditions::Plan;
 use crate::files::{self, FileId};
-use crate::{code, events, session, templates};
+use crate::{attributes, code, events, session, templates};
 
 /// one requested breakpoint, with the file it was resolved against
 ///
@@ -170,6 +170,10 @@ fn set(
          names one breakpoint here"
     );
 
+    if requested.iter().any(|request| request.access.is_some()) {
+        attributes::prepare(python)?;
+    }
+
     // a breakpoint the client asked for again, unchanged, keeps its hit counter.
     // rebuilding it would reset the count every time any *other* breakpoint in
     // the set moved, and "the third time this line runs" would quietly mean
@@ -309,6 +313,7 @@ fn resolve_all(python: Python<'_>) -> PyResult<(Vec<Resolved>, Vec<Resolved>)> {
     let mut all = Vec::with_capacity(pending.len());
     let mut armed: BTreeMap<usize, Armed> = BTreeMap::new();
     let mut in_templates: BTreeMap<(FileId, u32), Vec<Arc<Plan>>> = BTreeMap::new();
+    let mut on_attributes = Vec::new();
 
     let decided = arming(
         &pending
@@ -348,12 +353,25 @@ fn resolve_all(python: Python<'_>) -> PyResult<(Vec<Resolved>, Vec<Resolved>)> {
         // with no `LINE` events at all rather than watched and ignored
         let mut unarmed = BTreeMap::new();
         let mut unarmed_templates = BTreeMap::new();
-        let (into, templates) = if waiting.is_some() {
-            (&mut unarmed, &mut unarmed_templates)
+        let mut unarmed_attributes = Vec::new();
+        let (into, templates, attributes) = if waiting.is_some() {
+            (
+                &mut unarmed,
+                &mut unarmed_templates,
+                &mut unarmed_attributes,
+            )
         } else {
-            (&mut armed, &mut in_templates)
+            (&mut armed, &mut in_templates, &mut on_attributes)
         };
-        let binding = resolve(python, &request, identity.as_ref(), &plan, into, templates)?;
+        let binding = resolve(
+            python,
+            &request,
+            identity.as_ref(),
+            &plan,
+            into,
+            templates,
+            attributes,
+        )?;
         all.push(Resolved {
             id: request.id,
             binding,
@@ -367,6 +385,7 @@ fn resolve_all(python: Python<'_>) -> PyResult<(Vec<Resolved>, Vec<Resolved>)> {
     };
     templates::rearm(in_templates);
     arm(python, &previous)?;
+    attributes::rearm(python, on_attributes)?;
 
     let mut state = write();
     let changed = all
@@ -476,6 +495,59 @@ pub(crate) fn acted(ids: &[u32]) -> bool {
     })
 }
 
+/// the file's code, with what the census could not see of it compiled again
+///
+/// a file whose module ran before bpd attached is seen whole by compiling
+/// it again, and only for a file the census covered: that is what makes code
+/// of it that nothing holds code nothing can run — see `code::take_census`
+fn whole(
+    python: Python<'_>,
+    request: &SourceBreakpoint,
+    identity: &FileId,
+    units: Vec<code::Unit>,
+) -> PyResult<Result<Vec<code::Unit>, Unbound>> {
+    if code::whole_file_seen(identity) || !code::in_census(identity) {
+        return Ok(Ok(units));
+    }
+    let file = request.file.clone();
+    Ok(match code::recompiled(python, identity, units)? {
+        code::Recompiled::Whole(units) => Ok(units),
+        code::Recompiled::Changed {
+            qualname,
+            first_line,
+        } => Err(Unbound::ChangedSinceLoaded {
+            file,
+            function: qualname,
+            first_line,
+        }),
+        code::Recompiled::Unreadable(reason) => Err(Unbound::NotReadable { file, reason }),
+    })
+}
+
+/// bind a breakpoint in a file the interpreter has compiled nothing from
+///
+/// a template declares no attribute of a class, whichever line of it, so one
+/// that asks for an attribute is refused where a line would have bound
+fn in_a_template(
+    request: &SourceBreakpoint,
+    identity: &FileId,
+    plan: &Arc<Plan>,
+    in_templates: &mut BTreeMap<(FileId, u32), Vec<Arc<Plan>>>,
+) -> Binding {
+    if request.access.is_none() {
+        return templates::resolve(request, identity, plan, in_templates);
+    }
+    match templates::resolve(request, identity, plan, &mut BTreeMap::new()) {
+        Binding::BoundInTemplate { .. }
+        | Binding::Unbound {
+            reason: Unbound::NoRenderedNode { .. },
+        } => Binding::Unbound {
+            reason: attributes::nothing(&request.file, request.line),
+        },
+        other => other,
+    }
+}
+
 fn resolve(
     python: Python<'_>,
     request: &SourceBreakpoint,
@@ -483,6 +555,7 @@ fn resolve(
     plan: &Result<Arc<Plan>, Unbound>,
     armed: &mut BTreeMap<usize, Armed>,
     in_templates: &mut BTreeMap<(FileId, u32), Vec<Arc<Plan>>>,
+    on_attributes: &mut Vec<attributes::Target>,
 ) -> PyResult<Binding> {
     // before the file, because an expression that does not compile makes the
     // breakpoint impossible wherever the file turns out to be, and that answer
@@ -517,39 +590,14 @@ fn resolve(
     // reported as the `.by` line that line came from
     let units = code::units_for(python, identity)?;
     if units.is_empty()
-        && let Some(bound) = through_the_generated_python(python, request, plan, armed)?
+        && let Some(bound) =
+            through_the_generated_python(python, request, plan, armed, on_attributes)?
     {
         return Ok(bound);
     }
-    // a file whose module ran before bpd attached is seen whole by compiling
-    // it again, and only for a file the census covered: that is what makes code
-    // of it that nothing holds code nothing can run — see `code::take_census`
-    let units = if !code::whole_file_seen(identity) && code::in_census(identity) {
-        match code::recompiled(python, identity, units)? {
-            code::Recompiled::Whole(units) => units,
-            code::Recompiled::Changed {
-                qualname,
-                first_line,
-            } => {
-                return Ok(Binding::Unbound {
-                    reason: Unbound::ChangedSinceLoaded {
-                        file: request.file.clone(),
-                        function: qualname,
-                        first_line,
-                    },
-                });
-            }
-            code::Recompiled::Unreadable(reason) => {
-                return Ok(Binding::Unbound {
-                    reason: Unbound::NotReadable {
-                        file: request.file.clone(),
-                        reason,
-                    },
-                });
-            }
-        }
-    } else {
-        units
+    let units = match whole(python, request, identity, units)? {
+        Ok(units) => units,
+        Err(reason) => return Ok(Binding::Unbound { reason }),
     };
 
     // a partial view of a file answers every question about it wrongly and
@@ -566,7 +614,26 @@ fn resolve(
         // it could be is a django template, and that is a binding of its own
         // rather than a guess: a template is only bindable once django has
         // parsed it, and bpd has seen it do so
-        return Ok(templates::resolve(request, identity, plan, in_templates));
+        return Ok(in_a_template(request, identity, plan, in_templates));
+    }
+
+    if let Some(access) = request.access {
+        let asked = attributes::Asked {
+            file: &request.file,
+            line: request.line,
+            access,
+            plan,
+            files: std::iter::once(identity.clone())
+                .chain(crate::sources::generated_identity(&request.file))
+                .collect(),
+        };
+        return attributes::declare(
+            python,
+            &asked,
+            &units,
+            |line| line == request.line,
+            on_attributes,
+        );
     }
 
     let executable: BTreeSet<u32> = units
@@ -679,6 +746,7 @@ fn through_the_generated_python(
     request: &SourceBreakpoint,
     plan: &Arc<Plan>,
     armed: &mut BTreeMap<usize, Armed>,
+    on_attributes: &mut Vec<attributes::Target>,
 ) -> PyResult<Option<Binding>> {
     let Some(file) = request.file.to_str() else {
         return Ok(None);
@@ -699,6 +767,25 @@ fn through_the_generated_python(
         return Ok(Some(Binding::Unbound {
             reason: Unbound::Unmappable { reason },
         }));
+    }
+    if let Some(access) = request.access {
+        let asked = attributes::Asked {
+            file: &request.file,
+            line: request.line,
+            access,
+            plan,
+            files: std::iter::once(generated)
+                .chain(files::identify(&request.file))
+                .collect(),
+        };
+        return attributes::declare(
+            python,
+            &asked,
+            &units,
+            |line| table.to_source(line).is_ok_and(|by| by == request.line),
+            on_attributes,
+        )
+        .map(Some);
     }
     let target = match table.to_generated(request.line) {
         Ok(target) => target,

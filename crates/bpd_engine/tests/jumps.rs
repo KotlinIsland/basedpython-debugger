@@ -142,8 +142,8 @@ fn stopped_by(debuggee: &mut Debuggee, breakpoints: &[SourceBreakpoint]) -> Stop
                  different line than it says"
             ),
             Binding::Unbound { reason } => panic!("the breakpoint did not bind: {reason}"),
-            Binding::Watching { .. } => {
-                unreachable!("breakpoint {} is a source breakpoint", resolved.id)
+            Binding::Watching { .. } | Binding::WatchingAttribute { .. } => {
+                unreachable!("breakpoint {} is on a source line", resolved.id)
             }
         }
     }

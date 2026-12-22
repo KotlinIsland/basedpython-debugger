@@ -307,6 +307,14 @@ and a place whose dict is freed rides the next answer as
 `rebound_data_breakpoints`. what is watchable, what is refused, and why the stop
 is made after the write are [data breakpoints](data-breakpoints.md)
 
+### a breakpoint can be on an attribute's uses
+
+`access` on a breakpoint of `set_breakpoints` — `read`, `write` or `read_write` —
+makes it stop where the attribute its line declares is used rather than on the
+line. what it bound to comes back as `watching_attribute`, with no `bound` beside
+it, and the stop's reason is `attribute_access`. what a line declares and which
+uses count are [attribute breakpoints](attribute-breakpoints.md)
+
 ### a hit condition goes across typed
 
 `bpd_core::HitCondition` says which of a breakpoint's qualifying hits to act on,

@@ -269,6 +269,47 @@ pub(crate) fn stack_object<'py>(
     })))
 }
 
+/// the object in one slot of the running frame's own data, counted from where
+/// `localsplus` begins
+///
+/// [`stack_object`] for the event path, which reads one on every use of a
+/// watched attribute: nothing is looked up by name and nothing is asked its
+/// size, because a frame that is running is one whose data [`running`] knows how
+/// to reach. the caller vouches that the slot is live, as it does there
+///
+/// # panics
+///
+/// when the layout was never measured, or did not match, and when the frame's
+/// data does not hold the code it is running: an attribute is only watched once
+/// [`measure`] said it did
+pub(crate) fn operand<'py>(
+    code: &Bound<'py, PyAny>,
+    frame: &Bound<'py, PyAny>,
+    slot: usize,
+) -> Option<Bound<'py, PyAny>> {
+    let data = running(frame.as_ptr()).cast::<usize>();
+    let Some(Some(layout)) = LAYOUT.get() else {
+        unreachable!("`running` has just read the layout")
+    };
+    // SAFETY: `data` is a running frame's, and `executable` is a word every
+    // frame's data has. a read
+    let held = unsafe { data.add(layout.executable).read() };
+    assert_eq!(
+        held & !TAG_BITS,
+        code.as_ptr() as usize,
+        "a running frame's data holds the code object it is running"
+    );
+    // SAFETY: checked just above to be this frame's data, and the caller vouches
+    // that the slot is live. a read
+    let bits = unsafe { data.add(layout.localsplus + slot).read() };
+    let pointer = bits & !TAG_BITS;
+    if bits == layout.null_bits || pointer == 0 || bits & TAG_BITS == TAG_BITS {
+        return None;
+    }
+    // SAFETY: a live slot holding an object reference, as in [`stack_object`]
+    Some(unsafe { Bound::from_borrowed_ptr(code.py(), pointer as *mut pyo3::ffi::PyObject) })
+}
+
 /// this frame's `_PyInterpreterFrame`, once it has proved it is that
 ///
 /// the proof is the code object: a frame's data holds the thing the frame says

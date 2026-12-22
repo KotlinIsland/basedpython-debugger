@@ -87,8 +87,8 @@ fn bound(resolved: &[Resolved]) {
             Binding::Unbound { reason } => {
                 panic!("breakpoint {} did not bind: {reason}", resolution.id)
             }
-            Binding::Watching { .. } => {
-                unreachable!("breakpoint {} is a source breakpoint", resolution.id)
+            Binding::Watching { .. } | Binding::WatchingAttribute { .. } => {
+                unreachable!("breakpoint {} is on a source line", resolution.id)
             }
         }
     }

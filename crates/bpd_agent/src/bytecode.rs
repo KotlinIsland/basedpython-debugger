@@ -43,6 +43,7 @@ use bpd_core::{Access, Through, Unrestartable, Whose};
 use pyo3::prelude::*;
 use pyo3::types::PyWeakrefReference;
 
+pub(crate) mod attributes;
 pub(crate) mod stacks;
 
 /// instructions that may appear on a line a frame is forced out through
@@ -467,6 +468,11 @@ struct Instruction {
     /// argval's type cannot answer it, because `LOAD_CONST 'a'` carries a `str`
     /// and names no `a`
     names: Vec<String>,
+    /// the attribute it uses, for one that uses one
+    ///
+    /// apart from [`Self::names`], which are variables: a walk that follows a
+    /// value through a name must not take `a.b` for a read of a variable `b`
+    attribute: Option<String>,
     /// the raw oparg, which is what `COPY`, `SWAP` and `BUILD_TUPLE` mean by
     /// their argument and what says whether a `LOAD_GLOBAL` pushes a `NULL`
     /// under the value it loads
@@ -630,6 +636,11 @@ fn instructions(code: &Bound<'_, PyAny>) -> PyResult<Vec<Instruction>> {
             offset: entry.getattr("offset")?.extract()?,
             opcode: entry.getattr("opcode")?.extract()?,
             names: names_of(&opname, &entry.getattr("argval")?)?,
+            attribute: if attributes::names_an_attribute(&opname) {
+                Some(entry.getattr("argval")?.extract()?)
+            } else {
+                None
+            },
             arg: entry.getattr("arg")?.extract()?,
             jump_target: entry.getattr("jump_target")?.extract()?,
             opname,
@@ -2183,6 +2194,7 @@ mod tests {
             // this walk is by name, and nothing in it asks a stack-effect
             // question — the number is only what `dis.stack_effect` is keyed by
             opcode: 0,
+            attribute: None,
             names: names.iter().map(|name| (*name).to_string()).collect(),
             arg,
             jump_target: None,

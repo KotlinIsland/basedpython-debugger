@@ -10,17 +10,18 @@ not all of it agreed with the pages it was written to check
 
 ## what is measured
 
-six programs, chosen to be the **worst** cases for this design rather than the
+seven programs, chosen to be the **worst** cases for this design rather than the
 best. they live in `crates/bpd/benches/workloads/`:
 
-| workload  | what it is for                                                                                      |
-| --------- | --------------------------------------------------------------------------------------------------- |
-| `startup` | a program that does nothing, so what is left is the cost of attaching                               |
-| `lines`   | six lines of a loop body run three million times — eighteen million `LINE` locations                |
-| `calls`   | ten million python calls across three functions — the worst case for the global `PY_START`          |
-| `imports` | fifty-odd stdlib packages — thousands of code objects, each seen once                               |
-| `mixed`   | a log parsed with a regex, grouped, summarised, hashed — ordinary python, most of its time inside C |
-| `writes`  | a dict written a million times — the worst case for a dict watcher, and the `watch` group's alone   |
+| workload  | what it is for                                                                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------- |
+| `startup` | a program that does nothing, so what is left is the cost of attaching                                             |
+| `lines`   | six lines of a loop body run three million times — eighteen million `LINE` locations                              |
+| `calls`   | ten million python calls across three functions — the worst case for the global `PY_START`                        |
+| `imports` | fifty-odd stdlib packages — thousands of code objects, each seen once                                             |
+| `mixed`   | a log parsed with a regex, grouped, summarised, hashed — ordinary python, most of its time inside C               |
+| `writes`  | a dict written a million times — the worst case for a dict watcher, and the `watch` group's alone                 |
+| `reads`   | an attribute read a million times — the worst case for an attribute breakpoint, and the `attribute` group's alone |
 
 the first five are each run three ways — bare, under `bpd`, and under debugpy — and `lines` is
 run twice more under each debugger, once with a breakpoint that is hit fifty
@@ -227,6 +228,36 @@ a watch on a dict nobody writes is inside the control's interval; a mutation of
 a watched dict is about 25 ns; a write of the watched key, stop and resume over
 DAP included, is about 1.8 ms. what each of those is made of is
 [data breakpoints](data-breakpoints.md#what-it-costs)
+
+## an attribute breakpoint, in milliseconds
+
+the `attribute` group, on the program's own clock: `reads`, a loop that reads one
+attribute of one object a million times and another of it fifty times, bare and
+with a breakpoint on the reads of one of three declarations. it asks for no
+debugpy and runs second, and the benchmark stops for debugpy after it as it does
+after `start`:
+
+```sh
+cargo build --release -p bpd_agent
+cargo bench --bench overhead -- attribute/
+```
+
+criterion's mean with its 95% interval, on cpython 3.14.10 on the busy machine at
+a load average near 57. it is the steadiest of five runs, and the last column is
+where the mean of all five fell, which is what the load does to it:
+
+| row                                            | ms                  | the mean over five runs |
+| ---------------------------------------------- | ------------------- | ----------------------- |
+| bare                                           | 31.7 (30.8–32.6)    | 32–59                   |
+| an attribute the loop never names              | 33.6 (32.5–34.7)    | 34–38                   |
+| an attribute read fifty times                  | 54.5 (50.9–58.0)    | 55–239                  |
+| an attribute of the same name on another class | 311.4 (302.1–320.7) | 305–836                 |
+
+a breakpoint on a name the loop does not use is inside the spread of the bare row
+in every run. a read of the watched **name** on an object of another class is
+about 280 ns, because it is looked at every time and cannot be forgotten. a stop
+and a resume over DAP is about half a millisecond at best and was four on the
+worst run. see [attribute breakpoints](attribute-breakpoints.md#what-it-costs)
 
 ## what the numbers say
 

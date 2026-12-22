@@ -176,6 +176,11 @@ pub const fn reach_of(request: &Request) -> Reach {
 /// how one capability carried inside a request reaches a DAP client
 ///
 /// exhaustive, for the reason [`reach_of`] is
+#[expect(
+    clippy::too_many_lines,
+    reason = "it is the facet table. one arm per facet, with why it reaches or \
+              does not beside it, is what makes a missing one visible"
+)]
 pub const fn reach_of_facet(facet: Facet) -> Reach {
     match facet {
         // on the console rather than among the frames. DAP's `stackFrames` is a
@@ -263,6 +268,13 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         Facet::WatchExpression => Reach::Direct(
             "`name` on a `dataBreakpointInfo` with no `variablesReference`, \
              resolved in the frame `frameId` names",
+        ),
+
+        // DAP's own field for a breakpoint that is more than one kind of thing,
+        // with the kinds in `breakpointModes`
+        Facet::AttributeAccess => Reach::Direct(
+            "`mode` on each breakpoint of `setBreakpoints`: `attributeRead`, \
+             `attributeWrite` or `attributeAccess`",
         ),
 
         // DAP's `SourceBreakpoint` has no field for it, so it is said beside the
