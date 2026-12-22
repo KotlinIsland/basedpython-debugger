@@ -82,6 +82,8 @@ over_each_transport!(
     a_running_program_can_be_paused_while_the_adapter_is_waiting_for_it,
     a_running_program_is_answered_about_itself_without_being_stopped,
     a_client_that_never_stops_asking_is_still_told_the_program_ended,
+    a_program_that_is_over_is_answered_as_having_no_threads,
+    a_program_that_ended_before_it_could_be_stopped_is_answered_as_having_no_threads,
     a_breakpoint_in_a_module_that_is_not_imported_yet_is_pending_and_says_so,
     a_client_that_configures_before_it_launches_keeps_every_breakpoint_it_set,
     a_by_breakpoint_set_before_the_launch_binds_where_by_run_compiles_the_by_and_hits,
@@ -945,8 +947,13 @@ fn a_client_that_never_stops_asking_is_still_told_the_program_ended(transport: T
         .iter()
         .any(|message| message["type"] == "event" && message["event"] == "exited")
     {
-        // not asserted: the last one can cross the program's end on the wire
+        // the last one can cross the program's end on the wire, and that is an
+        // answer too: a program that is over has no threads
         let threads = client.request("threads", &serde_json::json!({}));
+        assert_eq!(
+            threads["success"], true,
+            "`threads` was refused as the program ended: {threads}"
+        );
         if !told_to_end {
             assert!(
                 Instant::now() < deadline,
@@ -965,6 +972,82 @@ fn a_client_that_never_stops_asking_is_still_told_the_program_ended(transport: T
     assert_eq!(exited["body"]["exitCode"], 0);
     client.request("disconnect", &serde_json::json!({}));
     client.finish();
+}
+
+fn a_program_that_is_over_is_answered_as_having_no_threads(transport: Transport) {
+    // intellij asks `threads` right after `configurationDone`, before it has
+    // heard anything of the program. an empty program is over by then, and the
+    // refusal was an error in front of a person whose program did nothing wrong
+    //
+    // asked at two of the places an ending can have got to, each held still:
+    // the interpreter finalizing, where a module's teardown is what is running
+    // and no thread can attach again, and the process gone
+    let fixture = Fixture::new(
+        "ending",
+        "import os\nimport time\n\n\
+         STOP = os.path.join(os.path.dirname(__file__), 'stop')\n\n\n\
+         class Last:\n    \
+             def __del__(self, write=os.write, exists=os.path.exists, sleep=time.sleep, stop=STOP):\n        \
+                 write(1, b'finalizing\\n')\n        \
+                 while not exists(stop):\n            \
+                     sleep(0.01)\n\n\n\
+         last = Last()\n",
+    );
+    let mut client = Client::start(transport);
+
+    client.request("initialize", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("initialized");
+    client.request("configurationDone", &serde_json::json!({}));
+    while !client.output().contains("finalizing") {
+        client.drain();
+    }
+
+    let finalizing = client.request("threads", &serde_json::json!({}));
+    assert_eq!(finalizing["success"], true, "{finalizing}");
+    assert_eq!(finalizing["body"], serde_json::json!({ "threads": [] }));
+    assert!(
+        !client.seen_event("exited"),
+        "the program was still finalizing when it was asked"
+    );
+
+    std::fs::write(fixture.directory().join("stop"), "x").expect("the fixture directory is there");
+    let exited = client.event("exited");
+    assert_eq!(exited["body"]["exitCode"], 0);
+    client.event("terminated");
+
+    let over = client.request("threads", &serde_json::json!({}));
+    assert_eq!(over["success"], true, "{over}");
+    assert_eq!(over["body"], serde_json::json!({ "threads": [] }));
+
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
+fn a_program_that_ended_before_it_could_be_stopped_is_answered_as_having_no_threads(
+    transport: Transport,
+) {
+    // a file that does not compile never reaches its first line, so there is
+    // no session at all — and "nothing has been launched yet" was not true
+    let fixture = Fixture::new("unparsable", "def\n");
+    let mut client = Client::start(transport);
+
+    client.request("initialize", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({ "program": fixture.path(), "python": interpreter() }),
+    );
+    client.event("terminated");
+
+    let threads = client.request("threads", &serde_json::json!({}));
+    assert_eq!(threads["success"], true, "{threads}");
+    assert_eq!(threads["body"], serde_json::json!({ "threads": [] }));
+
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish_after_the_program_exited(1);
 }
 
 fn a_breakpoint_in_a_module_that_is_not_imported_yet_is_pending_and_says_so(transport: Transport) {

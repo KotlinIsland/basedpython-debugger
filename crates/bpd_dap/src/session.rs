@@ -109,6 +109,14 @@ pub trait Session: Send {
     /// `stopped` event gets emitted for a thread nobody asked about
     fn held(&self) -> Vec<Stop>;
 
+    /// whether a request failed because the program is over, or is so far into
+    /// ending that nothing of it will ever be read again
+    ///
+    /// asked of the session because a [`Failed`] is opaque here, and because
+    /// one ending reads three ways depending on how far it has got: the
+    /// interpreter finalizing, the connection closed, and the process reaped
+    fn program_is_over(&self, failed: &Failed) -> bool;
+
     /// a handle that reaches the program while this session is waiting on it
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed>;
 }

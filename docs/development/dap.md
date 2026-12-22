@@ -1186,6 +1186,17 @@ the editor unable to pause a program that had no reason to stop.
 `threads`, `bpd/trail` and `setBreakpoints` of a program that never stops on its
 own, and requires the breakpoint to be hit
 
+asking that early also means the question of a short program crosses its end on
+the wire: an empty one is over before `threads` is read. a program that is over
+has no threads, so the answer is an empty list and never a refusal — an editor
+shows a refusal to a person whose program did nothing wrong. that holds however
+far the ending has got, with the interpreter finalizing, the connection closed
+or the process gone, which `bpd_engine::Error::program_is_over` reads as one
+thing. how it ended is what `exited` and `terminated` say, and MCP's `threads`
+still refuses, naming the exit code, because an agent has no such event to read
+it from. `a_program_that_is_over_is_answered_as_having_no_threads` asks both
+while the interpreter finalizes and after the exit
+
 an answer reaches the client within a slice of arriving — the adapter looks at
 the client between waits rather than during one — so what a running program
 costs to ask is a slice of latency at most, and what it costs the **program**

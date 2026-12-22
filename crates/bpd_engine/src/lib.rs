@@ -354,6 +354,31 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// whether this is the program being over, rather than something going
+    /// wrong with a program that is there
+    ///
+    /// one ending is reported three ways, by how far it had got when the
+    /// question reached it: the interpreter has begun to finalize and lets no
+    /// thread attach again, the agent has gone with the connection, or the
+    /// process has been reaped. a front end that has an answer for a program
+    /// that is over needs all three to be one thing, or what it answers is
+    /// decided by a race
+    pub const fn program_is_over(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentGone { .. }
+                | Self::Session(
+                    bpd_core::Error::ProgramExited { .. }
+                        | bpd_core::Error::ProgramEnded { .. }
+                        | bpd_core::Error::Refused {
+                            reason: bpd_core::Refusal::ProgramEnding { .. },
+                        }
+                )
+        )
+    }
+}
+
 impl From<frame::Error> for Error {
     fn from(source: frame::Error) -> Self {
         Self::Control { source }

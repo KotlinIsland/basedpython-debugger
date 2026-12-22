@@ -502,6 +502,12 @@ impl Session for Attached {
             .collect()
     }
 
+    fn program_is_over(&self, failed: &Failed) -> bool {
+        failed
+            .downcast_ref::<bpd_engine::Error>()
+            .is_some_and(bpd_engine::Error::program_is_over)
+    }
+
     fn interrupt(&self) -> Result<Box<dyn bpd_dap::Interrupt>, Failed> {
         Ok(Box::new(Reaching(
             self.debuggee().interrupt(Some(self.session))?,

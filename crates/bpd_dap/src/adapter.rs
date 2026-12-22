@@ -2217,11 +2217,31 @@ impl Adapter {
         }
     }
 
+    /// every thread of the program, or none when the program is over
+    ///
+    /// a client asks this unprompted — intellij does right after
+    /// `configurationDone`, before it has heard anything of the program — so
+    /// the question of a short program crosses its end on the wire. a program
+    /// that is over has no threads, and DAP can say exactly that. refusing it
+    /// instead put an error in front of a person whose program had run to its
+    /// end and done nothing wrong
+    ///
+    /// how it ended is not lost by it: `exited` and `terminated` say that, and
+    /// they come from the wait whatever this answers
     fn threads(&mut self, message: &Incoming) -> Answered {
+        // before the session is asked, because a program that ended before it
+        // could be stopped never had one
+        if self.exited {
+            return self.respond(message, Some(serde_json::json!({ "threads": [] })));
+        }
         let settle = self.configuration().settle();
-        let census = match self.ask(Request::Threads { settle })? {
-            Response::Threads(census) => census,
-            other => unreachable!("a thread census was answered with {other:?}"),
+        let census = match self.dispatched(Request::Threads { settle })? {
+            Ok(Response::Threads(census)) => census,
+            Ok(other) => unreachable!("a thread census was answered with {other:?}"),
+            Err(error) if self.program_is_over(&error) => {
+                return self.respond(message, Some(serde_json::json!({ "threads": [] })));
+            }
+            Err(error) => return Err(failed(&error)),
         };
 
         let listed: Vec<serde_json::Value> = census
@@ -4595,6 +4615,21 @@ impl Adapter {
     /// session that stop was reported from, and one that is about the program
     /// names none, which is the only session this connection serves
     fn ask(&mut self, request: Request) -> Result<Response, Aborted> {
+        self.dispatched(request)?.map_err(|error| failed(&error))
+    }
+
+    /// whether what the session failed with is the program being over
+    fn program_is_over(&self, error: &Failed) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.program_is_over(error))
+    }
+
+    /// ask the session for something, and keep a failure as the session gave it
+    ///
+    /// for a request whose answer depends on what the failure was. everything
+    /// else goes through [`Self::ask`]
+    fn dispatched(&mut self, request: Request) -> Result<Result<Response, Failed>, Aborted> {
         let mut events = Events::new(
             &self.output,
             self.client.understands.contains(RECOMPOSITION_EVENT),
@@ -4613,11 +4648,13 @@ impl Adapter {
             .dispatch(
                 Addressed::of(request, &held.unwrap_or_default()),
                 &mut events,
-            )
-            .map_err(|error| failed(&error));
+            );
         let joined = events.finish().map_err(Aborted::Wire)?;
         self.tell_the_client_to_start(&joined)?;
-        let answered = answered?;
+        let answered = match answered {
+            Ok(answered) => answered,
+            Err(error) => return Ok(Err(error)),
+        };
         // a request answered on one thread can arrive with another thread's stop
         // behind it. saying nothing about that one would leave a client
         // believing a thread is running that is not
@@ -4629,7 +4666,7 @@ impl Adapter {
         if self.begun {
             self.announce()?;
         }
-        Ok(answered)
+        Ok(Ok(answered))
     }
 
     /// whether a debugged child could be delivered on this connection at all

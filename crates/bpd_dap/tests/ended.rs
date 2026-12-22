@@ -86,6 +86,11 @@ impl Session for NotOurs {
         self.held.clone()
     }
 
+    fn program_is_over(&self, _failed: &Failed) -> bool {
+        // nothing this fake refuses is refused for the program having ended
+        false
+    }
+
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(Reaching))
     }
