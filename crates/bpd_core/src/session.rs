@@ -181,8 +181,9 @@ pub enum HandleError {
         "`{handle}` names a session of another bpd process: this one's handles \
          begin `{here}-`. a server that was restarted holds none of the \
          sessions its predecessor did, and none of their stops, so nothing \
-         from an answer it gave can be asked of this one. `launch` or `attach` \
-         again, and use the handle that answer carries"
+         from an answer it gave can be asked of this one. `sessions` lists the \
+         ones this process holds, with their handles, and a program that is \
+         not among them has to be started again from where it was started"
     )]
     ElsewhereMinted {
         /// what was given

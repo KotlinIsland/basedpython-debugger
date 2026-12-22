@@ -93,7 +93,8 @@ use crate::exceptions::{self, Exceptions};
 use crate::handles::{Handle, Handles, Step};
 use crate::render::{expandable, summary};
 use crate::session::{
-    Failed, Interrupt, Launcher, ProgramOutput, Session, Started, Stream, Transport, describe,
+    Elsewhere, Failed, Interrupt, Launcher, ProgramOutput, Session, Started, Stream, Transport,
+    describe,
 };
 use crate::wire::{Incoming, Reader, Writer};
 
@@ -1103,9 +1104,9 @@ impl Adapter {
             )));
         }
 
-        // the two **client** capabilities, and the only ones this adapter
-        // reads. each decides whether something can be offered at all, and each
-        // is checked at `launch` rather than discovered later: a client that
+        // the **client** capabilities this adapter reads. the first two decide
+        // whether something can be offered at all, and each is checked at
+        // `launch` rather than discovered later: a client that
         // cannot start a session this adapter asks for would leave a debugged
         // child held for ever, and one that cannot run a command line in a
         // terminal would leave a launch waiting for an agent nothing started
@@ -1113,6 +1114,8 @@ impl Adapter {
             start_debugging: message.arguments["supportsStartDebuggingRequest"]
                 == serde_json::Value::Bool(true),
             run_in_terminal: message.arguments["supportsRunInTerminalRequest"]
+                == serde_json::Value::Bool(true),
+            invalidated: message.arguments["supportsInvalidatedEvent"]
                 == serde_json::Value::Bool(true),
             // carried across rather than reset. `bpd/understands` is its own
             // request precisely so it does not have to be part of this one, and
@@ -4109,19 +4112,23 @@ impl Adapter {
             )));
         }
         self.respond(message, None)?;
+        self.restarted(stop, &restarted)
+    }
 
+    /// tell the client what restarting a frame did
+    fn restarted(&mut self, stop: u64, restarted: &bpd_core::Restarted) -> Answered {
         // built once and then either **said** or **carried**, never composed
         // twice. the sentence that no cleanup ran used to exist only on the
         // console path, so a client that opted into the event — the clients most
         // likely to act on it — was the one told least
-        let notes = restarting_notes(&restarted);
+        let notes = restarting_notes(restarted);
 
         if self.client.understands.contains(RESTARTING_EVENT) {
             self.event(
                 RESTARTING_EVENT,
                 &serde_json::json!({
                     "stop": stop,
-                    "restarting": &restarted,
+                    "restarting": restarted,
                     "notes": notes,
                 }),
             )?;
@@ -4142,7 +4149,7 @@ impl Adapter {
         // thread got to arrives as a stop of its own, and an event from here
         // would have the client re-read the stack while the program was running
         // past it
-        if let bpd_core::Restarted::Reset(reset) = &restarted {
+        if let bpd_core::Restarted::Reset(reset) = restarted {
             return self.reset_landed(stop, reset);
         }
         Ok(())
@@ -4407,8 +4414,12 @@ impl Adapter {
             // nothing is said about it: the client's `continue` was answered
             // before the wait began, so there is nothing outstanding for a
             // timeout to be the answer to. the loop goes round and waits again
-            Running::StillRunning { .. } => Ok(()),
-            Running::Stopped { .. } => self.announce(),
+            //
+            // what is held is looked at all the same: this connection may not
+            // be the session's only front end, and a stop another one ended, or
+            // one it read off the connection, is in what the session holds and
+            // in no answer to this wait
+            Running::StillRunning { .. } | Running::Stopped { .. } => self.announce(),
             Running::Exited { status, output, .. } => {
                 self.exited = true;
                 self.program_exit = Some(status);
@@ -4471,22 +4482,44 @@ impl Adapter {
     /// a stop holds one thread and the others keep running, so a second thread
     /// can stop while a first is held — and it arrives on the connection rather
     /// than as the answer to anything
+    ///
+    /// and about every stop that ended without this client asking. another front
+    /// end can be driving the same session, and a client that was not told
+    /// would go on showing a thread as stopped that is running
     fn announce(&mut self) -> Answered {
-        let Some(session) = self.session.as_ref() else {
+        self.announce_after(&[])
+    }
+
+    /// [`Self::announce`], after a request of this client's own ended `asked`
+    ///
+    /// DAP says a `continued` is not sent for what a client's own request
+    /// implied, and these are those
+    ///
+    /// nothing before the client has finished configuring. the program is
+    /// looked at while it does, and what it is held at then is where it
+    /// started: a client told of that would show a stop nobody asked for in a
+    /// program it is about to let run. [`Self::begin`] announces what is due
+    fn announce_after(&mut self, asked: &[u64]) -> Answered {
+        if !self.begun {
+            return Ok(());
+        }
+        let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
+        let elsewhere = session.elsewhere();
         let held = session.held();
 
         // a stop that is no longer held is one whose thread has run on. every
         // reference minted at it names a frame that has moved, so the numbers
         // stop resolving here rather than being answered about a different
         // program
-        let ended: Vec<u64> = self
+        let let_go: Vec<Stop> = self
             .announced
             .iter()
             .filter(|known| !held.iter().any(|stop| stop.stop == known.stop))
-            .map(|known| known.stop)
+            .cloned()
             .collect();
+        let ended: Vec<u64> = let_go.iter().map(|stop| stop.stop).collect();
         self.handles.forget(&ended);
         for stop in &ended {
             self.reasons.remove(stop);
@@ -4501,6 +4534,22 @@ impl Adapter {
         // set before the loop below, which asks the session for more: the ask
         // announces in its turn, and would otherwise announce these again
         self.announced = held;
+
+        for stop in let_go {
+            if asked.contains(&stop.stop) {
+                continue;
+            }
+            let thread = self.threads.of(stop.thread);
+            self.event(
+                "continued",
+                &serde_json::json!({
+                    "threadId": thread,
+                    // a thread nothing holds is running, so with nothing held
+                    // every one of them is
+                    "allThreadsContinued": self.announced.is_empty(),
+                }),
+            )?;
+        }
 
         for stop in fresh {
             self.reasons.insert(stop.stop, stop.reason.clone());
@@ -4525,16 +4574,7 @@ impl Adapter {
                     Response::WorldStopped(stopped) => stopped,
                     other => unreachable!("stopping the world was answered with {other:?}"),
                 };
-                if !stopped.native.is_empty() {
-                    self.say(&format!(
-                        "stop {}: {} thread(s) could not be held and are still running — \
-                         they are parked in a C call, where there is no monitoring event \
-                         to hold one at: {:?}\n",
-                        stop.stop,
-                        stopped.native.len(),
-                        stopped.native
-                    ))?;
-                }
+                self.say_what_runs_on(stop.stop, &stopped.native)?;
                 stopped.native.is_empty()
             } else {
                 false
@@ -4562,7 +4602,68 @@ impl Adapter {
                 &stopped_body(&stop.reason, thread, whole_program),
             )?;
         }
+
+        // after the stops, so that one made and then moved by the other front
+        // end is announced before it is said to have moved
+        for done in elsewhere {
+            self.done_elsewhere(done)?;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.announced(&self.announced);
+        }
         Ok(())
+    }
+
+    /// tell the client what another front end did to a stop it was told about
+    ///
+    /// the same events this adapter sends when its own client asks, because the
+    /// client is wrong in the same way until it hears: it was told where a
+    /// frame is and what a stop holds, and neither is so any more. a stop that
+    /// has ended since says nothing, having been reported as ended
+    fn done_elsewhere(&mut self, done: Elsewhere) -> Answered {
+        match done {
+            Elsewhere::Jumped { stop, jumped } => self.moved(stop, &jumped, "goto"),
+            Elsewhere::Restarted { stop, restarted } => self.restarted(stop, &restarted),
+            Elsewhere::WorldStopped { stop, stopped } => {
+                self.say_what_runs_on(stop, &stopped.native)?;
+                let whole_program = stopped.native.is_empty();
+                let Some(held) = self.announced.iter().find(|held| held.stop == stop) else {
+                    return Ok(());
+                };
+                let thread = self.threads.of(held.thread);
+                let body = stopped_body(&held.reason, thread, whole_program);
+                self.worlds.insert(stop, whole_program);
+                self.event("stopped", &body)
+            }
+            // a variables view is what the client read before the write, and
+            // `invalidated` is DAP's way of saying so. a client that did not
+            // say it reads one has no other, and reads the values again when
+            // it next asks
+            Elsewhere::Wrote { stop } => {
+                let held = self.announced.iter().find(|held| held.stop == stop);
+                let Some(held) = held.filter(|_| self.client.invalidated) else {
+                    return Ok(());
+                };
+                let thread = self.threads.of(held.thread);
+                self.event(
+                    "invalidated",
+                    &serde_json::json!({ "areas": ["variables"], "threadId": thread }),
+                )
+            }
+        }
+    }
+
+    /// name the threads a whole-program stop could not hold, if there are any
+    fn say_what_runs_on(&self, stop: u64, native: &[u64]) -> Answered {
+        if native.is_empty() {
+            return Ok(());
+        }
+        self.say(&format!(
+            "stop {stop}: {} thread(s) could not be held and are still running — \
+             they are parked in a C call, where there is no monitoring event \
+             to hold one at: {native:?}\n",
+            native.len(),
+        ))
     }
 
     /// a breakpoint as the client is told it, and its policy carried to the
@@ -4634,7 +4735,11 @@ impl Adapter {
             &self.output,
             self.client.understands.contains(RECOMPOSITION_EVENT),
         );
-        let held = self.session.as_ref().map(|session| session.held());
+        let held = self
+            .session
+            .as_ref()
+            .map(|session| session.held())
+            .unwrap_or_default();
         let answered = self
             .session
             .as_mut()
@@ -4645,10 +4750,7 @@ impl Adapter {
                  recomposition watch set before a program exists are held and \
                  armed when one starts",
             )?
-            .dispatch(
-                Addressed::of(request, &held.unwrap_or_default()),
-                &mut events,
-            );
+            .dispatch(Addressed::of(request, &held), &mut events);
         let joined = events.finish().map_err(Aborted::Wire)?;
         self.tell_the_client_to_start(&joined)?;
         let answered = match answered {
@@ -4662,9 +4764,22 @@ impl Adapter {
         // `begun` rather than `configured`: the requests that arm the held
         // configuration are asked *between* the two, with the entry stop
         // already held, and announcing it there would tell a client that asked
-        // for its program to run that it is stopped at the first statement
+        // for its program to run that it is stopped at the first statement.
+        // [`Self::announce_after`] holds to that for every look, and here it
+        // saves working out what ended for nobody
         if self.begun {
-            self.announce()?;
+            // what this request ended is what was held before it and is not now
+            let still = self
+                .session
+                .as_ref()
+                .map(|session| session.held())
+                .unwrap_or_default();
+            let asked: Vec<u64> = held
+                .iter()
+                .filter(|stop| !still.iter().any(|held| held.stop == stop.stop))
+                .map(|stop| stop.stop)
+                .collect();
+            self.announce_after(&asked)?;
         }
         Ok(Ok(answered))
     }
@@ -4967,6 +5082,9 @@ struct ClientCan {
     start_debugging: bool,
     /// `supportsRunInTerminalRequest` — a command line, in a terminal it owns
     run_in_terminal: bool,
+    /// `supportsInvalidatedEvent` — being told that values it has read are
+    /// stale, which is what a write by another front end makes them
+    invalidated: bool,
     /// the custom events this client says it reads, from `bpd/understands`
     ///
     /// empty until a client says otherwise, which is every client that has

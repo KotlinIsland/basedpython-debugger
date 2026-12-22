@@ -88,6 +88,11 @@ impl Session for NotOurs {
         }]
     }
 
+    fn reachable(&self, _: SessionId) -> Result<(), Failed> {
+        // it has one front end, so nobody else is setting a session up
+        Ok(())
+    }
+
     fn ended(&self, _session: Option<SessionId>) -> Option<Exit> {
         // the point of the whole file: over, and with no number to give
         self.over.then_some(Exit::Unknown)

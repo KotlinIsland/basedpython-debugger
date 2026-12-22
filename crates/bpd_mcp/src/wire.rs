@@ -270,6 +270,19 @@ impl<W: Write> Writer<W> {
     }
 }
 
+/// what a connection that will not be served is told, as one message
+///
+/// an error with a null id, which is JSON-RPC's for an answer to no request
+/// that could be read: nothing was read of the client's, and it still has to
+/// learn why the connection is about to close
+pub fn refusal(reason: &str) -> Vec<u8> {
+    let mut told = Vec::new();
+    Writer::new(&mut told)
+        .failure(&serde_json::Value::Null, code::INVALID_REQUEST, reason)
+        .expect("writing to a vector cannot fail");
+    told
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

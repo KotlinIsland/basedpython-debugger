@@ -28,7 +28,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use bpd_core::{
     Addressed, Mode, Reported, Reporting, Request, Response, SessionId, Stop, StopReason, Threads,
 };
-use bpd_dap::{Configuration, Failed, Interrupt, Launcher, ProgramOutput, Session, Started};
+use bpd_dap::{
+    Configuration, Elsewhere, Failed, Interrupt, Launcher, ProgramOutput, Session, Started,
+};
 
 /// the interpreter's identity for the one thread this fake ever holds
 const THREAD: u64 = 4242;
@@ -92,6 +94,15 @@ impl Session for Willing {
         // nothing this fake refuses is refused for the program having ended
         false
     }
+
+    fn elsewhere(&mut self) -> Vec<Elsewhere> {
+        // this fake has one front end, so nothing is done from another
+        Vec::new()
+    }
+
+    /// this fake has one front end, so there is nobody to wait for the client to
+    /// have been told
+    fn announced(&mut self, _: &[Stop]) {}
 
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(Reaching))
@@ -200,6 +211,15 @@ impl Session for Losing {
         // nothing this fake refuses is refused for the program having ended
         false
     }
+
+    fn elsewhere(&mut self) -> Vec<Elsewhere> {
+        // this fake has one front end, so nothing is done from another
+        Vec::new()
+    }
+
+    /// this fake has one front end, so there is nobody to wait for the client to
+    /// have been told
+    fn announced(&mut self, _: &[Stop]) {}
 
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(Reaching))

@@ -64,8 +64,8 @@ pub use adapter::serve;
 pub use capabilities::capabilities;
 pub use configuration::{Configuration, Console, SuspendPolicy};
 pub use coverage::{carriage_of, reach_of, reach_of_facet, surface};
-pub use listen::Listening;
+pub use listen::{Beside, Connection, Listening};
 pub use session::{
-    Failed, Interrupt, Invocation, Launcher, ProgramOutput, Session, Started, Stream, Transport,
-    describe,
+    Elsewhere, Failed, Interrupt, Invocation, Launcher, ProgramOutput, Session, Started, Stream,
+    Transport, describe,
 };

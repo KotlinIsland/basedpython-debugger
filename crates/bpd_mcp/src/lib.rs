@@ -56,9 +56,10 @@ pub use coverage::{carriage_of, reach_of, reach_of_facet, surface};
 pub use prompts::{Prompt, prompts};
 pub use resources::{Resource, resources};
 pub use revision::{LEGACY_VERSION, PROTOCOL_VERSION};
-pub use server::serve;
+pub use server::{Pending, describe_joined, serve, serve_joined};
 pub use session::{
     Configuration, Failed, Launcher, ProgramOutput, Session, Started, Stream, describe,
 };
 pub use skills::{Skill, skills};
-pub use tools::{Tool, tools};
+pub use tools::{Tool, WITHHELD, Withheld, joined_tools, tools};
+pub use wire::refusal;

@@ -43,7 +43,7 @@ be **asked**; how the asking arrives is below that line — see
 
 ```sh
 bpd dap --listen 0
-{"listening":{"header":"x-bpd-token","host":"127.0.0.1","port":51241,"token":"5b1c…"}}
+{"listening":{"header":"x-bpd-token","host":"127.0.0.1","port":51241,"protocol_header":"x-bpd-protocol","protocols":["dap","mcp"],"token":"5b1c…"}}
 ```
 
 one line of json on stdout, before anything is accepted, and then stdout is
@@ -134,6 +134,13 @@ could stop the session someone was starting. a connection that presents nothing
 at all is dropped after ten seconds for the same reason. every refusal is
 printed on the adapter's stderr, naming the peer — a refusal nobody sees is a
 session that mysteriously never starts
+
+**the port speaks MCP as well.** a connection whose header block carries
+`X-Bpd-Protocol: mcp` is authenticated the same way and is then an agent's, on
+the session the first DAP client opened — see
+[joined to the session an editor is running](mcp.md#joined-to-the-session-an-editor-is-running).
+`protocols` on the announcement is what can be asked for, a connection that says
+nothing speaks DAP, and one that names anything else is refused naming both
 
 what this does **not** defend against is a local process that connects, stalls,
 and repeats: authentication is serialised, so a client can be kept waiting ten
@@ -252,7 +259,7 @@ the line `--listen` prints
 
 ```text
 {"handed":{"args":["C:\\…\\_by_runner.py","demo"],"cwd":"C:\\project","python":"C:\\…\\python.exe"}}
-{"listening":{"header":"x-bpd-token","host":"127.0.0.1","port":51241,"token":"5b1c…"}}
+{"listening":{"header":"x-bpd-token","host":"127.0.0.1","port":51241,"protocol_header":"x-bpd-protocol","protocols":["dap","mcp"],"token":"5b1c…"}}
 ```
 
 - **it goes to a file because stdout is not the client's.** whoever started the
@@ -622,6 +629,26 @@ room"
 
 none of these is papered over, because papering over one is how a debugger
 reports something that is not true
+
+### when the session has another front end
+
+an agent can be [joined to the session](mcp.md#joined-to-the-session-an-editor-is-running)
+this client opened. what it does to a stop the client was told of is sent as it
+would be had the client done it, because the client is wrong in the same way
+until it hears
+
+- a thread it resumed or stepped is a **`continued`** event, and where it stops
+    next is a `stopped`. DAP says a client's own requests are not said back to it
+    as `continued`, and they are not. `allThreadsContinued` is true only when
+    nothing is held any more
+- a frame it moved or restarted is the `stopped` event a `goto` or a
+    `restartFrame` ends in, and a world it held is a `stopped` with
+    `allThreadsStopped`
+- a variable it wrote, or an expression or script it ran at the stop, is an
+    **`invalidated`** event for `variables`, to a client that said
+    `supportsInvalidatedEvent`. an expression may have written anything, so it is
+    sent for a read too. a client that did not say it hears nothing, there being
+    no other event for it, and reads the new values when it next asks
 
 ### a stop holds one thread
 

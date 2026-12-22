@@ -61,6 +61,17 @@ pub trait Session {
     /// something an agent has to have been watching for
     fn sessions(&self) -> Vec<Joined>;
 
+    /// whether a request about `session` can be made now
+    ///
+    /// asked before anything is said about it, so that a session somebody else
+    /// is still setting up is refused as one rather than described from what is
+    /// known of it so far. a session this server opened is always its own to ask
+    ///
+    /// # errors
+    ///
+    /// when it cannot, with what has to happen first
+    fn reachable(&self, session: SessionId) -> Result<(), Failed>;
+
     /// how one session's program ended, or `None` while it is still there
     ///
     /// a program with nothing held is in one of two states that need opposite

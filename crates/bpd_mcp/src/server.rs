@@ -45,7 +45,7 @@ use crate::revision::{
 };
 use crate::session::{Configuration, Launcher, ProgramOutput, Session, Started, Stream, describe};
 use crate::skills::{Skill, skills};
-use crate::tools::tools;
+use crate::tools::{Tool, joined_tools, tools, withheld};
 use crate::wire::{Incoming, Reader, Writer, code};
 
 /// what an agent is told before it has read any tool description
@@ -66,6 +66,31 @@ const INSTRUCTIONS: &str = "bpd is a python debugger. every control tool — \
     breakpoints, `threads`, `trail` and `replace_code` are about the process \
     and are answered while the program runs; a stack, a variable or an \
     expression needs a thread held.\n\n\
+    a stop holds **one thread** and the rest of the program keeps running, so \
+    several stops can be outstanding at once and a tool that is about one names \
+    it. every read says which mode it was taken in, because a value read while \
+    the rest of the program runs is a sample rather than a snapshot.";
+
+/// what an agent joined to a session a DAP client opened is told first
+///
+/// the same tools with the same schemas, less the ones that would change what
+/// the DAP client keeps — so what it needs beside [`INSTRUCTIONS`] is where the
+/// sessions come from, whose program it is, and which calls it will be refused
+const JOINED_INSTRUCTIONS: &str = "bpd is a python debugger, and this \
+    connection is **joined** to the debug session an IDE is running: the \
+    program was started from the IDE, a person is looking at it, and what you \
+    do here is what they see there. start with `sessions`, which lists the \
+    sessions and the `session` handle every other tool requires.\n\n\
+    every control tool — `continue_`, `step_over`, `step_in`, `step_out`, \
+    `wait`, `pause` — blocks until the program stops again and **returns that \
+    stop**, and the IDE is told of the same stop as if one of its own buttons \
+    had made it. each requires a `deadline_ms`, and when it passes the answer \
+    says the program is still running. a stop the person made is returned by \
+    `wait` too, at once when it is still held and nothing has returned it yet.\n\n\
+    the session, its breakpoints and its configuration are the IDE's: starting \
+    and ending the program and the breakpoint sets are not offered here, and \
+    each is refused with the reason. breakpoints are set through the IDE, and this session stops \
+    at them.\n\n\
     a stop holds **one thread** and the rest of the program keeps running, so \
     several stops can be outstanding at once and a tool that is about one names \
     it. every read says which mode it was taken in, because a value read while \
@@ -126,11 +151,70 @@ pub fn serve(
     input: Box<dyn std::io::Read + Send>,
     output: Box<dyn std::io::Write + Send>,
 ) -> Result<(), crate::wire::Error> {
+    let mut server = Server::new(Form::Launching(launcher), None, Arc::default());
+    let served = converse(&mut server, input, output);
+    server.end();
+    served
+}
+
+/// serve one MCP client **joined** to sessions a DAP client opened
+///
+/// the same server over the same tools, less [`crate::tools::WITHHELD`], and
+/// with one thing turned round: the sessions are the DAP client's, so the end
+/// of this connection ends nothing. a client may hang up after every call —
+/// nothing a call needs is remembered on the connection, and what no answer has
+/// carried yet is kept in `pending`, which outlives it
+pub fn serve_joined(
+    session: Box<dyn Session>,
+    pending: Arc<Pending>,
+    input: Box<dyn std::io::Read + Send>,
+    output: Box<dyn std::io::Write + Send>,
+) -> Result<(), crate::wire::Error> {
+    let mut server = Server::new(Form::Joined, Some(session), pending);
+    converse(&mut server, input, output)
+}
+
+/// everything a client needs to offer a joined session's tools before there is
+/// a session to join
+///
+/// an IDE's MCP server lists its tools up front, so what it forwards has to be
+/// known with no program running. this is what a `tools/list`, a
+/// `server/discover` and a `skills/get` on a joined connection would answer,
+/// in one object: every schema is self-contained, its `$defs` inside it
+pub fn describe_joined() -> serde_json::Value {
+    let tools: Vec<serde_json::Value> = joined_tools().iter().map(Tool::listing).collect();
+    let withheld: Vec<serde_json::Value> = crate::tools::WITHHELD
+        .iter()
+        .map(|withheld| serde_json::json!({ "name": withheld.name, "reason": withheld.reason }))
+        .collect();
+    let skills: Vec<serde_json::Value> = skills()
+        .iter()
+        .map(|skill| {
+            let mut described = skill.entry();
+            described["text"] = skill.contents()["text"].clone();
+            described
+        })
+        .collect();
+    serde_json::json!({
+        "supportedVersions": SUPPORTED,
+        "serverInfo": server_info(),
+        "instructions": JOINED_INSTRUCTIONS,
+        "tools": tools,
+        "withheld": withheld,
+        "skills": skills,
+    })
+}
+
+/// answer one client's messages until it hangs up
+fn converse(
+    server: &mut Server<'_>,
+    input: Box<dyn std::io::Read + Send>,
+    output: Box<dyn std::io::Write + Send>,
+) -> Result<(), crate::wire::Error> {
     let mut reader = Reader::new(input);
     let mut writer = Writer::new(output);
-    let mut server = Server::new(launcher);
 
-    let served = loop {
+    loop {
         match reader.next_message() {
             Ok(None) => break Ok(()),
             Err(error) => break Err(error),
@@ -162,10 +246,7 @@ pub fn serve(
                 }
             }
         }
-    };
-
-    server.end();
-    served
+    }
 }
 
 // a request this server will not answer is a [`Refused`], which is for the
@@ -182,14 +263,20 @@ pub fn serve(
 /// what a tool call answered: json, or the reason it could not
 type Answered = Result<serde_json::Value, String>;
 
+/// which of the two servers this is
+enum Form<'a> {
+    /// it starts its own program, and ends it when the client goes
+    Launching(&'a mut dyn Launcher),
+    /// it is joined to sessions a DAP client opened, and owns none of them
+    Joined,
+}
+
 /// how the MCP server answers one client
 struct Server<'a> {
-    launcher: &'a mut dyn Launcher,
+    form: Form<'a>,
     session: Option<Box<dyn Session>>,
-    /// what the program has written to its own stdout and stderr
-    program: Arc<Captured>,
-    /// what the debuggee said that answers nothing — logpoints, pause acks
-    said: Said,
+    /// what the program wrote and the debuggee said that no answer has carried
+    pending: Arc<Pending>,
     /// the breakpoints the last `set_breakpoints` asked for
     ///
     /// kept so that a rebinding arriving later can be reported against what was
@@ -211,12 +298,11 @@ struct Server<'a> {
 }
 
 impl<'a> Server<'a> {
-    fn new(launcher: &'a mut dyn Launcher) -> Self {
+    fn new(form: Form<'a>, session: Option<Box<dyn Session>>, pending: Arc<Pending>) -> Self {
         Self {
-            launcher,
-            session: None,
-            program: Arc::new(Captured::default()),
-            said: Said::default(),
+            form,
+            session,
+            pending,
             requested: Vec::new(),
             catching: Vec::new(),
             requested_data: Vec::new(),
@@ -239,15 +325,15 @@ impl<'a> Server<'a> {
         let (answered, cached) = match method {
             "initialize" => {
                 self.handshaken = true;
-                (initialize(params), Cached::Not)
+                (initialize(params, self.instructions()), Cached::Not)
             }
             "ping" => (serde_json::json!({}), Cached::Not),
-            "server/discover" => (discover(), Cached::Public),
+            "server/discover" => (discover(self.instructions()), Cached::Public),
             "tools/list" => {
                 no_cursor(method, params)?;
                 (
                     serde_json::json!({
-                        "tools": tools().iter().map(crate::tools::Tool::listing).collect::<Vec<_>>(),
+                        "tools": self.tools().iter().map(Tool::listing).collect::<Vec<_>>(),
                     }),
                     Cached::Public,
                 )
@@ -267,7 +353,8 @@ impl<'a> Server<'a> {
                 no_cursor(method, params)?;
                 (
                     serde_json::json!({
-                        "prompts": prompts()
+                        "prompts": self
+                            .prompts()
                             .iter()
                             .map(crate::prompts::Prompt::listing)
                             .collect::<Vec<_>>(),
@@ -277,7 +364,7 @@ impl<'a> Server<'a> {
             }
             // a prompt filled in with its arguments is not one of the results
             // the revision names as cacheable, and it is not kept as one
-            "prompts/get" => (get_prompt(params)?, Cached::Not),
+            "prompts/get" => (get_prompt(params, &self.prompts())?, Cached::Not),
             "skills/list" => {
                 no_cursor(method, params)?;
                 (
@@ -291,6 +378,39 @@ impl<'a> Server<'a> {
             other => unreachable!("`{other}` is listed as a method of {era:?} and has no answer"),
         };
         Ok(finish(era, answered, cached))
+    }
+
+    /// what this client is told before it has read any tool description
+    const fn instructions(&self) -> &'static str {
+        match self.form {
+            Form::Launching(_) => INSTRUCTIONS,
+            Form::Joined => JOINED_INSTRUCTIONS,
+        }
+    }
+
+    /// the tools this form of the server offers
+    fn tools(&self) -> Vec<Tool> {
+        match self.form {
+            Form::Launching(_) => tools(),
+            Form::Joined => joined_tools(),
+        }
+    }
+
+    /// the investigations this form can carry out
+    ///
+    /// one that names a tool the form withholds is one an agent would be
+    /// refused half way through, so it is not offered
+    fn prompts(&self) -> Vec<crate::prompts::Prompt> {
+        let offered = self.tools();
+        prompts()
+            .into_iter()
+            .filter(|prompt| {
+                prompt
+                    .mentions
+                    .iter()
+                    .all(|mentioned| offered.iter().any(|tool| tool.name == *mentioned))
+            })
+            .collect()
     }
 
     fn call(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, Refused> {
@@ -313,7 +433,24 @@ impl<'a> Server<'a> {
             arguments
         };
 
-        let known: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
+        // a tool this form withholds is bpd's, and the model that calls it has
+        // read about it somewhere — a skill, a description. so it is a tool
+        // failure carrying the reason, which the model is certain to see,
+        // rather than the protocol error a name nobody knows is
+        if matches!(self.form, Form::Joined)
+            && let Some(withheld) = withheld(name)
+        {
+            return Ok(content(
+                &format!(
+                    "`{name}` is not offered on a connection joined to a session a DAP \
+                     client opened: {}",
+                    withheld.reason
+                ),
+                true,
+            ));
+        }
+        let offered = self.tools();
+        let known: Vec<&str> = offered.iter().map(|tool| tool.name).collect();
         if !known.contains(&name) {
             return Err(Refused::new(
                 code::INVALID_PARAMS,
@@ -913,6 +1050,17 @@ impl<'a> Server<'a> {
         }
     }
 
+    /// what starts a program, for the two tools that do
+    fn launcher(&mut self) -> &mut dyn Launcher {
+        match &mut self.form {
+            Form::Launching(launcher) => &mut **launcher,
+            Form::Joined => unreachable!(
+                "a joined connection withholds every tool that starts a program, \
+                 and one of them was performed"
+            ),
+        }
+    }
+
     // ---- the tools that need more than one request -----------------------
 
     /// the graceful `terminate`: the signal, and then everything held let go
@@ -956,12 +1104,10 @@ impl<'a> Server<'a> {
             args: args.args,
             launcher: args.launcher,
         };
+        let output = Arc::clone(&self.pending) as Arc<dyn ProgramOutput>;
         let started = self
-            .launcher
-            .launch(
-                &configuration,
-                Arc::clone(&self.program) as Arc<dyn ProgramOutput>,
-            )
+            .launcher()
+            .launch(&configuration, output)
             .map_err(|error| describe(error.as_ref()))?;
 
         match started {
@@ -1003,7 +1149,7 @@ impl<'a> Server<'a> {
             );
         }
         let session = self
-            .launcher
+            .launcher()
             .attach(args.pid)
             .map_err(|error| describe(error.as_ref()))?;
         self.session = Some(session);
@@ -1348,10 +1494,12 @@ impl<'a> Server<'a> {
             }
         }
         let asked = Addressed::to(named, request);
-        let Self { session, said, .. } = self;
+        let Self {
+            session, pending, ..
+        } = self;
         let session = session.as_mut().ok_or_else(|| NO_PROGRAM.to_string())?;
         session
-            .dispatch(asked, said)
+            .dispatch(asked, &mut &**pending)
             .map_err(|error| describe(error.as_ref()))
     }
 
@@ -1367,11 +1515,15 @@ impl<'a> Server<'a> {
     /// `terminate` or `detach`, and is answered with how it ended
     fn session_named(&self, handle: &str, wanted: &'static str) -> Result<SessionId, String> {
         let named = SessionId::from_handle(handle).map_err(|error| error.to_string())?;
-        if self.session.is_none() {
+        let Some(session) = &self.session else {
             return Err(format!("{named} is not open: {NO_PROGRAM}"));
-        }
-        bpd_core::only_session(&self.session_ids(), Some(named), wanted)
-            .map_err(|error| error.to_string())
+        };
+        let named = bpd_core::only_session(&self.session_ids(), Some(named), wanted)
+            .map_err(|error| error.to_string())?;
+        session
+            .reachable(named)
+            .map_err(|error| describe(error.as_ref()))?;
+        Ok(named)
     }
 
     fn session_ids(&self) -> Vec<SessionId> {
@@ -1446,33 +1598,16 @@ impl<'a> Server<'a> {
     /// only when there is something. an `output` key that is always there and
     /// usually empty is noise in a context window that is being spent
     fn attach(&mut self, answer: &mut serde_json::Value) {
-        if let Some(output) = self.program.take() {
-            answer["output"] = output;
-        }
-        if let Some(said) = self.said.take() {
-            answer["logged"] = said;
-        }
-        if let Some(children) = self.said.children() {
-            answer["spawned"] = children;
-        }
-        if let Some(joined) = self.said.joined() {
-            answer["attached"] = joined;
-        }
-        if let Some(missed) = self.said.missed() {
-            answer["missed"] = missed;
-        }
-        if let Some(recomposed) = self.said.recompositions() {
-            answer["recompositions"] = recomposed;
-        }
-        if let Some(unheld) = self.said.unheld_writes() {
-            answer["unheld_writes"] = unheld;
-        }
+        self.pending.carry(answer);
         if !answer.is_object() {
             unreachable!("every tool answers with an object, and one answered with {answer}");
         }
     }
 
     /// end the debuggee, if one was ever started
+    ///
+    /// only the server that starts programs calls it: a joined connection's end
+    /// is the end of a conversation, and the sessions are the DAP client's
     ///
     /// a failure here is not reportable: the client is going away, and the only
     /// thing left that could be told is the process that has just been asked to
@@ -1497,7 +1632,7 @@ const NO_PROGRAM: &str = "no program is running. `launch` one first, or `attach`
     to one that is already running";
 
 /// the answer to `initialize`, in the revision the client asked for
-fn initialize(params: &serde_json::Value) -> serde_json::Value {
+fn initialize(params: &serde_json::Value, instructions: &str) -> serde_json::Value {
     let asked = params
         .get("protocolVersion")
         .and_then(serde_json::Value::as_str);
@@ -1515,7 +1650,7 @@ fn initialize(params: &serde_json::Value) -> serde_json::Value {
         "protocolVersion": version,
         "capabilities": capabilities(Era::Handshake),
         "serverInfo": server_info(),
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions,
     })
 }
 
@@ -1524,11 +1659,11 @@ fn initialize(params: &serde_json::Value) -> serde_json::Value {
 /// what `initialize` said, said in 2026-07-28's shape: the revisions a request
 /// may name rather than the one picked, and the identity in `_meta`, which
 /// [`finish`] puts on every answer of the revision
-fn discover() -> serde_json::Value {
+fn discover(instructions: &str) -> serde_json::Value {
     serde_json::json!({
         "supportedVersions": SUPPORTED,
         "capabilities": capabilities(Era::Stateless),
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions,
     })
 }
 
@@ -1598,7 +1733,10 @@ fn get_skill(params: &serde_json::Value) -> Result<serde_json::Value, Refused> {
 }
 
 /// answer a `prompts/get`
-fn get_prompt(params: &serde_json::Value) -> Result<serde_json::Value, Refused> {
+fn get_prompt(
+    params: &serde_json::Value,
+    offered: &[crate::prompts::Prompt],
+) -> Result<serde_json::Value, Refused> {
     let name = params
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -1609,7 +1747,6 @@ fn get_prompt(params: &serde_json::Value) -> Result<serde_json::Value, Refused> 
             )
         })?;
 
-    let offered = prompts();
     let found = offered
         .iter()
         .find(|prompt| prompt.name == name)
@@ -1682,6 +1819,94 @@ fn parse<T: serde::de::DeserializeOwned>(
              a setting asked for and never applied"
         )
     })
+}
+
+/// what a program wrote and its debugger said that no answer has carried yet
+///
+/// MCP has no push, so everything that arrives while nothing is being answered
+/// waits here for the next answer, bounded and counted. on stdio it is one
+/// client's; joined to a DAP client's session it belongs to the **session**
+/// rather than to a connection, because a client may open one connection per
+/// call — what was said between two calls goes on the second, whichever
+/// connection that is
+#[derive(Debug, Default)]
+pub struct Pending {
+    program: Captured,
+    said: Mutex<Said>,
+}
+
+/// why what the debuggee said is never left half written
+const SAYING: &str =
+    "nothing panics holding what the debuggee said: every path through it is a push or a take";
+
+impl Pending {
+    /// put everything held on `answer`, and hold none of it any more
+    fn carry(&self, answer: &mut serde_json::Value) {
+        if let Some(output) = self.program.take() {
+            answer["output"] = output;
+        }
+        let mut said = self.said.lock().expect(SAYING);
+        if let Some(said) = said.take() {
+            answer["logged"] = said;
+        }
+        if let Some(children) = said.children() {
+            answer["spawned"] = children;
+        }
+        if let Some(joined) = said.joined() {
+            answer["attached"] = joined;
+        }
+        if let Some(missed) = said.missed() {
+            answer["missed"] = missed;
+        }
+        if let Some(recomposed) = said.recompositions() {
+            answer["recompositions"] = recomposed;
+        }
+        if let Some(unheld) = said.unheld_writes() {
+            answer["unheld_writes"] = unheld;
+        }
+    }
+}
+
+impl ProgramOutput for Pending {
+    fn wrote(&self, stream: Stream, text: &str) {
+        self.program.wrote(stream, text);
+    }
+}
+
+/// `&Pending`, because two threads tell it things: the one answering a call,
+/// and on a joined session the one answering the DAP client
+impl Reporting for &Pending {
+    fn logged(&mut self, record: LogRecord) {
+        self.said.lock().expect(SAYING).logged(record);
+    }
+
+    fn pausing(&mut self, running: Vec<u64>) {
+        self.said.lock().expect(SAYING).pausing(running);
+    }
+
+    fn spawned(&mut self, child: bpd_core::Spawn) {
+        self.said.lock().expect(SAYING).spawned(child);
+    }
+
+    fn blind_to(&mut self, blindspot: bpd_core::Blindspot) {
+        self.said.lock().expect(SAYING).blind_to(blindspot);
+    }
+
+    fn attached(&mut self, session: SessionId) {
+        self.said.lock().expect(SAYING).attached(session);
+    }
+
+    fn missed(&mut self, missed: bpd_core::Missed) {
+        Reporting::missed(&mut *self.said.lock().expect(SAYING), missed);
+    }
+
+    fn recomposed(&mut self, recomposed: bpd_core::Recomposed) {
+        self.said.lock().expect(SAYING).recomposed(recomposed);
+    }
+
+    fn unheld(&mut self, unheld: bpd_core::Unheld) {
+        self.said.lock().expect(SAYING).unheld(unheld);
+    }
 }
 
 /// the debuggee's own stdout and stderr, kept until a tool call carries them
@@ -2647,21 +2872,30 @@ mod tests {
 
     #[test]
     fn a_client_asking_for_a_version_this_server_knows_is_answered_in_it() {
-        let known = initialize(&serde_json::json!({ "protocolVersion": "2024-11-05" }));
+        let known = initialize(
+            &serde_json::json!({ "protocolVersion": "2024-11-05" }),
+            INSTRUCTIONS,
+        );
         assert_eq!(known["protocolVersion"], "2024-11-05");
 
         // and one it has never heard of is answered with what this server
         // speaks, rather than agreed to
-        let unknown = initialize(&serde_json::json!({ "protocolVersion": "1999-01-01" }));
+        let unknown = initialize(
+            &serde_json::json!({ "protocolVersion": "1999-01-01" }),
+            INSTRUCTIONS,
+        );
         assert_eq!(unknown["protocolVersion"], LEGACY_VERSION);
         // and 2026-07-28, which has no handshake, is not agreed to by one
-        let stateless = initialize(&serde_json::json!({ "protocolVersion": "2026-07-28" }));
+        let stateless = initialize(
+            &serde_json::json!({ "protocolVersion": "2026-07-28" }),
+            INSTRUCTIONS,
+        );
         assert_eq!(stateless["protocolVersion"], LEGACY_VERSION);
         // a capability is declared because it is implemented, and for no other
         // reason. an agent that asked for something advertised and got a
         // "method not found" would be reading a manifest that is a lie
         let mut nothing = Nothing;
-        let mut server = Server::new(&mut nothing);
+        let mut server = Server::new(Form::Launching(&mut nothing), None, Arc::default());
         server
             .answer(
                 "initialize",
@@ -2687,7 +2921,7 @@ mod tests {
     #[test]
     fn every_capability_discover_declares_is_answered_in_2026_07_28() {
         let mut nothing = Nothing;
-        let mut server = Server::new(&mut nothing);
+        let mut server = Server::new(Form::Launching(&mut nothing), None, Arc::default());
         let stateless = serde_json::json!({ "_meta": {
             (crate::revision::VERSION_KEY): crate::PROTOCOL_VERSION,
             (crate::revision::CAPABILITIES_KEY): {},
@@ -2801,6 +3035,11 @@ mod tests {
                 .collect()
         }
 
+        fn reachable(&self, _: SessionId) -> Result<(), crate::Failed> {
+            // it has one front end, so nobody else is setting a session up
+            Ok(())
+        }
+
         fn ended(&self, _session: Option<SessionId>) -> Option<Exit> {
             None
         }
@@ -2836,7 +3075,7 @@ mod tests {
         let (first, second) = (session(1), session(2));
         let stack = |stop| Request::Stack { stop, top: None };
         let mut nothing = Nothing;
-        let mut server = Server::new(&mut nothing);
+        let mut server = Server::new(Form::Launching(&mut nothing), None, Arc::default());
         let asked = Arc::new(Mutex::new(Vec::new()));
         server.session = Some(Box::new(Two {
             held: vec![stop(first, 1), stop(second, 2)],

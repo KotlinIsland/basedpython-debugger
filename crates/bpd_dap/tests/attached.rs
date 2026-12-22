@@ -21,7 +21,9 @@ use std::time::Duration;
 use bpd_core::{
     Addressed, Reported, Reporting, Request, Response, Running, SessionId, Stop, StopReason,
 };
-use bpd_dap::{Configuration, Failed, Interrupt, Launcher, ProgramOutput, Session, Started};
+use bpd_dap::{
+    Configuration, Elsewhere, Failed, Interrupt, Launcher, ProgramOutput, Session, Started,
+};
 
 /// the interpreter's identity for the one thread this fake ever holds
 const THREAD: u64 = 4242;
@@ -100,6 +102,15 @@ impl Session for Attached {
         // nothing this fake refuses is refused for the program having ended
         false
     }
+
+    fn elsewhere(&mut self) -> Vec<Elsewhere> {
+        // this fake has one front end, so nothing is done from another
+        Vec::new()
+    }
+
+    /// this fake has one front end, so there is nobody to wait for the client to
+    /// have been told
+    fn announced(&mut self, _: &[Stop]) {}
 
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(Unreached))

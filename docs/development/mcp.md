@@ -29,6 +29,11 @@ any other:
 there are no flags. everything a session needs arrives in the `launch` tool
 call, and a flag here would be a second place to configure the same thing
 
+an agent asked about the program a person is debugging in their editor wants
+that session rather than one of its own. the same server reaches it on the port
+the editor's `bpd dap` listens on — see
+[joined to the session an editor is running](#joined-to-the-session-an-editor-is-running)
+
 `tools`, `resources` and `prompts` are declared, and each of the three is
 declared because it is implemented. what is *load bearing* is only in the tools
 and the errors, because those are the only surfaces an agent is certain to see —
@@ -678,20 +683,132 @@ the same key as `spawned`: `spawned` says a child exists and is running,
 what produces one is `debug_children` — off by default, and see
 [child processes](subprocesses.md)
 
+## joined to the session an editor is running
+
+`bpd dap --listen` serves MCP on the same port as DAP, to the same session. an
+IDE that forwards bpd's tools through its own MCP server gives an agent the
+program the person is looking at, and forwards rather than translates: the
+tools, schemas, answers and skill are this server's
+
+### how a connection is made
+
+a connection opens with a header block — the token
+[the DAP client presents](dap.md#why-a-socket-needs-a-token-and-stdin-does-not),
+and the protocol — and carries no body, so it has no `Content-Length`:
+
+```http
+X-Bpd-Token: 5b1c…
+X-Bpd-Protocol: mcp
+```
+
+lines end in `\r\n`, and a blank one ends the block. after it both ways are what
+`bpd mcp` speaks on its pipes: one JSON-RPC message per line, in either
+[era](#two-eras-of-the-protocol-both-spoken). a `2026-07-28` client needs no
+handshake, so its first line can be the `tools/call`
+
+nothing is remembered on a connection. one per call and one kept open are the
+same to bpd, calls on one connection are answered in order, and calls on several
+are answered at once — which is how one waits for the program while another reads
+it. what the program printed between two calls rides the next answer, whichever
+connection that is on
+
+**hanging up abandons the call.** a client that closes its end, or only its
+writing half, is one that has stopped waiting: a `wait` in flight is answered as
+abandoned, and nothing about the program changes. a thread the call had let go
+stays let go, and the stop it comes to is there for the next `wait`
+
+### what an IDE lists before there is a session
+
+```sh
+bpd mcp describe-joined
+```
+
+one json object on stdout, with no program started and no interpreter looked for:
+
+| key                 | what it is                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------ |
+| `tools`             | what `tools/list` answers on a joined connection, every `$ref` inside its own schema |
+| `withheld`          | `name` and `reason` of each tool a joined connection refuses                         |
+| `skills`            | each skill as `skills/list` lists it, and its `text`                                 |
+| `instructions`      | what an agent is told first                                                          |
+| `supportedVersions` | the revisions a request may name                                                     |
+| `serverInfo`        | which bpd this is                                                                    |
+
+### two front ends that do not disagree
+
+the person and the agent act on one program, and each is shown what the other did
+
+- **a stop is the editor's first.** a control tool returns one once the DAP
+    client has been told of it, so a person sees where the program is before an
+    agent moves it on, and a breakpoint whose policy is `all` has already held
+    the rest
+- **a step or a `continue_` from here is in the editor.** its thread is reported
+    running, with DAP's `continued`, and then stopped. a frame moved or restarted,
+    a world held, and a variable written are each said there too —
+    [what the adapter sends](dap.md#when-the-session-has-another-front-end)
+- **a stop the person makes is `wait`'s.** at once when it is held already and
+    no answer has returned it, whether it was a breakpoint, a step or a pause
+- **a report reaches both.** a logpoint's record, a child started, an event a
+    catchpoint missed and what the program printed are the editor's and the next
+    answer's, whichever of the two read them
+- **a breakpoint that rebinds is the editor's to be told of**, since it holds the
+    set: one that a `replace_code` or a `run_script` from here rebound is said
+    there as well as in that tool's own answer. a control tool's answer carries
+    no `rebound`
+
+the DAP adapter is the only one that waits on the program, and a tool here
+watches what it finds. so when the deadline of one passes and the adapter does
+not look again within two seconds — an expression the person is evaluating holds
+it up — the answer is a failure saying bpd cannot tell, never `timed_out`, which is
+a claim that the program is running
+
+### what is refused here, and why
+
+| tool                                                                                      | why                                                                                                               |
+| ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `launch`, `attach`                                                                        | the program is the editor's, and a joined connection starts none                                                  |
+| `terminate`, `detach`                                                                     | the session ends when the client that opened it ends it, with the grace it gives the program                      |
+| `set_breakpoints`, `set_exception_breakpoints`, `set_catchpoints`, `set_data_breakpoints` | each replaces a whole set, and the editor keeps its own copy: it would go on showing the old one, and put it back |
+| `just_my_code`, `debug_children`, `watch_recompositions`                                  | part of the configuration the editor launched with                                                                |
+
+each is refused as a tool failure carrying that reason, since the model that
+called it read its name somewhere and has to be told what to do instead. an agent
+that wants a breakpoint sets it through the editor, whose set is the one that
+is armed
+
+two states are refused by name as well, once a call has been held two seconds for
+them to pass: a session whose client has not sent `configurationDone`, which is
+held before its first statement with its breakpoints still arriving, and a
+debugged child the editor has not taken up
+
+### why a connection of its own, and not a DAP request
+
+a `bpd/mcp` request on the DAP connection was the other candidate, and would
+have needed no second socket:
+
+- **a control tool blocks until the program stops**, and the loop that answers
+    DAP requests is the loop that reads the program. a request that waited there
+    would hold up the reader of the stop it waits for
+- **several calls at once** is several connections here. there it is one queue,
+    shared with every request the IDE makes
+- **the lifetime is the caller's.** a call is abandoned by closing its
+    connection. on the DAP connection its timeout and cancellation belong to the
+    IDE's DAP client, which knows nothing of MCP
+- **authentication is the same either way**: the token the IDE already holds, on
+    the port it already connects to
+
+over stdio and under `--connect` there is no port, so there is nothing to join
+
 ## what is not built
 
-- **joining a session another front end opened.** the handle is shaped for it —
-    an editor's MCP server letting an agent reach the session its DAP client
-    opened would name that session with exactly this handle, minted by the bpd
-    process that holds it, and route on its instance — but no front end hands
-    one out for a DAP session, and nothing accepts an MCP call for one
 - **2026-07-28's `subscriptions/listen`**, and with it any `listChanged`: every
     list here is fixed for the life of the process, so there is nothing to
     notify of
 - **cancelling a call that is running.** the server answers one request at a
     time, so a `notifications/cancelled` is read after the call it names has
     been answered, and there is nothing left to stop. every control tool's
-    deadline is what bounds a call instead
+    deadline is what bounds a call instead. a joined connection's client can
+    also [hang up](#how-a-connection-is-made)
 - **`resources/templates/list`**, in either era. bpd serves no template, and a
     client asking is answered that the method is not implemented
 - **the `2025-11-25` handshake revision.** an `initialize` naming it is answered

@@ -12,6 +12,7 @@ mod attach;
 mod cache;
 mod dap;
 mod doctor;
+mod joined;
 mod launch;
 mod launcher;
 mod mcp;

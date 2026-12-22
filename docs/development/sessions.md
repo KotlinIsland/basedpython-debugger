@@ -135,6 +135,19 @@ never read as another session's stop with the same number. the stop was named by
 the connection it arrived on, which is what lets a number be checked against the
 session it is of
 
+### one session, two front ends
+
+a session belongs to the engine and not to a connection, so an agent can be on
+the one an editor opened: an MCP connection to the port the editor's `bpd dap`
+listens on reaches the same `Debuggee`, and `sessions` there lists its sessions
+by the same handles. `crates/bpd/src/joined.rs` is where the two meet, and
+[the MCP adapter](mcp.md#joined-to-the-session-an-editor-is-running) says how a
+connection is made, what each front end is told of the other, and what is refused
+
+a handle names the process that minted it, so a client with several `bpd dap`
+processes — an IDE with several programs running — sends each call to the one
+whose `sessions` lists its handle. sent to another, it is refused by name
+
 ## a second session
 
 the listener a debuggee attached on is **kept open** for the life of that
@@ -245,7 +258,7 @@ has gone ends the wait with its own end or a reset
 
 ## what is not built
 
-- **a session cannot be joined by hand.** there is no command that opens a
-    connection to a debuggee's listener; what does it is the agent inside a
-    forked child, and `crates/bpd_engine/tests/sessions.rs` does it directly
-    against the engine
+- **a debuggee cannot be added by hand.** there is no command that has a process
+    of your choosing open a session on another debuggee's listener; what does it
+    is the agent inside a debugged child, and `crates/bpd_engine/tests/sessions.rs`
+    does it directly against the engine

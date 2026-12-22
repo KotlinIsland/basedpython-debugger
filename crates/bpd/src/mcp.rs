@@ -28,13 +28,34 @@ use crate::report_error;
 
 /// `bpd mcp` arguments
 ///
-/// there are none. everything a session needs arrives in the `launch` tool
-/// call, which is where an agent says what to debug — a flag here would be a
-/// second place to configure the same thing, and the two would disagree
+/// none of them configures a session. everything one needs arrives in the
+/// `launch` tool call, which is where an agent says what to debug — a flag here
+/// would be a second place to configure the same thing, and the two would
+/// disagree
 #[derive(Debug, clap::Args)]
-pub(crate) struct Args {}
+pub(crate) struct Args {
+    /// what to do instead of serving
+    #[command(subcommand)]
+    instead: Option<Instead>,
+}
 
-pub(crate) fn run(_args: &Args) -> std::process::ExitCode {
+#[derive(Debug, clap::Subcommand)]
+enum Instead {
+    /// print what an MCP connection joined to a DAP client's session offers, as
+    /// json, and exit
+    ///
+    /// the tools with their schemas, the ones it withholds and why, the
+    /// instructions and the skill, which is what an IDE needs to offer them as
+    /// its own before anything is being debugged. no program is started and no
+    /// interpreter is looked for
+    DescribeJoined,
+}
+
+pub(crate) fn run(args: &Args) -> std::process::ExitCode {
+    if let Some(Instead::DescribeJoined) = args.instead {
+        println!("{:#}", bpd_mcp::describe_joined());
+        return std::process::ExitCode::SUCCESS;
+    }
     let served = bpd_mcp::serve(
         &mut Engine,
         Box::new(std::io::stdin()),
@@ -155,6 +176,11 @@ impl Session for Attached {
 
     fn sessions(&self) -> Vec<Joined> {
         self.0.joined()
+    }
+
+    fn reachable(&self, _: SessionId) -> Result<(), Failed> {
+        // every session of this debuggee is this server's
+        Ok(())
     }
 
     fn ended(&self, session: Option<SessionId>) -> Option<Exit> {

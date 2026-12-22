@@ -33,10 +33,12 @@ use std::thread::JoinHandle;
 use bpd_core::python::Capabilities;
 use bpd_core::{Addressed, Reporting, Request, Response, SessionId, Stop};
 use bpd_dap::{
-    Configuration, Failed, Launcher, Listening, ProgramOutput, Session, Started, Stream, Transport,
+    Configuration, Elsewhere, Failed, Launcher, Listening, ProgramOutput, Session, Started, Stream,
+    Transport,
 };
 use bpd_engine::{Debuggee, Forwarders, Launched, Program};
 
+use crate::joined::{Mcp, Shared};
 use crate::report_error;
 use crate::turns::{Turn, Turns};
 
@@ -203,13 +205,19 @@ fn listen(
 ) -> Result<Option<std::process::ExitStatus>, bpd_dap::listen::Error> {
     let listening = Listening::bind(port)?;
 
-    if let Err(error) = announce(&listening.announcement()) {
+    let engine = Engine::default();
+    let beside = Mcp {
+        debuggee: &engine.debuggee,
+        shared: &engine.shared,
+    };
+
+    if let Err(error) = announce(&listening.announcement(&beside)) {
         // whoever started this is waiting on that line to know where to
         // connect, and a listener nobody can find is a hang with no cause
         panic!("the endpoint could not be written, so nothing can learn it: {error}");
     }
 
-    listening.serve(&Engine::default(), &|said| eprintln!("bpd dap: {said}"))
+    listening.serve(&engine, &|said| eprintln!("bpd dap: {said}"), &beside)
 }
 
 /// the engine, as the adapter's launcher
@@ -221,10 +229,12 @@ fn listen(
 #[derive(Default)]
 struct Engine {
     debuggee: Mutex<Option<Arc<Turns<Debuggee>>>>,
+    /// what an MCP client joined beside the DAP one is told, and tells it
+    shared: Arc<Shared>,
 }
 
 /// what a lock on the engine's own field is only ever held to do
-const HOLDING: &str =
+pub(crate) const HOLDING: &str =
     "nothing panics holding the debuggee: every path through it is one dispatch or one read";
 
 impl Engine {
@@ -252,10 +262,7 @@ impl Engine {
                 let session = only_session_of(&debuggee)?;
                 let held = Arc::new(Turns::new(debuggee));
                 *self.debuggee.lock().expect(HOLDING) = Some(Arc::clone(&held));
-                Started::Stopped(Box::new(Attached {
-                    debuggee: held,
-                    session,
-                }))
+                Started::Stopped(Box::new(self.attached(held, session)))
             }
             // only a launch bpd **spawned** can answer with this: it is the
             // child's exit status, and a program started in the client's own
@@ -263,6 +270,16 @@ impl Engine {
             // as a failure naming the terminal instead
             Launched::ExitedBeforeStopping(status) => Started::ExitedBeforeStopping { status },
         })
+    }
+
+    /// one connection's view of `session`, which is taken up by making it
+    fn attached(&self, debuggee: Arc<Turns<Debuggee>>, session: SessionId) -> Attached {
+        self.shared.taken_up(session);
+        Attached {
+            debuggee,
+            shared: Arc::clone(&self.shared),
+            session,
+        }
     }
 
     /// the debuggee, once something has launched one
@@ -288,6 +305,7 @@ impl Launcher for Engine {
         output: Arc<dyn ProgramOutput>,
     ) -> Result<Started, Failed> {
         let interpreter = self.ready_for(configuration)?;
+        let output = self.shared.output(output);
         let launched = bpd_engine::launch_piped(
             &interpreter,
             &program_of(configuration),
@@ -343,10 +361,7 @@ impl Launcher for Engine {
             // every request naming a session already follows
             bpd_core::only_session(&debuggee.sessions(), Some(named), "taking up a session")?;
         }
-        Ok(Started::Stopped(Box::new(Attached {
-            debuggee: held,
-            session: named,
-        })))
+        Ok(Started::Stopped(Box::new(self.attached(held, named))))
     }
 
     fn attach_to_process(&self, pid: u32) -> Result<Box<dyn Session>, Failed> {
@@ -354,10 +369,7 @@ impl Launcher for Engine {
         let session = only_session_of(&debuggee)?;
         let held = Arc::new(Turns::new(debuggee));
         *self.debuggee.lock().expect(HOLDING) = Some(Arc::clone(&held));
-        Ok(Box::new(Attached {
-            debuggee: held,
-            session,
-        }))
+        Ok(Box::new(self.attached(held, session)))
     }
 }
 
@@ -467,7 +479,14 @@ fn forward(
 /// open there are two, and the only-session rule would refuse rather than pick
 struct Attached {
     debuggee: Arc<Turns<Debuggee>>,
+    shared: Arc<Shared>,
     session: SessionId,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.shared.let_go(self.session);
+    }
 }
 
 impl Attached {
@@ -486,7 +505,9 @@ impl Session for Attached {
             Some(_) => asked,
             None => Addressed::to(self.session, asked.request),
         };
-        Ok(self.debuggee().dispatch(asked, reporting)?)
+        Ok(self
+            .shared
+            .for_the_dap_client(self.session, &mut self.debuggee(), asked, reporting)?)
     }
 
     /// the stops **this connection's** session holds
@@ -506,6 +527,14 @@ impl Session for Attached {
         failed
             .downcast_ref::<bpd_engine::Error>()
             .is_some_and(bpd_engine::Error::program_is_over)
+    }
+
+    fn elsewhere(&mut self) -> Vec<Elsewhere> {
+        self.shared.elsewhere(self.session)
+    }
+
+    fn announced(&mut self, stops: &[Stop]) {
+        self.shared.announced(self.session, stops);
     }
 
     fn interrupt(&self) -> Result<Box<dyn bpd_dap::Interrupt>, Failed> {

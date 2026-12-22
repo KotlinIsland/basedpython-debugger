@@ -1585,6 +1585,11 @@ impl Session for FakeSession {
     /// this fake's program never ends: the whole conversation it drives happens
     /// against one that is there, and a fake that claimed an exit would answer
     /// every refusal with the wrong one of the two reasons
+    fn reachable(&self, _: SessionId) -> Result<(), Failed> {
+        // it has one front end, so nobody else is setting a session up
+        Ok(())
+    }
+
     fn ended(&self, _session: Option<SessionId>) -> Option<Exit> {
         None
     }

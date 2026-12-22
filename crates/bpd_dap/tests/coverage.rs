@@ -34,8 +34,8 @@ use bpd_core::{
     Variables, WorldStopped, ran_as, say,
 };
 use bpd_dap::{
-    Configuration, Failed, Interrupt, Launcher, ProgramOutput, Session, Started, carriage_of,
-    reach_of, reach_of_facet, surface,
+    Configuration, Elsewhere, Failed, Interrupt, Launcher, ProgramOutput, Session, Started,
+    carriage_of, reach_of, reach_of_facet, surface,
 };
 
 /// the interpreter's identity for the one thread this fake ever holds
@@ -2225,6 +2225,15 @@ impl Session for FakeSession {
         // nothing this fake refuses is refused for the program having ended
         false
     }
+
+    fn elsewhere(&mut self) -> Vec<Elsewhere> {
+        // this fake has one front end, so nothing is done from another
+        Vec::new()
+    }
+
+    /// this fake has one front end, so there is nobody to wait for the client to
+    /// have been told
+    fn announced(&mut self, _: &[Stop]) {}
 
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
         Ok(Box::new(FakeInterrupt {

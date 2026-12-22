@@ -117,8 +117,61 @@ pub trait Session: Send {
     /// interpreter finalizing, the connection closed, and the process reaped
     fn program_is_over(&self, failed: &Failed) -> bool;
 
+    /// what another front end has done to a held stop since this was last asked
+    ///
+    /// a session can have two front ends — an editor's, which is this one, and
+    /// an agent's joined to it — and everything the other one *ends* or *makes*
+    /// shows in [`Self::held`]. what does not is a stop that is still held and
+    /// is no longer what the client was told: a frame that moved, a world that
+    /// was stopped. empty for a session with one front end
+    fn elsewhere(&mut self) -> Vec<Elsewhere>;
+
+    /// every stop the client has now been told of, said each time the adapter
+    /// has looked at the program and told the client what it found
+    ///
+    /// the client of a session is the one that hears of a stop first, and has
+    /// had its policy for that stop carried out, before another front end acts
+    /// on it. this is what says so, and that the adapter is looking at all —
+    /// it does not until the client has finished configuring the session
+    fn announced(&mut self, stops: &[Stop]);
+
     /// a handle that reaches the program while this session is waiting on it
     fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed>;
+}
+
+/// something another front end did to a stop that is still held
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// it moved the held frame to another line, or cpython would not
+    Jumped {
+        /// the stop whose frame
+        stop: u64,
+        /// where it is now
+        jumped: bpd_core::Jumped,
+    },
+
+    /// it restarted a frame
+    Restarted {
+        /// the stop whose frame
+        stop: u64,
+        /// how
+        restarted: bpd_core::Restarted,
+    },
+
+    /// it held every thread that could be held
+    WorldStopped {
+        /// the stop that is asking, whose resume releases them
+        stop: u64,
+        /// what was held and what could not be
+        stopped: bpd_core::WorldStopped,
+    },
+
+    /// it ran code or wrote a variable at a stop, so what was read there may
+    /// no longer be what is there
+    Wrote {
+        /// the stop
+        stop: u64,
+    },
 }
 
 /// a handle that reaches a debuggee that is running

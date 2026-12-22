@@ -120,10 +120,19 @@ json on stdout before it accepts anything:
     "host": "127.0.0.1",
     "port": 54321,
     "header": "x-bpd-token",
-    "token": "…"
+    "token": "…",
+    "protocol_header": "x-bpd-protocol",
+    "protocols": ["dap", "mcp"]
   }
 }
 ```
+
+the last two are for a plugin that lets an agent into the session the IDE is
+running: the same port and token serve bpd's MCP tools to a connection that asks
+for `mcp`, and `bpd mcp describe-joined` prints the tools and the skill with no
+session, for the IDE's own MCP server to list — see
+[joined to the session an editor is running](mcp.md#joined-to-the-session-an-editor-is-running).
+the plugin here does not do it
 
 the token is required on the **first message**, and there is no way to ask the
 platform's lsp4j launcher to add a header. so the plugin writes it onto the
@@ -210,8 +219,8 @@ three things were unknown before this was built, and driving it answered two:
     an interface with `@JsonRequest("bpd/replaceCode")` on it would work.
     nothing here declares one, because nothing would call it: reaching either
     from an IDE means an action, and an action is UI this plugin does not
-    contribute. both stay reachable from [the MCP server](mcp.md) against the
-    same session
+    contribute. both are reachable from
+    [an MCP connection joined to the same session](mcp.md#joined-to-the-session-an-editor-is-running)
 
 ## driving it
 

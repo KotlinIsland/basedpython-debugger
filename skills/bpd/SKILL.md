@@ -60,6 +60,24 @@ arrives in the `launch` tool call:
     state write, argument or parent that made it — and **`watch_recompositions`**
     streams the records onto the answers that follow while it is on
 
+## when the program is the IDE's
+
+these tools can also come from an IDE, **joined** to the session a person is
+debugging in it. `launch` is not among them then, and the program is already
+there:
+
+1. **`sessions`** lists what the IDE is debugging, and gives the `session` every
+    other call names
+2. **`wait`** returns the stop the person is looking at, or the next one they or
+    the program make
+3. everything about a stop works as above, and what a step or a `continue_` does
+    is shown in the IDE as it happens. a person is looking at the same program, so
+    say what you are about to do to it
+
+starting and ending the program, and the breakpoints, stay the IDE's: a call to
+`launch`, `terminate` or `set_breakpoints` is refused with the reason. set a
+breakpoint through the IDE's own tools, and the session stops at it
+
 ## the six things that are easy to get wrong
 
 - **a timeout is not a location.** `outcome: "timed_out"` carries no thread, no

@@ -59,6 +59,7 @@ const BPD_MENTIONS: &[&str] = &[
     "step_over",
     "step_in",
     "step_out",
+    "wait",
     "run_script",
     "recompositions",
     "watch_recompositions",

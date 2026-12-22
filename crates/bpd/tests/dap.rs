@@ -5542,6 +5542,17 @@ fn announced(line: &str) -> (SocketAddr, String) {
          and nothing else: {said}"
     );
 
+    // what an IDE reads to learn that an agent can join this port, and how
+    assert_eq!(
+        said["listening"]["protocol_header"], "x-bpd-protocol",
+        "{said}"
+    );
+    assert_eq!(
+        said["listening"]["protocols"],
+        serde_json::json!(["dap", "mcp"]),
+        "{said}"
+    );
+
     let port = said["listening"]["port"]
         .as_u64()
         .unwrap_or_else(|| panic!("the announcement names a port: {said}"));

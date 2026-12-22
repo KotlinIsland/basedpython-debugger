@@ -26,6 +26,16 @@ const CONTENT_LENGTH: &str = "content-length";
 /// `docs/development/dap.md` for why a socket needs one at all
 pub const TOKEN_HEADER: &str = "x-bpd-token";
 
+/// the header a connection names the protocol it speaks in, when that is not DAP
+///
+/// a session can be reached by more than one front end, and they reach it at
+/// one port with one token. a DAP client has never heard of this header and
+/// sends none, so its absence is DAP
+pub const PROTOCOL_HEADER: &str = "x-bpd-protocol";
+
+/// what [`PROTOCOL_HEADER`] says for DAP, for a client that would rather say
+pub const DAP: &str = "dap";
+
 /// the most a header block may occupy before the connection is refused
 ///
 /// a peer that streams header lines and never sends the blank one would
@@ -104,6 +114,29 @@ pub enum Error {
     /// the connection closed before it presented anything
     #[error("the connection closed before it presented a `{TOKEN_HEADER}` header")]
     Silent,
+
+    /// the connection asked for a protocol nothing here speaks
+    #[error(
+        "the connection's `{PROTOCOL_HEADER}` header asks for `{asked}`, and what is \
+         spoken at this port is {spoken:?}"
+    )]
+    UnknownProtocol {
+        /// what it asked for
+        asked: String,
+        /// what there is
+        spoken: Vec<&'static str>,
+    },
+
+    /// a connection that is not DAP's opened with a message length
+    #[error(
+        "the connection asks for `{asked}` and gave a `Content-Length`. its header \
+         block opens the connection and carries no message: the blank line ends \
+         it, and `{asked}`'s own framing starts after it"
+    )]
+    LengthOfNothing {
+        /// the protocol it asked for
+        asked: String,
+    },
 
     /// the connection sent a message carrying no token
     ///
@@ -184,6 +217,8 @@ struct Block {
     length: Option<usize>,
     /// the token the connection presented, when one was given
     token: Option<String>,
+    /// the protocol the connection asked for, when it said
+    protocol: Option<String>,
     /// every header line, for a failure to quote back
     seen: String,
 }
@@ -256,6 +291,8 @@ fn read_header_block<R: BufRead>(input: &mut R, raw: &mut Vec<u8>) -> Result<Opt
             })?);
         } else if name.eq_ignore_ascii_case(TOKEN_HEADER) {
             block.token = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case(PROTOCOL_HEADER) {
+            block.protocol = Some(value.to_string());
         }
     }
 }
@@ -269,21 +306,47 @@ fn read_header_block<R: BufRead>(input: &mut R, raw: &mut Vec<u8>) -> Result<Opt
 /// the comparison is constant time across the token's bytes. the **length** is
 /// compared first and separately, which leaks only how long this build's tokens
 /// are — a compiled-in constant that is already public
-pub fn authenticate<R: BufRead>(input: &mut R, expected: &str) -> Result<Vec<u8>, Error> {
+///
+/// what comes back beside them is the protocol the connection asked for, when
+/// that is not DAP. such a connection's block opens it and carries no message,
+/// so its bytes are not for anybody else to read
+pub fn authenticate<R: BufRead>(input: &mut R, expected: &str) -> Result<Presented, Unadmitted> {
     assert!(
         !expected.is_empty(),
         "a session token is what separates this adapter's client from any other \
          local process, and an empty one separates nothing"
     );
 
+    let unread = |error| Unadmitted {
+        protocol: None,
+        error,
+    };
     let mut raw = Vec::new();
-    let Some(block) = read_header_block(input, &mut raw)? else {
-        return Err(Error::Silent);
-    };
-    let Some(presented) = block.token else {
-        return Err(Error::NoToken);
-    };
+    let block = read_header_block(input, &mut raw)
+        .map_err(unread)?
+        .ok_or_else(|| unread(Error::Silent))?;
+    let protocol = block
+        .protocol
+        .filter(|asked| !asked.eq_ignore_ascii_case(DAP));
+    match check(
+        block.token.as_deref(),
+        expected,
+        protocol.as_deref(),
+        block.length,
+    ) {
+        Ok(()) => Ok(Presented { raw, protocol }),
+        Err(error) => Err(Unadmitted { protocol, error }),
+    }
+}
 
+/// whether a header block opens a connection
+fn check(
+    presented: Option<&str>,
+    expected: &str,
+    protocol: Option<&str>,
+    length: Option<usize>,
+) -> Result<(), Error> {
+    let presented = presented.ok_or(Error::NoToken)?;
     if presented.len() != expected.len() {
         return Err(Error::WrongToken);
     }
@@ -295,7 +358,32 @@ pub fn authenticate<R: BufRead>(input: &mut R, expected: &str) -> Result<Vec<u8>
         return Err(Error::WrongToken);
     }
 
-    Ok(raw)
+    if let Some(asked) = protocol
+        && length.is_some()
+    {
+        return Err(Error::LengthOfNothing {
+            asked: asked.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// a connection that did not get in
+#[derive(Debug)]
+pub struct Unadmitted {
+    /// the protocol it asked for, so that it is told in a framing it reads
+    pub protocol: Option<String>,
+    /// why not
+    pub error: Error,
+}
+
+/// a connection that presented the right token
+#[derive(Debug, PartialEq, Eq)]
+pub struct Presented {
+    /// its header block, exactly as it arrived
+    pub raw: Vec<u8>,
+    /// the protocol it asked for, or `None` for DAP
+    pub protocol: Option<String>,
 }
 
 /// the reading end of a DAP connection
@@ -681,16 +769,17 @@ mod tests {
     /// something the same length as the real thing
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    fn presenting(header: &str) -> Result<Vec<u8>, Error> {
+    fn presenting(header: &str) -> Result<Presented, Error> {
         let body = r#"{"seq":1,"type":"request","command":"initialize"}"#;
         let framed = format!("Content-Length: {}\r\n{header}\r\n{body}", body.len());
-        authenticate(&mut BufReader::new(framed.as_bytes()), TOKEN)
+        authenticate(&mut BufReader::new(framed.as_bytes()), TOKEN).map_err(|not| not.error)
     }
 
     #[test]
     fn an_authenticated_connection_keeps_the_message_it_was_authenticated_by() {
         let raw = presenting(&format!("X-Bpd-Token: {TOKEN}\r\n"))
-            .expect("the connection presented this session's token");
+            .expect("the connection presented this session's token")
+            .raw;
 
         // the point of handing the bytes back: the framing reads the first
         // message whole, so authenticating costs the client nothing
@@ -735,9 +824,42 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_names_the_protocol_it_speaks_and_only_dap_is_the_default() {
+        let opening = |headers: &str| {
+            authenticate(
+                &mut BufReader::new(format!("{headers}\r\n").as_bytes()),
+                TOKEN,
+            )
+        };
+        let token = format!("X-Bpd-Token: {TOKEN}\r\n");
+
+        let mcp = opening(&format!("{token}X-Bpd-Protocol: mcp\r\n")).expect("the token is right");
+        assert_eq!(mcp.protocol.as_deref(), Some("mcp"));
+        for dap in [token.clone(), format!("{token}x-bpd-protocol: DAP\r\n")] {
+            assert_eq!(opening(&dap).expect("the token is right").protocol, None);
+        }
+
+        // the token is asked of it exactly as it is of a DAP client, and it is
+        // told so as what it said it was
+        let refused = opening("X-Bpd-Protocol: mcp\r\n").expect_err("no token was presented");
+        assert!(matches!(refused.error, Error::NoToken), "got {refused:?}");
+        assert_eq!(refused.protocol.as_deref(), Some("mcp"));
+
+        let refused = opening(&format!(
+            "{token}X-Bpd-Protocol: mcp\r\nContent-Length: 2\r\n"
+        ))
+        .expect_err("the block carries no message, so it has no length");
+        assert!(
+            matches!(refused.error, Error::LengthOfNothing { .. }),
+            "got {refused:?}"
+        );
+    }
+
+    #[test]
     fn a_connection_that_says_nothing_at_all_is_named_as_that() {
         let silent = authenticate(&mut BufReader::new("".as_bytes()), TOKEN)
-            .expect_err("a peer that connects and hangs up presented nothing");
+            .expect_err("a peer that connects and hangs up presented nothing")
+            .error;
         assert!(matches!(silent, Error::Silent), "got {silent:?}");
     }
 

@@ -376,6 +376,116 @@ fn hits() -> serde_json::Value {
     })
 }
 
+/// a tool the joined form does not offer, and why
+///
+/// a connection **joined** to a session a DAP client opened — an IDE's — is a
+/// second front end on one session, and the first one keeps copies of things.
+/// what is withheld is what would change something the DAP client keeps and
+/// shows without asking again: the session's lifetime, and a configuration it
+/// owns the whole of. each is refused by name, with this, rather than offered
+/// and quietly made to disagree with the IDE
+#[derive(Debug, Clone, Copy)]
+pub struct Withheld {
+    /// the tool
+    pub name: &'static str,
+    /// why a joined connection does not offer it, and what to do instead
+    pub reason: &'static str,
+}
+
+/// what starting a session from a joined connection would be
+const STARTS: &str = "a joined connection reaches the sessions the DAP client \
+    that opened this `bpd dap` already holds, and starts none of its own: the \
+    program is the IDE's. `sessions` lists what it holds";
+
+/// what ending one from there would be
+const ENDS: &str = "the session's lifetime is the DAP client's that opened it. \
+    the IDE's stop ends a program with the adapter's grace — the program asked \
+    to end, and every thread it holds let go so that its handler can run — and \
+    an end from here would skip that and leave the IDE showing a session that is \
+    gone. ask the person to stop it, or use the IDE's own control";
+
+/// what replacing a set the IDE owns would be
+const OWNED_SET: &str = "the DAP client that opened this session owns the whole \
+    set and keeps its own copy — the gutter, and the table the adapter rebuilds \
+    every set it arms from — so a set replaced from here is one the IDE goes on \
+    showing as it was, and replaces again at its next edit. set them through the \
+    IDE, whose breakpoints this session already stops at";
+
+/// what changing the IDE's launch configuration would be
+const LAUNCHED_WITH: &str = "it is part of the configuration the DAP client \
+    launched the program with, and the IDE goes on acting on what it set: \
+    changed from here, the person's session would behave otherwise than their \
+    own settings say, with nothing on screen to say why";
+
+/// every tool a joined connection does not offer
+pub const WITHHELD: &[Withheld] = &[
+    Withheld {
+        name: "launch",
+        reason: STARTS,
+    },
+    Withheld {
+        name: "attach",
+        reason: STARTS,
+    },
+    Withheld {
+        name: "detach",
+        reason: ENDS,
+    },
+    Withheld {
+        name: "terminate",
+        reason: ENDS,
+    },
+    Withheld {
+        name: "set_breakpoints",
+        reason: OWNED_SET,
+    },
+    Withheld {
+        name: "set_exception_breakpoints",
+        reason: OWNED_SET,
+    },
+    Withheld {
+        name: "set_catchpoints",
+        reason: OWNED_SET,
+    },
+    Withheld {
+        name: "set_data_breakpoints",
+        reason: OWNED_SET,
+    },
+    Withheld {
+        name: "debug_children",
+        reason: "whether a child is debugged was settled by the DAP client's own \
+            launch, against whether it can take one up with `startDebugging`. \
+            turned on from here, a child would arrive held with nothing that \
+            can show it to the person",
+    },
+    Withheld {
+        name: "just_my_code",
+        reason: LAUNCHED_WITH,
+    },
+    Withheld {
+        name: "watch_recompositions",
+        reason: "the DAP client chose whether the ui's trace records are streamed \
+            to it, and is sent them as events or as console lines by that \
+            choice. `recompositions` reads the ring and changes nothing",
+    },
+];
+
+/// the tools a joined connection offers: every tool, less [`WITHHELD`]
+///
+/// the same tools, schemas and answers as the stdio server's, so that an IDE
+/// forwarding them is forwarding bpd's own vocabulary rather than a second one
+pub fn joined_tools() -> Vec<Tool> {
+    tools()
+        .into_iter()
+        .filter(|tool| !WITHHELD.iter().any(|withheld| withheld.name == tool.name))
+        .collect()
+}
+
+/// why a joined connection does not offer `name`, if it does not
+pub fn withheld(name: &str) -> Option<&'static Withheld> {
+    WITHHELD.iter().find(|withheld| withheld.name == name)
+}
+
 /// every tool this server offers, in the order an agent meets them
 #[expect(
     clippy::too_many_lines,
