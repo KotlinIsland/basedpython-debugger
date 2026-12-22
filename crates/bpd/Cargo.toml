@@ -19,7 +19,9 @@ bpd_mcp = { workspace = true }
 bpd_engine = { workspace = true }
 
 clap = { workspace = true }
-# `bpd doctor --json`
+# what `BPD_AS_LAUNCHER` holds — see `src/launcher.rs`
+serde = { workspace = true }
+# `bpd doctor --json`, and what a launcher reads and records
 serde_json = { workspace = true }
 
 # passing on the signals that ask bpd to end, and telling whether a terminal

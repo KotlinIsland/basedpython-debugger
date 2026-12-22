@@ -226,12 +226,15 @@ impl Capabilities {
 
     /// ask an interpreter what it is
     pub fn probe(interpreter: &Path) -> Result<Self> {
-        let output = Command::new(interpreter)
-            .args(["-I", "-c", PROBE])
-            // what the launch is about to withhold from the program, withheld
-            // here too: this is the same interpreter, the launch's to choose,
-            // and it may be a wrapper or run a `.pth` of its own
-            .env_remove(crate::DAP_TOKEN_VARIABLE)
+        let mut command = Command::new(interpreter);
+        command.args(["-I", "-c", PROBE]);
+        // what the launch is about to withhold from the program, withheld here
+        // too: this is the same interpreter, the launch's to choose, and it may
+        // be a wrapper or run a `.pth` of its own
+        for withheld in crate::WITHHELD {
+            command.env_remove(withheld);
+        }
+        let output = command
             .output()
             .map_err(|source| Error::InterpreterLaunch {
                 path: interpreter.to_path_buf(),

@@ -74,9 +74,9 @@ was blocking that is done. the decision is now the language plugin's rather than
 something it is waiting on
 
 what a switch needs from this side is the launcher `by run --launcher` starts
-the program through, which is four lines and is written out on the source
-mapping page. `bpd` has no subcommand that writes it yet, and that is sugar over
-a thing that already works. the plugin's `launch` names `_by_runner.py` as
+the program through. on unix that can be a script, written out on the source
+mapping page, and on every platform it can be `bpd` itself, which is the only one
+windows can start: see [as a launcher](dap.md#as-a-launcher). the plugin's `launch` names `_by_runner.py` as
 `program`, so it also says `"launcher": true`: without it the runner's frames
 are the program's outermost, and every stack ends in them
 

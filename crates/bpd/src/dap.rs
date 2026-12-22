@@ -92,24 +92,11 @@ pub(crate) fn run(args: &Args) -> std::process::ExitCode {
     if let Some(address) = &args.connect {
         return connect(address);
     }
-    let served = match args.listen {
-        // **the program's exit is this process's.** an adapter that listens was
-        // not spawned by the client it serves, and the one thing that starts it
-        // that way today starts it *as the program*: `by run --launcher` runs
-        // `LAUNCHER <python> <runner> <module>`, the launcher execs this, and
-        // `by run` — and the IDE behind it — waits on this process for the
-        // program's exit. measured before this: a program that exited 3 was a
-        // run that exited 0
-        //
-        // a session whose program bpd did not see exit has nothing to pass on,
-        // and the adapter's own success is what is left to report
-        Some(port) => listen(port)
-            .map(|exit| {
-                exit.map_or(std::process::ExitCode::SUCCESS, |status| {
-                    std::process::ExitCode::from(crate::launch::exit_code(status))
-                })
-            })
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>),
+    match args.listen {
+        Some(port) => listened(listen(port, |endpoint| {
+            println!("{endpoint}");
+            std::io::stdout().flush()
+        })),
         // nothing else can connect to a pair of pipes somebody spawned, and
         // that is what makes `debugChildren` refusable on this transport rather
         // than half deliverable: a second session would be a second `bpd dap`
@@ -119,26 +106,57 @@ pub(crate) fn run(args: &Args) -> std::process::ExitCode {
         // pipes to talk to, the program's exit reached it in `exited`, and an
         // adapter exiting non-zero is what an editor reports as the adapter
         // having failed
-        None => bpd_dap::serve(
+        None => match bpd_dap::serve(
             &Engine::default(),
             Box::new(std::io::stdin()),
             Box::new(std::io::stdout()),
             &Transport::Stdio,
-        )
-        .map(|_| std::process::ExitCode::SUCCESS)
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>),
-    };
-
-    match served {
-        Ok(code) => code,
-        Err(error) => {
-            // stdout is the protocol, or the one line that said where it is, and
-            // the client is already gone either way. this goes to stderr —
-            // which is where an editor keeps its adapter log
-            report_error(error.as_ref());
-            std::process::ExitCode::FAILURE
-        }
+        ) {
+            Ok(_) => std::process::ExitCode::SUCCESS,
+            Err(error) => failed_to_serve(&error),
+        },
     }
+}
+
+/// serve as `--listen` does, with the line saying where appended to `record`
+///
+/// for a launcher, whose stdout is the program's as far as whoever started it
+/// knows: the endpoint would be a line of the program's output there
+pub(crate) fn listen_recording(port: u16, mut record: std::fs::File) -> std::process::ExitCode {
+    listened(listen(port, |endpoint| {
+        writeln!(record, "{endpoint}")?;
+        record.flush()
+    }))
+}
+
+/// how this process exits after listening
+///
+/// **the program's exit is this process's.** an adapter that listens was not
+/// spawned by the client it serves, and the one thing that starts it that way
+/// today starts it *as the program*: `by run --launcher` runs `LAUNCHER
+/// <python> <runner> <module>`, the launcher is this or execs it, and `by run`
+/// — and the IDE behind it — waits on this process for the program's exit.
+/// measured before this: a program that exited 3 was a run that exited 0
+///
+/// a session whose program bpd did not see exit has nothing to pass on, and the
+/// adapter's own success is what is left to report
+fn listened(
+    served: Result<Option<std::process::ExitStatus>, bpd_dap::listen::Error>,
+) -> std::process::ExitCode {
+    match served {
+        Ok(exit) => exit.map_or(std::process::ExitCode::SUCCESS, |status| {
+            std::process::ExitCode::from(crate::launch::exit_code(status))
+        }),
+        Err(error) => failed_to_serve(&error),
+    }
+}
+
+/// stdout is the protocol, or the one line that said where it is, and the client
+/// is already gone either way. this goes to stderr — which is where an editor
+/// keeps its adapter log
+fn failed_to_serve(error: &dyn std::error::Error) -> std::process::ExitCode {
+    report_error(error);
+    std::process::ExitCode::FAILURE
 }
 
 /// dial the client at `address` and serve it, exiting as `--listen` does
@@ -176,17 +194,19 @@ fn connect(address: &str) -> std::process::ExitCode {
 
 /// bind, say where, and serve the one client that presents the token
 ///
-/// the announcement is printed and **flushed** before anything is accepted, so
-/// a script that reads a line and then connects cannot lose the race it would
-/// have had to run if it had to guess a port
-fn listen(port: u16) -> Result<Option<std::process::ExitStatus>, bpd_dap::listen::Error> {
+/// `announce` writes the endpoint and **flushes** it before anything is
+/// accepted, so a script that reads a line and then connects cannot lose the
+/// race it would have had to run if it had to guess a port
+fn listen(
+    port: u16,
+    announce: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<Option<std::process::ExitStatus>, bpd_dap::listen::Error> {
     let listening = Listening::bind(port)?;
 
-    println!("{}", listening.announcement());
-    if let Err(error) = std::io::stdout().flush() {
+    if let Err(error) = announce(&listening.announcement()) {
         // whoever started this is waiting on that line to know where to
         // connect, and a listener nobody can find is a hang with no cause
-        panic!("the endpoint could not be written to stdout, so nothing can learn it: {error}");
+        panic!("the endpoint could not be written, so nothing can learn it: {error}");
     }
 
     listening.serve(&Engine::default(), &|said| eprintln!("bpd dap: {said}"))

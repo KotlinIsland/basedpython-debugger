@@ -13,6 +13,7 @@ mod cache;
 mod dap;
 mod doctor;
 mod launch;
+mod launcher;
 mod mcp;
 mod signals;
 mod turns;
@@ -66,6 +67,13 @@ fn report_error(error: &dyn std::error::Error) {
 }
 
 fn main() -> ExitCode {
+    // before the command line is parsed: a launcher's is an interpreter and a
+    // program, and none of bpd's own commands are in it
+    if let Some(setup) = launcher::asked() {
+        let handed: Vec<_> = std::env::args_os().skip(1).collect();
+        return launcher::run(&setup, &handed);
+    }
+
     let command = Cli::parse().command;
     // the commands that start a program: `launch`, `dap`, which `by run` starts
     // as its program, and `mcp`. nothing else names what they started, so what

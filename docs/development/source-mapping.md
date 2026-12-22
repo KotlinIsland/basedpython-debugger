@@ -279,8 +279,10 @@ project has no environment of its own, `--python` switches that discovery off
 so the wrapper has to name an interpreter itself, and either way the wrapper is
 also sent the version probe
 
-`bpd` does not yet have a subcommand that writes that launcher for you, and the
-roadmap's M6 entry says so
+that script is for unix. windows starts a launcher with `CreateProcess`, which
+runs an executable and never a script, and a DAP client there names `bpd` itself —
+see [as a launcher](dap.md#as-a-launcher). `bpd launch` has no such way in, so in
+front of `by run` on windows it is a DAP client or nothing
 
 ## what is mapped
 

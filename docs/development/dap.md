@@ -31,6 +31,9 @@ from, and nothing past that point knows which one it was
 - **a socket the client listens on**, with `--connect HOST:PORT`, for a client
     that cannot reach a port bpd binds — see [connecting out](#connecting-out)
 
+and `--listen` has a second way in, for whatever starts bpd with a command line
+that is not bpd's — see [as a launcher](#as-a-launcher)
+
 a transport is not a capability of `bpd_core`, so this adds nothing to the parity
 table and nothing to MCP. `bpd_core::Request` is unchanged, `surface()` is
 unchanged, and `reach_of` answers the same for every capability whichever socket
@@ -213,6 +216,65 @@ flag goes: the plugin's wrapper execs `bpd dap --connect "$ADDRESS"` in place
 of `bpd dap --listen "$PORT"`, with the address and `BPD_DAP_TOKEN` in the run's
 environment. `by run` hands its environment to the launcher unchanged, so it
 needs nothing new
+
+### as a launcher
+
+`by run --launcher PATH` starts `PATH <python> <runner> <module> <args>`. it takes
+a path and has nowhere to put an argument of the launcher's own, so the thing at
+that path has to know by other means that it is to be `bpd dap --listen`
+
+on unix it can be a shell script that says so. **on windows it cannot**: a
+process is started there with `CreateProcess`, which runs an executable and never
+a script. a batch file is started through `cmd.exe`, which reads `%` and `^` in
+the program's own arguments as its syntax. so bpd is the launcher itself, on every
+platform, when `BPD_AS_LAUNCHER` says what it is to do:
+
+```text
+BPD_AS_LAUNCHER={"record": "C:\\session\\record", "port": 0}
+by run --launcher C:\tools\bpd.exe demo
+```
+
+rust-analyzer stands in cargo's `RUSTC_WRAPPER` the same way and for the same
+reason: that takes a path and nothing else too
+
+| key      | what it is                                                      |
+| -------- | --------------------------------------------------------------- |
+| `record` | the file bpd writes, emptied first                              |
+| `port`   | the port to listen on, as `--listen` takes it                   |
+| `bpd`    | the bpd that serves the session, when the client has chosen one |
+
+a key that is none of these is refused, and so is a launcher handed no
+interpreter: both exit **2** and say so on stderr. a variable that is empty is
+one that is not set
+
+two lines of json go to `record`, in this order: what bpd was handed, and then
+the line `--listen` prints
+
+```text
+{"handed":{"args":["C:\\…\\_by_runner.py","demo"],"cwd":"C:\\project","python":"C:\\…\\python.exe"}}
+{"listening":{"header":"x-bpd-token","host":"127.0.0.1","port":51241,"token":"5b1c…"}}
+```
+
+- **it goes to a file because stdout is not the client's.** whoever started the
+    launcher is waiting on it as the program, and a line there would be a line of
+    the program's output. the file holds the token, so it belongs in a directory
+    only its user can read
+- **nothing is launched from the command line.** the client's `launch` says what
+    to run, as on every transport, and this client can only learn it from the
+    first line: which interpreter and which runner were decided inside `by run`.
+    so the client sends back `python`, and the first of `args` as its `program`.
+    a value that is not unicode is refused, as json carries it neither way
+- **the bpd beside the interpreter serves**, when there is one and `bpd` names
+    none: it is the version the program's project installed. it is started as
+    `bpd dap --listen`, so it may be one from before this existed. a unix process
+    is replaced by it, and a windows one, which cannot be, waits for it and exits
+    as it did
+- **the program does not inherit it**, and neither does the probe of its
+    interpreter. one that did could not run a `bpd` of its own
+
+everything else is `--listen`: the token, the sessions beside the first, and an
+exit that is the program's. it adds nothing to the parity table for the reason no
+transport does
 
 ## setting it up in an editor
 

@@ -4872,6 +4872,184 @@ fn a_token_that_is_not_unicode_is_not_reported_as_not_being_set() {
     assert!(!said.contains("is not set"), "{said}");
 }
 
+/// says what it was started with, and exits 3
+const STARTED_WITH: &str = r#"import json
+import os
+import sys
+
+print(json.dumps({
+    "args": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "launcher": os.environ.get("BPD_AS_LAUNCHER"),
+}), flush=True)
+sys.exit(3)
+"#;
+
+#[test]
+fn a_launcher_records_what_it_was_handed_and_serves_a_session_of_it() {
+    // what a batch file in a launcher's place would have changed on windows,
+    // where this is the only kind of launcher there is, and the two a shell
+    // script's one-line-each record could not carry
+    let args = [
+        "two words",
+        "100%PATH%",
+        "a^b&c|d",
+        "\"quoted\"",
+        "back\\",
+        "",
+        "new\nline",
+    ];
+    let fixture = Fixture::new("launched", STARTED_WITH);
+    let program = fixture.path().display().to_string();
+    let record = fixture.directory().join("record");
+    let python = interpreter();
+    let mut handed = vec![python.as_str(), &program];
+    handed.extend(args);
+
+    let (listener, line) = Listener::launching(
+        &handed,
+        fixture.directory(),
+        &serde_json::json!({ "record": record, "port": 0 }),
+    );
+    let line: serde_json::Value = serde_json::from_str(&line).expect("what was handed is json");
+    let told = &line["handed"];
+    assert_eq!(told["python"], python);
+    assert_eq!(told["args"][0], program);
+    let directory = std::fs::canonicalize(fixture.directory()).expect("the fixture is there");
+    let canonical = |path: &serde_json::Value| {
+        std::fs::canonicalize(path.as_str().expect("a directory is text")).expect("it is there")
+    };
+    assert_eq!(canonical(&told["cwd"]), directory);
+
+    // launched out of the record and nothing else, which is all a client has
+    let mut client = listener.client();
+    client.request("initialize", &serde_json::json!({}));
+    let rest = told["args"].as_array().expect("arguments are a list");
+    client.request(
+        "launch",
+        &serde_json::json!({
+            "python": told["python"],
+            "program": rest[0],
+            "args": rest[1..],
+        }),
+    );
+    client.event("initialized");
+    client.request("configurationDone", &serde_json::json!({}));
+    client.event("exited");
+    client.event("terminated");
+
+    let printed: String = client
+        .seen
+        .iter()
+        .filter(|message| message["event"] == "output" && message["body"]["category"] == "stdout")
+        .filter_map(|message| message["body"]["output"].as_str())
+        .collect();
+    let printed: serde_json::Value =
+        serde_json::from_str(&printed).unwrap_or_else(|error| panic!("{error}: {printed}"));
+    assert_eq!(printed["args"], serde_json::json!(args));
+    assert_eq!(canonical(&printed["cwd"]), directory);
+    assert_eq!(
+        printed["launcher"],
+        serde_json::Value::Null,
+        "a `bpd` the program started would have been a launcher too"
+    );
+
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish_after_the_program_exited(3);
+}
+
+#[test]
+fn a_launcher_hands_the_session_to_the_bpd_it_was_told_to_and_exits_as_it_does() {
+    // the interpreter stands in for the other bpd: started as `dap --listen 0`
+    // it runs the file called `dap` in the working directory, on every platform
+    let fixture = Fixture::new("handed_over", "");
+    std::fs::write(
+        fixture.directory().join("dap"),
+        "import json, os, sys\n\
+         print(json.dumps([sys.argv[1:], os.environ.get('BPD_AS_LAUNCHER')]))\n\
+         sys.exit(5)\n",
+    )
+    .expect("the fixture's directory is there");
+    let record = fixture.directory().join("record");
+    std::fs::write(&record, "from a run before this one\n").expect("the directory is there");
+    let python = interpreter();
+    let ran = Command::new(BPD)
+        .args([python.as_str(), "program.py"])
+        .current_dir(fixture.directory())
+        .env(
+            "BPD_AS_LAUNCHER",
+            serde_json::json!({ "record": record, "port": 0, "bpd": python }).to_string(),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary runs");
+    assert_eq!(ran.status.code(), Some(5), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "stdout is the program's: {ran:?}");
+
+    let written = std::fs::read_to_string(&record).expect("it was recorded");
+    let lines: Vec<serde_json::Value> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    assert_eq!(lines.len(), 2, "{written}");
+    assert_eq!(
+        lines[0]["handed"]["args"],
+        serde_json::json!(["program.py"])
+    );
+    assert_eq!(lines[1], serde_json::json!([["--listen", "0"], null]));
+}
+
+#[test]
+fn a_launcher_that_cannot_serve_says_why_and_starts_nothing() {
+    let fixture = Fixture::new("refused", "");
+    let record = fixture.directory().join("record");
+    let nowhere = fixture.directory().join("missing").join("record");
+    let usable = serde_json::json!({ "record": record, "port": 0 }).to_string();
+    let program: &[&str] = &["python", "program.py"];
+    for (setup, handed, code, why) in [
+        ("{".to_string(), program, 2, "not usable"),
+        (
+            serde_json::json!({ "record": record, "prot": 0 }).to_string(),
+            program,
+            2,
+            "unknown field `prot`",
+        ),
+        (usable, &[], 2, "by run --launcher"),
+        (
+            serde_json::json!({ "record": nowhere, "port": 0 }).to_string(),
+            program,
+            1,
+            "could not be written",
+        ),
+        (
+            serde_json::json!({ "record": record, "port": 0, "bpd": nowhere }).to_string(),
+            program,
+            1,
+            "could not be started",
+        ),
+    ] {
+        let ran = Command::new(BPD)
+            .args(handed)
+            .env("BPD_AS_LAUNCHER", &setup)
+            .stdin(Stdio::null())
+            .output()
+            .expect("the binary runs");
+        let said = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(code), "{setup}: {said}");
+        assert!(said.contains(why), "{setup}: {said}");
+    }
+}
+
+#[test]
+fn an_empty_launcher_variable_leaves_bpds_own_commands() {
+    let ran = Command::new(BPD)
+        .arg("--version")
+        .env("BPD_AS_LAUNCHER", "")
+        .output()
+        .expect("the binary runs");
+    assert!(ran.status.success(), "{ran:?}");
+}
+
 #[test]
 fn an_adapter_with_nothing_listening_where_it_was_sent_says_so_and_exits_69() {
     let free = std::net::TcpListener::bind("127.0.0.1:0")
@@ -5271,6 +5449,29 @@ struct Listener {
     _stdout: BufReader<ChildStdout>,
 }
 
+/// where an adapter says it bound, and the token it says to present
+fn announced(line: &str) -> (SocketAddr, String) {
+    let said: serde_json::Value = serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("the announcement is one line of json: {error}\n{line}"));
+    assert_eq!(
+        said["listening"]["host"], "127.0.0.1",
+        "a DAP message runs the debuggee's own code, so this binds loopback \
+         and nothing else: {said}"
+    );
+
+    let port = said["listening"]["port"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the announcement names a port: {said}"));
+    let port = u16::try_from(port).expect("a port is sixteen bits");
+    assert_ne!(port, 0, "nothing can connect to the port that means any");
+
+    let token = said["listening"]["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the announcement names the token to present: {said}"))
+        .to_string();
+    (SocketAddr::from((Ipv4Addr::LOCALHOST, port)), token)
+}
+
 impl Listener {
     /// spawn a listening adapter and read the line it prints when it binds
     ///
@@ -5313,34 +5514,69 @@ impl Listener {
             "`bpd dap --listen 0` ended without saying where it had bound"
         );
 
-        let said: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|error| {
-            panic!("the announcement is one line of json: {error}\n{line}")
-        });
-        assert_eq!(
-            said["listening"]["host"], "127.0.0.1",
-            "a DAP message runs the debuggee's own code, so this binds loopback \
-             and nothing else: {said}"
-        );
-
-        let port = said["listening"]["port"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("the announcement names a port: {said}"));
-        let port = u16::try_from(port).expect("a port is sixteen bits");
-        assert_ne!(port, 0, "nothing can connect to the port that means any");
-
-        let token = said["listening"]["token"]
-            .as_str()
-            .unwrap_or_else(|| panic!("the announcement names the token to present: {said}"))
-            .to_string();
-
+        let (endpoint, token) = announced(&line);
         Self {
             process,
             finished,
             said: stderr,
-            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            endpoint,
             token,
             _stdout: stdout,
         }
+    }
+
+    /// start bpd as a launcher, the way `by run --launcher` starts one, and
+    /// read what it records
+    ///
+    /// answers with the line saying what it was handed. nothing here is an
+    /// argument of bpd's: `handed` is the whole of its command line, which is
+    /// all that something taking only a launcher's path can give it
+    fn launching(handed: &[&str], directory: &Path, setup: &serde_json::Value) -> (Self, String) {
+        let record = setup["record"]
+            .as_str()
+            .expect("a launcher is told where to record");
+        let mut launcher = Command::new(BPD)
+            .args(handed)
+            .current_dir(directory)
+            .env("BPD_AS_LAUNCHER", setup.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary was built by the same cargo invocation as this test");
+        let stdout = BufReader::new(launcher.stdout.take().expect("stdout was asked for"));
+        let said = captured(launcher.stderr.take().expect("stderr was asked for"));
+        let process = Arc::new(Mutex::new(launcher));
+        let finished = Arc::new(AtomicBool::new(false));
+        watch(&process, &finished);
+
+        let deadline = Instant::now() + PATIENCE;
+        let written = loop {
+            let written = std::fs::read_to_string(record).unwrap_or_default();
+            // both lines and the end of the second: a line without one is a
+            // line still being written
+            if written.matches('\n').count() == 2 {
+                break written;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the launcher recorded `{written}`, and said:\n{}",
+                said.lock()
+                    .expect("nothing panics holding what the launcher said")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (handed, endpoint) = written.split_once('\n').expect("there are two lines");
+        let (endpoint, token) = announced(endpoint);
+        let listener = Self {
+            process,
+            finished,
+            said,
+            endpoint,
+            token,
+            _stdout: stdout,
+        };
+        (listener, handed.to_string())
     }
 
     /// become this adapter's client, presenting the token it asked for

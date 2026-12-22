@@ -109,3 +109,15 @@ pub use watch::{
 /// and two copies of a variable's name is one copy too many. it is in the
 /// environment rather than on a command line so that `ps` does not show it
 pub const DAP_TOKEN_VARIABLE: &str = "BPD_DAP_TOKEN";
+
+/// the environment variable that starts bpd as a launcher, holding what the
+/// launcher is to do
+///
+/// a program that inherited it could not run a `bpd` of its own, which is why
+/// it is one of [`WITHHELD`]
+pub const LAUNCHER_VARIABLE: &str = "BPD_AS_LAUNCHER";
+
+/// the variables bpd reads for itself, which no interpreter it starts sees
+///
+/// the program, and the interpreter asked what it is before there is one
+pub const WITHHELD: [&str; 2] = [DAP_TOKEN_VARIABLE, LAUNCHER_VARIABLE];
