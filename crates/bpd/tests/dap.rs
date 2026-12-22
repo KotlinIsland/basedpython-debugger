@@ -982,15 +982,19 @@ fn a_program_that_is_over_is_answered_as_having_no_threads(transport: Transport)
     // asked at two of the places an ending can have got to, each held still:
     // the interpreter finalizing, where a module's teardown is what is running
     // and no thread can attach again, and the process gone
+    //
+    // it spins rather than sleeping: a `time.sleep` on windows' main thread waits
+    // on the interrupt's event as well, which cpython closes before it tears the
+    // modules down, so there it raises and the program ends without being told to
     let fixture = Fixture::new(
         "ending",
-        "import os\nimport time\n\n\
+        "import os\n\n\
          STOP = os.path.join(os.path.dirname(__file__), 'stop')\n\n\n\
          class Last:\n    \
-             def __del__(self, write=os.write, exists=os.path.exists, sleep=time.sleep, stop=STOP):\n        \
+             def __del__(self, write=os.write, exists=os.path.exists, stop=STOP):\n        \
                  write(1, b'finalizing\\n')\n        \
                  while not exists(stop):\n            \
-                     sleep(0.01)\n\n\n\
+                     pass\n\n\n\
          last = Last()\n",
     );
     let mut client = Client::start(transport);
@@ -1011,7 +1015,8 @@ fn a_program_that_is_over_is_answered_as_having_no_threads(transport: Transport)
     assert_eq!(finalizing["body"], serde_json::json!({ "threads": [] }));
     assert!(
         !client.seen_event("exited"),
-        "the program was still finalizing when it was asked"
+        "the program was still finalizing when it was asked: {:#?}",
+        client.seen
     );
 
     std::fs::write(fixture.directory().join("stop"), "x").expect("the fixture directory is there");

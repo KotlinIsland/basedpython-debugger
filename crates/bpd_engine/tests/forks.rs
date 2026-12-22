@@ -1428,7 +1428,8 @@ fn a_fork_that_lands_while_a_running_program_is_being_answered_waits_for_the_ans
 ///
 /// it makes no fork of its own: the one there is comes out of something bpd
 /// evaluates. a child that is left waiting for the engine never writes its file,
-/// and its watchdog ends it
+/// and its watchdog ends it. the file is moved into place, so one that is there
+/// has what the child wrote in it
 const RUN_BY_EACH: &str = r#"import os
 import pathlib
 import signal
@@ -1439,7 +1440,8 @@ first = os.getpid()
 held = 1
 if os.getpid() != first:
     signal.alarm(120)
-    (HERE / "child").write_text(str(os.getppid() == first))
+    (HERE / "writing").write_text(str(os.getppid() == first))
+    (HERE / "writing").replace(HERE / "child")
     os._exit(0)
 until = time.monotonic() + 20
 while not (HERE / "child").exists() and time.monotonic() < until:
