@@ -262,6 +262,188 @@ impl Launcher for LaunchesLosing {
     }
 }
 
+/// a program held at a stop, whose end is always seen by the look under way
+///
+/// a `disconnect` is answered on the thread that reads the client, which ends
+/// the program while the session's own thread may be looking at it. the look here
+/// is entered before the `disconnect` is sent and returns only once the program
+/// has been ended, so it sees that end every time rather than once in thirty
+struct Watched {
+    held: Vec<Stop>,
+    /// told the moment the adapter is looking at the program
+    looking: Sender<()>,
+    /// told when the program has been ended
+    ended: Receiver<()>,
+    /// handed to what ends it
+    end: Sender<()>,
+}
+
+impl Session for Watched {
+    fn dispatch(
+        &mut self,
+        asked: Addressed,
+        _reporting: &mut dyn Reporting,
+    ) -> Result<Response, Failed> {
+        match asked.request {
+            Request::JustMyCode { on } => Ok(Response::JustMyCode(bpd_core::JustMyCode {
+                on,
+                libraries: Vec::new(),
+            })),
+            Request::Wait { .. } => {
+                self.looking.send(())?;
+                self.ended.recv()?;
+                self.held.clear();
+                Ok(Response::Ran(bpd_core::Running::Exited {
+                    status: killed(),
+                    rebound: Vec::new(),
+                    output: bpd_core::Forwarded::Everything,
+                }))
+            }
+            other => Err(format!("this fake answers those two, and got {other:?}").into()),
+        }
+    }
+
+    fn held(&self) -> Vec<Stop> {
+        self.held.clone()
+    }
+
+    fn program_is_over(&self, _failed: &Failed) -> bool {
+        // nothing this fake refuses is refused for the program having ended
+        false
+    }
+
+    fn elsewhere(&mut self) -> Vec<Elsewhere> {
+        // this fake has one front end, so nothing is done from another
+        Vec::new()
+    }
+
+    /// this fake has one front end, so there is nobody to wait for the client to
+    /// have been told
+    fn announced(&mut self, _: &[Stop]) {}
+
+    /// and nobody to be told that the client has gone
+    fn left(&mut self) {}
+
+    fn interrupt(&self) -> Result<Box<dyn Interrupt>, Failed> {
+        Ok(Box::new(Ends(self.end.clone())))
+    }
+}
+
+/// how a program bpd killed exits
+fn killed() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::from_raw(9)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::process::ExitStatusExt::from_raw(1)
+    }
+}
+
+/// ends the program [`Watched`] is looking at
+struct Ends(Sender<()>);
+
+impl Interrupt for Ends {
+    fn deliver(&mut self, request: &Request) -> Result<(), Failed> {
+        Err(format!("this fake is never interrupted, and got {request:?}").into())
+    }
+
+    fn ask_to_end(&mut self) -> Result<(), Failed> {
+        Err("this fake is only ever killed".into())
+    }
+
+    fn terminate(&mut self) -> Result<(), Failed> {
+        Ok(self.0.send(())?)
+    }
+}
+
+struct LaunchesWatched(std::sync::Mutex<Option<Watched>>);
+
+impl Launcher for LaunchesWatched {
+    fn attach_to_process(&self, pid: u32) -> Result<Box<dyn Session>, Failed> {
+        Err(format!("this fake attaches to nothing, and was asked for pid {pid}").into())
+    }
+
+    fn launch(
+        &self,
+        _configuration: &Configuration,
+        _output: Arc<dyn ProgramOutput>,
+    ) -> Result<Started, Failed> {
+        let session = self
+            .0
+            .lock()
+            .expect("nothing panics holding the session")
+            .take()
+            .ok_or("this fake launches once")?;
+        Ok(Started::Stopped(Box::new(session)))
+    }
+
+    fn launch_in_terminal(
+        &self,
+        _configuration: &Configuration,
+        _ask: &mut dyn FnMut(&bpd_dap::Invocation) -> Result<(), Failed>,
+    ) -> Result<Started, Failed> {
+        Err("this fake starts nothing in a terminal".into())
+    }
+
+    fn attach(&self, session: SessionId) -> Result<Started, Failed> {
+        Err(format!("this fake holds no {session}").into())
+    }
+}
+
+#[test]
+fn a_program_the_disconnect_ended_did_not_exit_with_the_kill() {
+    let (to_adapter, mut writes) = std::io::pipe().expect("a pipe is available");
+    let (reads, from_adapter) = std::io::pipe().expect("a pipe is available");
+    let (looking, is_looking) = channel();
+    let (end, ended) = channel();
+    let served = std::thread::spawn(move || {
+        bpd_dap::serve(
+            &LaunchesWatched(std::sync::Mutex::new(Some(Watched {
+                held: vec![entry_stop()],
+                looking,
+                ended,
+                end,
+            }))),
+            Box::new(to_adapter),
+            Box::new(from_adapter),
+            &bpd_dap::Transport::Stdio,
+        )
+    });
+
+    ask(&mut writes, 1, "initialize");
+    ask(&mut writes, 2, "launch");
+    ask(&mut writes, 3, "configurationDone");
+    is_looking
+        .recv()
+        .expect("the adapter looks at a program it holds");
+    ask(&mut writes, 4, "disconnect");
+    drop(writes);
+    let messages = Messages::new(reads).collect();
+
+    assert_eq!(answer_to(&messages, 4)["success"], true);
+    let count = |event: &str| {
+        messages
+            .iter()
+            .filter(|message| message["event"] == event)
+            .count()
+    };
+    assert_eq!(
+        (count("exited"), count("terminated")),
+        (0, 1),
+        "the client ended the program, and is told once that it is over: {messages:#?}"
+    );
+    let exit = served
+        .join()
+        .expect("the adapter thread ended cleanly")
+        .expect("the adapter ran to the end of its input");
+    assert!(
+        exit.is_none(),
+        "the kill was bpd's, and it was reported as what the program exited with: {exit:?}"
+    );
+}
+
 #[test]
 fn what_letting_a_program_go_failed_at_is_said_rather_than_swallowed() {
     let (to_adapter, mut writes) = std::io::pipe().expect("a pipe is available");

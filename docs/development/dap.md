@@ -1346,6 +1346,12 @@ advertises `supportTerminateDebuggee` and honours it:
 - **and bpd exits as the program did**, under `--listen`, once the client
     disconnects or goes after `terminated` — see
     `the_adapters_own_exit_is_the_programs_when_it_stands_in_for_the_program`
+- **a program the client's `disconnect` killed has no exit of its own**, so bpd
+    exits 0 and sends no `exited`. measured before this: when the kill landed while
+    bpd was looking at the program, about one time in thirty, bpd exited 137 and
+    the client was sent an `exited` and a second `terminated`. the kill at the end
+    of a `terminate`'s grace is still reported as 137, because there the client
+    asked how the program ends and stayed to hear it
 
 windows has no signal one process can send another that it may handle and then
 end on its own. Ctrl+C and Ctrl+Break reach every process on the console, the

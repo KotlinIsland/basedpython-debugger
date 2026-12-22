@@ -4402,6 +4402,18 @@ impl Adapter {
     // ---- what the program did ------------------------------------------
 
     fn report(&mut self, running: Running) -> Answered {
+        // the client ended the session, and the thread that reads it ends the
+        // program and says `terminated` while this one may be looking at it. the
+        // end this look found is that one: it is not how the program exited, and
+        // the client is not told a second time. whether a look was under way is
+        // chance, and what is reported cannot turn on it
+        if self.stopping.load(Ordering::Relaxed)
+            && matches!(running, Running::Exited { .. } | Running::Ended { .. })
+        {
+            self.exited = true;
+            return Ok(());
+        }
+
         let rebound = match &running {
             Running::Stopped { rebound, .. }
             | Running::Exited { rebound, .. }
