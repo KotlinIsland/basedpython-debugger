@@ -352,23 +352,24 @@ the same configuration body is what a vs code `launch.json` entry holds:
 every field here is read. one that were parsed and ignored would be a setting a
 user could see accepted and never get
 
-| field              | default   | what it does                                            |
-| ------------------ | --------- | ------------------------------------------------------- |
-| `program`          | required  | the script to run                                       |
-| `args`             | `[]`      | arguments for the program, exactly as it receives them  |
-| `launcher`         | `false`   | `program` starts the program rather than being it       |
-| `justMyCode`       | `true`    | stop and step only in the program's own code            |
-| `inheritStdin`     | `false`   | the program reads the stdin `--listen` was started with |
-| `python`           | `python3` | the interpreter, resolved on `PATH` like any command    |
-| `stopOnEntry`      | `false`   | stay stopped before the first statement                 |
-| `stopTheWorld`     | `false`   | hold every thread that can be held, for each stop       |
-| `debugChildren`    | `false`   | debug a child the program **forks** — see below         |
-| `console`          | see below | where the program runs, and what its streams are        |
-| `variables`        | see below | how much of a value to read                             |
-| `threadSettleMs`   | `50`      | how far apart the two samples a thread census compares  |
-| `exceptionClasses` | none      | a rule per exception class, beside the filters — below  |
-| `catchpoints`      | none      | the catchpoints, armed at the program's entry — below   |
-| `suspendPolicies`  | none      | what each breakpoint's hit holds, by location — below   |
+| field                  | default   | what it does                                            |
+| ---------------------- | --------- | ------------------------------------------------------- |
+| `program`              | required  | the script to run                                       |
+| `args`                 | `[]`      | arguments for the program, exactly as it receives them  |
+| `launcher`             | `false`   | `program` starts the program rather than being it       |
+| `justMyCode`           | `true`    | stop and step only in the program's own code            |
+| `inheritStdin`         | `false`   | the program reads the stdin `--listen` was started with |
+| `python`               | `python3` | the interpreter, resolved on `PATH` like any command    |
+| `stopOnEntry`          | `false`   | stay stopped before the first statement                 |
+| `stopTheWorld`         | `false`   | hold every thread that can be held, for each stop       |
+| `debugChildren`        | `false`   | debug a child the program **forks** — see below         |
+| `console`              | see below | where the program runs, and what its streams are        |
+| `variables`            | see below | how much of a value to read                             |
+| `threadSettleMs`       | `50`      | how far apart the two samples a thread census compares  |
+| `exceptionClasses`     | none      | a rule per exception class, beside the filters — below  |
+| `catchpoints`          | none      | the catchpoints, armed at the program's entry — below   |
+| `suspendPolicies`      | none      | what each breakpoint's hit holds, by location — below   |
+| `attributeBreakpoints` | none      | which breakpoints are on an attribute's uses — below    |
 
 `bpd` holds **every** program before its first statement — that is how a
 breakpoint binds against a real interpreter rather than against a guess about
@@ -985,6 +986,46 @@ under 5 counts while held at `all`, over 50 at `thread`
 without it refuses it as `` bpd's DAP adapter does not implement
 `bpd/setSuspendPolicies` `` — measured against the build before it — and ignores
 `suspendPolicies` in a launch
+
+### an attribute breakpoint can be said by location
+
+DAP has a field for an [attribute breakpoint](attribute-breakpoints.md), a
+breakpoint's `mode`, and that is the way to set one. the intellij platform's
+`setBreakpoints` never sends it: its breakpoint has a line, a column, a condition
+and a log message. so it can be said beside the breakpoints as a policy is, by
+`attributeBreakpoints` in the launch and a request that replaces the whole set at
+any time after:
+
+```json
+{
+  "command": "bpd/setAttributeBreakpoints",
+  "arguments": {
+    "breakpoints": [
+      {
+        "path": "/srv/app/config.py",
+        "line": 12,
+        "column": 5,
+        "access": "read"
+      }
+    ]
+  }
+}
+```
+
+- the place is the one `setBreakpoints` names, **column included**: one with no
+    `column` here is a breakpoint set with none. that is what lets a breakpoint on
+    the line and one on the attribute it declares be on one line. the column says
+    nothing else — every name the line declares is watched
+- `access` is `read`, `write` or `read_write`. a breakpoint with a `mode` of its
+    own is what its `mode` says
+- each is answered in the order asked, with the `breakpoint` it is about now or
+    `waiting`. a breakpoint it changed is bound again and reported in a
+    `breakpoint` event, under the id it had
+- a debugged child starts with the set its parent holds when it forks
+
+**finding out whether a bpd has it**: it came with the modes, so a bpd that
+advertises `breakpointModes` has it. one that does not would set the breakpoint on
+the line
 
 ### and a rule per class has a way in of its own
 

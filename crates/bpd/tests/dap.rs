@@ -4159,6 +4159,98 @@ fn a_breakpoint_with_an_attribute_mode_stops_where_the_attribute_is_used(transpo
     client.finish();
 }
 
+#[test]
+fn an_attribute_breakpoint_said_by_location_is_one_where_no_mode_can_be_sent() {
+    // the intellij order: the platform sends `setBreakpoints` with a line, a
+    // column and no `mode`, and what the breakpoint is on is said beside it. a
+    // breakpoint on the line itself is on the same line and stays one
+    let fixture = Fixture::new("located", USED);
+    let file = fixture.path().display().to_string();
+    let declares = line_of(USED, "# declares");
+    let mut client = Client::start(Transport::Loopback);
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": file },
+            "breakpoints": [ { "line": declares }, { "line": declares, "column": 5 } ],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+    let on = |access: &str| {
+        serde_json::json!([
+            { "path": file, "line": declares, "column": 5, "access": access },
+        ])
+    };
+    client.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(),
+            "python": interpreter(),
+            "attributeBreakpoints": on("read_write"),
+        }),
+    );
+
+    let line = client.event("stopped");
+    let thread = line["body"]["threadId"].clone();
+    let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+    assert_eq!(stack["body"]["stackFrames"][0]["line"], declares, "{stack}");
+    let on_the_line = line["body"]["hitBreakpointIds"].clone();
+
+    let goes_on_to = |client: &mut Client, marker: &str| {
+        client.request("continue", &serde_json::json!({ "threadId": thread }));
+        let stopped = client.event("stopped");
+        let stack = client.request("stackTrace", &serde_json::json!({ "threadId": thread }));
+        assert_eq!(
+            stack["body"]["stackFrames"][0]["line"],
+            line_of(USED, marker),
+            "{stack}"
+        );
+        stopped["body"]["hitBreakpointIds"].clone()
+    };
+    let used = goes_on_to(&mut client, "# writes it");
+    assert_ne!(used, on_the_line, "each stop is its own breakpoint's");
+
+    // replacing the set changes what the breakpoint is on, says so, and keeps
+    // its id. one that names a place with no breakpoint waits for it
+    let mut asked = on("write");
+    asked
+        .as_array_mut()
+        .expect("it is a list")
+        .push(serde_json::json!({ "path": file, "line": declares, "column": 9, "access": "read" }));
+    let set = client.request(
+        "bpd/setAttributeBreakpoints",
+        &serde_json::json!({ "breakpoints": asked }),
+    );
+    assert_eq!(
+        set["body"]["breakpoints"][0]["breakpoint"], used[0],
+        "{set}"
+    );
+    assert_eq!(set["body"]["breakpoints"][1]["waiting"], true, "{set}");
+    let changed = client.event("breakpoint");
+    assert!(
+        changed["body"]["breakpoint"]["message"]
+            .as_str()
+            .is_some_and(|said| said.contains("before a write")),
+        "{changed}"
+    );
+    assert_eq!(changed["body"]["breakpoint"]["id"], used[0], "{changed}");
+
+    let refused = client.request(
+        "bpd/setAttributeBreakpoints",
+        &serde_json::json!({ "breakpoints": [ { "path": file, "line": declares } ] }),
+    );
+    assert_eq!(refused["success"], false, "{refused}");
+
+    // the read left is not one it stops on now
+    client.request("continue", &serde_json::json!({ "threadId": thread }));
+    client.event("terminated");
+    assert!(client.output().contains("timeout 5"), "{}", client.output());
+    client.request("disconnect", &serde_json::json!({}));
+    client.finish();
+}
+
 /// a dict of two objects, the first of which is written after the stop
 const ENTRIES: &str = r#"class Box:
     def __init__(self):
@@ -6661,12 +6753,18 @@ fn changed_since_the_launch(client: &mut Client, program: &str, blank: u32) -> s
         "bpd/setCatchpoints",
         &serde_json::json!({ "catchpoints": [ { "id": 7, "event": "socket.connect" } ] }),
     );
+    client.request(
+        "bpd/setAttributeBreakpoints",
+        &serde_json::json!({
+            "breakpoints": [{ "path": program, "line": 1, "column": 5, "access": "write" }],
+        }),
+    );
     rules
 }
 
-/// the exception rules, catchpoints and suspend policies a child's
-/// configuration carries are the ones the parent holds now rather than the
-/// ones it was launched with: the rules and catchpoints a request set since,
+/// the exception rules, catchpoints, attribute breakpoints and suspend
+/// policies a child's configuration carries are the ones the parent holds now
+/// rather than the ones it was launched with: those a request set since,
 /// and the policy carried to the line its breakpoint moved to, which no
 /// request named
 #[cfg(unix)]
@@ -6685,6 +6783,11 @@ fn holds_what_its_parent_holds_now(
         catchpoints,
         [bpd_core::Catchpoint::on(7, "socket.connect")],
         "the set the parent holds now, which a request set after the launch: {configuration}"
+    );
+    assert_eq!(
+        configuration["attributeBreakpoints"],
+        serde_json::json!([{ "path": program, "line": 1, "column": 5, "access": "write" }]),
+        "the set a request replaced since the launch: {configuration}"
     );
     let policies: Vec<(String, u64, String)> = configuration["suspendPolicies"]
         .as_array()
@@ -6732,6 +6835,9 @@ fn a_forked_child_reaches_a_second_client_through_the_start_debugging_request() 
             "python": interpreter(),
             "debugChildren": true,
             "suspendPolicies": [{ "path": program, "line": blank, "suspend": "none" }],
+            "attributeBreakpoints": [
+                { "path": program, "line": 1, "column": 5, "access": "read" },
+            ],
         }),
     );
     client.event("initialized");

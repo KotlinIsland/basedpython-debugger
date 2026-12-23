@@ -133,6 +133,38 @@
                   }
                 }
               },
+              "attributeBreakpoints": {
+                "type": "array",
+                "description": "which breakpoints stop where the attribute their line declares is used rather than on the line, by the place each is set at. for a client that cannot give a breakpoint a mode: vs code can, and offers the modes on the breakpoint itself",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["path", "line", "access"],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "the file, spelled as the breakpoint's source path"
+                    },
+                    "line": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 4294967295,
+                      "description": "the line the breakpoint is set at"
+                    },
+                    "column": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 4294967295,
+                      "description": "the column the breakpoint is set at, when it is set at one"
+                    },
+                    "access": {
+                      "type": "string",
+                      "enum": ["read", "write", "read_write"],
+                      "description": "the uses it stops on"
+                    }
+                  }
+                }
+              },
               "exceptionClasses": {
                 "type": "array",
                 "description": "a rule per exception class, armed before the program runs a line. each decides for its class and every subclass, the nearest class's rule deciding, in place of the raised and uncaught filters. beside the exception options rather than through them: where both name a class, this one decides",

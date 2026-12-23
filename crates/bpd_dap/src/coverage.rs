@@ -274,7 +274,9 @@ pub const fn reach_of_facet(facet: Facet) -> Reach {
         // with the kinds in `breakpointModes`
         Facet::AttributeAccess => Reach::Direct(
             "`mode` on each breakpoint of `setBreakpoints`: `attributeRead`, \
-             `attributeWrite` or `attributeAccess`",
+             `attributeWrite` or `attributeAccess`. and beside the breakpoints, by \
+             location: `attributeBreakpoints` in the `launch` configuration and \
+             `bpd/setAttributeBreakpoints`",
         ),
 
         // DAP's `SourceBreakpoint` has no field for it, so it is said beside the

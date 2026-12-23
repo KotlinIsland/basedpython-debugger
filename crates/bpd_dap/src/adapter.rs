@@ -1032,6 +1032,7 @@ impl Adapter {
             // `SourceBreakpoint` has no field for it, and an IDE's DAP layer
             // owns `setBreakpoints`
             Some("bpd/setSuspendPolicies") => self.set_suspend_policies(message),
+            Some("bpd/setAttributeBreakpoints") => self.set_attribute_breakpoints(message),
             // DAP's breakpoints are places in source, and a catchpoint is a thing
             // the program does — its function and data breakpoints are both
             // something else again, so neither is bent to carry it
@@ -1319,6 +1320,10 @@ impl Adapter {
                 .iter()
                 .map(|policy| ((policy.path.clone(), policy.line), policy.suspend))
                 .collect();
+        }
+        // and again for the breakpoints that are on an attribute's uses
+        if let Some(attributes) = &configuration.attribute_breakpoints {
+            self.breakpoints.attributes.clone_from(attributes);
         }
     }
 
@@ -1854,6 +1859,15 @@ impl Adapter {
                 log: requested["logMessage"].as_str().map(ToString::to_string),
                 after,
                 access: crate::capabilities::mode(&requested["mode"])?,
+                column: match &requested["column"] {
+                    serde_json::Value::Null => None,
+                    column => Some(
+                        column
+                            .as_u64()
+                            .and_then(|column| u32::try_from(column).ok())
+                            .ok_or("a breakpoint's `column` is a number")?,
+                    ),
+                },
             });
         }
 
@@ -2206,6 +2220,58 @@ impl Adapter {
             })
             .collect();
         self.respond(message, Some(serde_json::json!({ "policies": answers })))
+    }
+
+    /// replace which breakpoints are on an attribute's uses, by location
+    ///
+    /// the whole set, answered in the order asked as the policies are. unlike a
+    /// policy it changes what a breakpoint **is**, and so what it bound to: each
+    /// one that changed is reported again, after the answer
+    fn set_attribute_breakpoints(&mut self, message: &Incoming) -> Answered {
+        let attributes: Vec<crate::AttributeBreakpoint> =
+            serde_json::from_value(message.arguments["breakpoints"].clone()).map_err(|error| {
+                Aborted::Refuse(format!(
+                    "`bpd/setAttributeBreakpoints` takes `breakpoints`, a list each with \
+                     `path`, `line`, `access` — `read`, `write` or `read_write` — and the \
+                     `column` its `setBreakpoints` names, if it names one: {error}"
+                ))
+            })?;
+        let before = self.breakpoints.all();
+        self.breakpoints.attributes.clone_from(&attributes);
+        let whole = self.breakpoints.all();
+        let changed: Vec<u32> = before
+            .iter()
+            .zip(&whole)
+            .filter(|(before, now)| before.access != now.access)
+            .map(|(_, now)| now.id)
+            .collect();
+
+        let mut rebound = Vec::new();
+        if self.session.is_some() && !changed.is_empty() {
+            match self.ask(Request::SetBreakpoints { breakpoints: whole })? {
+                Response::BreakpointsResolved { resolved } => rebound.extend(
+                    resolved
+                        .into_iter()
+                        .filter(|entry| changed.contains(&entry.id)),
+                ),
+                other => unreachable!("a breakpoint set was answered with {other:?}"),
+            }
+        }
+
+        let answers: Vec<serde_json::Value> = attributes
+            .iter()
+            .map(|attribute| {
+                let mut answer = serde_json::to_value(attribute)
+                    .expect("a location and an access are json and serialise");
+                match self.breakpoints.on_the_uses(attribute) {
+                    Some(id) => answer["breakpoint"] = id.into(),
+                    None => answer["waiting"] = true.into(),
+                }
+                answer
+            })
+            .collect();
+        self.respond(message, Some(serde_json::json!({ "breakpoints": answers })))?;
+        self.rebound(&rebound)
     }
 
     /// send the agent both halves of the exception setting, as one table
@@ -4930,6 +4996,7 @@ impl Adapter {
                     })
                     .collect(),
             );
+            configuration.attribute_breakpoints = Some(self.breakpoints.attributes.clone());
             let mut configuration = serde_json::to_value(&configuration)
                 .expect("a launch configuration is json and serialises");
             let extra = serde_json::json!({
@@ -6340,6 +6407,8 @@ struct Wanted {
     /// which uses of the attribute the line declares it stops on, rather than on
     /// the line — DAP's `mode`
     access: Option<WatchAccess>,
+    /// the column it was set at, which only tells two on one line apart
+    column: Option<u32>,
 }
 
 /// the breakpoints each file last asked for
@@ -6360,6 +6429,11 @@ struct FileBreakpoints {
     /// file's set changes, and has no field for a policy. a location is what
     /// both requests name and what outlives a set sent again
     policies: BTreeMap<(PathBuf, u32), Suspend>,
+    /// the breakpoints that are on an attribute's uses, by the place a client
+    /// sets each at, for a client whose `setBreakpoints` cannot carry a `mode`
+    attributes: Vec<crate::AttributeBreakpoint>,
+    /// the column each breakpoint was set at, for those that named one
+    columns: BTreeMap<u32, u32>,
     /// what a breakpoint no policy names holds: the whole program when
     /// `stopTheWorld` is on, its thread when it is off
     default: Suspend,
@@ -6377,6 +6451,9 @@ impl FileBreakpoints {
 
     /// replace one file's breakpoints, and return the file's new set
     fn replace(&mut self, file: &Path, wanted: &[Wanted]) -> Vec<SourceBreakpoint> {
+        for replaced in self.by_file.remove(file).unwrap_or_default() {
+            self.columns.remove(&replaced.id);
+        }
         let mine: Vec<SourceBreakpoint> = wanted
             .iter()
             .map(|wanted| {
@@ -6386,6 +6463,9 @@ impl FileBreakpoints {
                 breakpoint.log.clone_from(&wanted.log);
                 breakpoint.after.clone_from(&None);
                 breakpoint.access = wanted.access;
+                if let Some(column) = wanted.column {
+                    self.columns.insert(breakpoint.id, column);
+                }
                 breakpoint
             })
             .collect();
@@ -6404,14 +6484,42 @@ impl FileBreakpoints {
             .collect()
     }
 
+    /// whether an entry of [`Self::attributes`] is about this breakpoint
+    fn is_at(&self, breakpoint: &SourceBreakpoint, attribute: &crate::AttributeBreakpoint) -> bool {
+        breakpoint.file == attribute.path
+            && breakpoint.line == attribute.line
+            && self.columns.get(&breakpoint.id).copied() == attribute.column
+    }
+
+    /// the breakpoint an entry of [`Self::attributes`] is about now, if there is
+    /// one
+    fn on_the_uses(&self, attribute: &crate::AttributeBreakpoint) -> Option<u32> {
+        self.by_file
+            .get(&attribute.path)?
+            .iter()
+            .find(|breakpoint| self.is_at(breakpoint, attribute))
+            .map(|breakpoint| breakpoint.id)
+    }
+
     /// a breakpoint as it was asked for, holding what its location's policy says
+    /// and on what its place says it is on
+    ///
+    /// a `mode` of its own is the client's word about that one breakpoint, so it
+    /// decides over its place
     fn policed(&self, breakpoint: &SourceBreakpoint) -> SourceBreakpoint {
         let suspend = self
             .policies
             .get(&(breakpoint.file.clone(), breakpoint.line))
             .copied()
             .unwrap_or(self.default);
-        breakpoint.clone().suspending(suspend)
+        let mut breakpoint = breakpoint.clone().suspending(suspend);
+        breakpoint.access = breakpoint.access.or_else(|| {
+            self.attributes
+                .iter()
+                .find(|attribute| self.is_at(&breakpoint, attribute))
+                .map(|attribute| attribute.access)
+        });
+        breakpoint
     }
 
     /// the breakpoint set at a location now, if there is one
@@ -6579,6 +6687,7 @@ mod tests {
             &[Wanted {
                 after: None,
                 access: None,
+                column: None,
                 line: 1,
                 condition: None,
                 log: None,
@@ -6589,6 +6698,7 @@ mod tests {
             &[Wanted {
                 after: None,
                 access: None,
+                column: None,
                 line: 2,
                 condition: Some("x > 1".to_string()),
                 log: None,
@@ -6618,6 +6728,7 @@ mod tests {
         let wanted = |line| Wanted {
             after: None,
             access: None,
+            column: None,
             line,
             condition: None,
             log: None,

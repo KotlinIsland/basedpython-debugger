@@ -25,7 +25,9 @@ on it what they mean on a line, in the frame that makes the access
 | set on a line | no `mode`, or `"line"`                                                           | no `access`                                                                 |
 
 DAP's modes are advertised as `breakpointModes`, which is how an editor offers
-them. a mode that is not advertised is refused rather than set as a line
+them. a mode that is not advertised is refused rather than set as a line. a client
+whose `setBreakpoints` cannot carry a `mode` says it
+[by location](dap.md#an-attribute-breakpoint-can-be-said-by-location)
 
 a [data breakpoint](data-breakpoints.md) is the other way round. it is set at a
 stop, on one place in one object that exists, sees every write to it whoever

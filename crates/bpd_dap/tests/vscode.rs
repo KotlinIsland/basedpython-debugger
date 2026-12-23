@@ -188,6 +188,7 @@ fn every_contributed_attribute_declares_the_type_and_the_default_the_adapter_use
             "watchRecompositions" => flag(schema, adapter.watch_recompositions),
             "threadSettleMs" => whole(schema, adapter.thread_settle_ms),
             "suspendPolicies" => suspend_policies(schema),
+            "attributeBreakpoints" => attribute_breakpoints(schema),
             "exceptionClasses" => exception_classes(schema),
             "catchpoints" => catchpoints(schema),
             "variables" => {
@@ -230,6 +231,30 @@ fn suspend_policies(schema: &serde_json::Value) {
     let line = &policy["properties"]["line"];
     assert_eq!(line["type"], "integer");
     assert_eq!(line["maximum"], serde_json::json!(u32::MAX));
+}
+
+/// a list of attribute breakpoints, each exactly the fields the adapter reads of
+/// one, and the words of an access the core's own
+fn attribute_breakpoints(schema: &serde_json::Value) {
+    assert_eq!(schema["type"], "array");
+    assert!(schema["default"].is_null(), "absent is none");
+    let breakpoint = &schema["items"];
+    assert_eq!(breakpoint["additionalProperties"], false);
+    assert_eq!(
+        declared(breakpoint),
+        fields_of::<bpd_dap::AttributeBreakpoint>()
+    );
+    let words: Vec<bpd_core::WatchAccess> =
+        serde_json::from_value(breakpoint["properties"]["access"]["enum"].clone())
+            .expect("every word offered is one the core reads");
+    assert_eq!(
+        words,
+        [
+            bpd_core::WatchAccess::Read,
+            bpd_core::WatchAccess::Write,
+            bpd_core::WatchAccess::ReadWrite
+        ]
+    );
 }
 
 /// a list of exception rules, each exactly the fields the core reads of one,

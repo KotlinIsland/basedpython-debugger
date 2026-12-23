@@ -166,6 +166,9 @@ fn every_attribute_the_plugin_leaves_out_is_one_it_could_not_honour() {
         // a breakpoint's suspend policy is the platform's breakpoint's, which
         // this registration does not read either
         String::from("suspendPolicies"),
+        // nor is there an attribute breakpoint among the breakpoints it
+        // registers, which are the python plugin's own
+        String::from("attributeBreakpoints"),
     ]
     .into();
 

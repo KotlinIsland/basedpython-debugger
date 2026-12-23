@@ -230,6 +230,17 @@ pub struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_policies: Option<Vec<SuspendPolicy>>,
 
+    /// which breakpoints are on the uses of the attribute their line declares
+    ///
+    /// DAP's own way to say it is a breakpoint's `mode`, and an IDE's DAP layer
+    /// that owns `setBreakpoints` may have no way to be given one: the intellij
+    /// platform's never sends the field. so it can be said beside the
+    /// breakpoints as a suspend policy is, by the place a client sets one at.
+    /// the same set `bpd/setAttributeBreakpoints` replaces later — see
+    /// [attribute breakpoints](../../../docs/development/dap.md#an-attribute-breakpoint-can-be-said-by-location)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_breakpoints: Option<Vec<AttributeBreakpoint>>,
+
     /// run the program without debugging it
     ///
     /// refused rather than ignored. bpd has no path that launches a program
@@ -249,6 +260,24 @@ pub struct SuspendPolicy {
     pub line: u32,
     /// what a hit holds
     pub suspend: bpd_core::Suspend,
+}
+
+/// which uses of an attribute the breakpoint at one place stops on
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributeBreakpoint {
+    /// the file, spelled as the client spells it in `setBreakpoints`
+    pub path: PathBuf,
+    /// the line the client sets the breakpoint at
+    pub line: u32,
+    /// the column the client sets the breakpoint at, absent when it names none
+    ///
+    /// what tells it from a breakpoint on the line itself, which can be set on
+    /// the same line and is another breakpoint
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    /// the uses it stops on
+    pub access: bpd_core::WatchAccess,
 }
 
 /// where a debuggee's standard streams come from
