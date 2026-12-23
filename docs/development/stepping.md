@@ -108,6 +108,30 @@ land. it is **given up**, and what the program does next is what the client is
 told: `a_step_out_of_the_outermost_frame_lets_the_program_finish` gets
 `Exited`, not a stop that never came
 
+### a return asked for from the line it is on
+
+a step out is armed while the thread is held inside the `LINE` event of the line
+it is on, and that line is often the one that returns. cpython swaps the first
+instruction of a line for `INSTRUMENTED_LINE` and keeps the one it replaced
+beside it, and when the event is over it runs the one it **kept**. taking `LINE`
+off a code object leaves that copy as it was, and `PY_RETURN` asked for
+afterwards is written over the instruction rather than the copy. so the return
+runs uninstrumented and nobody is told of it
+
+the stop that a step makes takes the step's events off, and the step out then
+asks for `PY_RETURN` alone — exactly those two calls. it takes a line whose first
+instruction is its return. on 3.13 that is every `return 1`, and a `pass` that
+ends a function, because `RETURN_CONST` is one instruction. 3.14 removed it, and
+there it is a `return (` with its value on the next line. the step then never
+landed, and the program ran to completion
+
+so a return is never asked for on its own: `events::watch_locally` asks for
+`LINE` with it first, which makes the copy again from what is instrumented now,
+and then takes `LINE` off. what is asked for only grows and then loses a line
+nobody wanted, so no other thread can miss an event in between.
+`a_step_out_from_the_line_the_frame_returns_on_lands_whatever_it_returns` has a
+function of each shape
+
 ## line 0 is not a line, and a step goes through it
 
 no file has a line 0. the interpreter reports one for an instruction its line

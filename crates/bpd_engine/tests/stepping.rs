@@ -589,6 +589,65 @@ for turn in range(3):
 }
 
 #[test]
+fn a_step_out_from_the_line_the_frame_returns_on_lands_whatever_it_returns() {
+    // the thread is held at the instruction that returns, which is what each of
+    // these is written for: the step that put it there has let go of the line,
+    // and the step out asks for the return from inside the same line's event
+    const RETURNS: &str = "def one_line(): return 1
+
+def constant():
+    kept = 1
+    return 2
+
+def nothing():
+    kept = 1
+    pass
+
+def spread(value=1):
+    kept = 1
+    return (
+        value
+    )
+
+def value(kept=1):
+    return kept
+
+for turn in range(2):
+    one_line()  # call one_line
+    constant()  # call constant
+    nothing()  # call nothing
+    spread()  # call spread
+    value()  # call value
+    after = turn
+";
+    let fixture = Fixture::new("returns", RETURNS);
+    let mut driven = launch(&fixture);
+    // the function, how many steps over reach its return, and the line that is on
+    for (name, over, returning) in [
+        ("one_line", 0, "def one_line(): return 1"),
+        ("constant", 1, "return 2"),
+        ("nothing", 1, "pass"),
+        ("spread", 2, "return ("),
+        ("value", 0, "return kept"),
+    ] {
+        let calling = line_of(RETURNS, &format!("# call {name}"));
+        held_at(&mut driven, &fixture.path(), calling);
+        let mut stop = stepped(&mut driven, StepKind::In);
+        for _ in 0..over {
+            stop = stepped(&mut driven, StepKind::Over);
+        }
+        landed_on(&driven, &stop, line_of(RETURNS, returning));
+        assert_eq!(function(&mut driven), name);
+
+        let stop = stepped(&mut driven, StepKind::Out);
+        landed_as(&driven, &stop, StepKind::Out);
+        landed_on(&driven, &stop, calling);
+        assert_eq!(function(&mut driven), "<module>", "out of `{name}`");
+    }
+    to_exit(&mut driven);
+}
+
+#[test]
 fn a_step_in_on_a_line_that_calls_nothing_is_a_step_over() {
     let fixture = Fixture::new("program", PROGRAM);
     let plain = line_of(PROGRAM, "stop_here = 1");
