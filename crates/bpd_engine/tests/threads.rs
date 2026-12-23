@@ -823,6 +823,67 @@ fn stopping_the_world_holds_what_it_can_and_never_counts_a_native_thread_as_held
     expect(&fixture, "finished");
 }
 
+/// two threads whose only lines are the ones a function on one line starts on
+///
+/// `iter` calls `spinning` from C, and a loop that stays on one line reports
+/// it once, so each call of `spinning` is the only event either thread has
+///
+/// the program stops only once both are in their loops, because a thread still
+/// on its way there has other lines to be held at
+const ONE_LINE: &str = r#"go_on = True
+looping = {}
+def spinning(): return looping.setdefault(threading.get_ident(), go_on) and go_on
+
+
+def spinner(name):
+    announce(name)
+    for _ in iter(spinning, False): pass
+
+
+announce("main")
+threads = [threading.Thread(target=spinner, args=(name,)) for name in ("first", "second")]
+for thread in threads:
+    thread.start()
+while len(looping) < len(threads):
+    time.sleep(0.01)
+everyone = 1
+go_on = False
+for thread in threads:
+    thread.join()
+"#;
+
+#[test]
+fn stopping_the_world_holds_every_thread_calling_one_function_on_one_line() {
+    let source = format!("{PRELUDE}{ONE_LINE}");
+    let fixture = Fixture::new("one_line", &source);
+
+    let mut debuggee = launch(&fixture);
+    arm(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(&source, "everyone = 1"),
+    );
+    debuggee.resume_all().expect("the entry stop was resumed");
+    let stop = next_stop(&mut debuggee);
+
+    let stopped = debuggee
+        .stop_the_world(stop.stop, Duration::from_secs(10))
+        .expect("the world was stopped");
+    assert_eq!(
+        stopped.native,
+        Vec::<u64>::new(),
+        "both threads run nothing but python, and the first to be held must not \
+         have the interpreter forget the function for the other: {stopped:?}"
+    );
+    for name in ["first", "second"] {
+        assert!(
+            stopped.held.contains(&ident(&fixture, name)),
+            "`{name}` was executing python and had to be held, and got {stopped:?}"
+        );
+    }
+    to_exit(&mut debuggee);
+}
+
 #[test]
 fn arming_an_event_globally_does_not_undo_a_disable() {
     // why stopping the world costs a `restart_events()`. a location that

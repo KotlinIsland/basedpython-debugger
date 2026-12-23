@@ -339,6 +339,244 @@ fn a_breakpoint_fires_on_every_pass_over_the_line() {
     assert_eq!(stops, 3);
 }
 
+/// every shape of code object whose first line is the line its frame starts on
+///
+/// cpython reports a line only when it differs from the line of the instruction
+/// before it, and the instruction before a frame's first line is its `RESUME`.
+/// each marked line here is one where the two are on the same line
+const ONE_LINERS: &str = r"def used(): pass
+def one(): return used()  # function
+named = lambda: used()  # lambda
+def passes(): yield used()  # generator
+def lazily(): return list(used() for _ in (1,))  # expression
+def inlined(): return [used() for _ in (1,)]  # comprehension
+def closes(over): return lambda: over  # closure
+async def waits(): return used()  # coroutine
+
+
+def makes():
+    class Made: value = used()  # class
+    return Made
+
+
+def runs(coroutine):
+    try:
+        coroutine.send(None)
+    except StopIteration:
+        pass
+
+
+def two():
+    first = used()  # two lines
+    return first
+
+
+for turn in range(3):
+    one()
+    named()
+    list(passes())
+    lazily()
+    inlined()
+    closes(turn)()
+    runs(waits())
+    makes()
+    two()
+";
+
+#[test]
+fn a_breakpoint_on_the_line_a_frame_starts_on_fires_on_every_call() {
+    // the marked line, and how often a frame reaches it: once for each of the
+    // three calls of every code object on it, and once for a `def` or an
+    // assignment the module runs there
+    let expected = [
+        ("# function", 1 + 3),
+        ("# lambda", 1 + 3),
+        ("# generator", 1 + 3),
+        ("# expression", 1 + 3 + 3),
+        ("# comprehension", 1 + 3),
+        ("# closure", 1 + 3 + 3),
+        ("# coroutine", 1 + 3),
+        ("# class", 3 + 3),
+        ("# two lines", 3),
+    ];
+
+    let fixture = Fixture::new("one_liners", ONE_LINERS);
+    let mut debuggee = launch(&fixture);
+    let resolved = debuggee
+        .set_breakpoints(
+            expected
+                .iter()
+                .zip(1..)
+                .map(|((marked, _), id)| {
+                    SourceBreakpoint::at(id, fixture.path(), line_of(ONE_LINERS, marked))
+                })
+                .collect(),
+        )
+        .expect("the breakpoint request was answered");
+    for ((marked, _), resolved) in expected.iter().zip(&resolved) {
+        assert_eq!(bound(resolved).0, line_of(ONE_LINERS, marked));
+    }
+
+    let mut stops = vec![0; expected.len()];
+    loop {
+        match debuggee
+            .run(&mut bpd_test::reporting::Unreported)
+            .expect("the debuggee was resumed")
+        {
+            Running::Stopped { stop, .. } => {
+                let StopReason::Breakpoint { breakpoints, .. } = &stop.reason else {
+                    panic!("expected a breakpoint stop, got {stop:?}")
+                };
+                let [id] = breakpoints[..] else {
+                    panic!("each line holds one breakpoint, and got {breakpoints:?}")
+                };
+                stops[id as usize - 1] += 1;
+            }
+            Running::Exited { status, .. } => {
+                assert!(status.success(), "the program exited with {status}");
+                break;
+            }
+            other => panic!("expected a stop or the end of the program, got {other:?}"),
+        }
+    }
+
+    let stopped: Vec<(&str, i32)> = expected
+        .iter()
+        .zip(stops)
+        .map(|((marked, _), stops)| (*marked, stops))
+        .collect();
+    assert_eq!(stopped, expected);
+}
+
+#[test]
+fn only_code_with_a_breakpoint_on_the_line_it_starts_on_goes_on_reporting_its_calls() {
+    // what a program pays for the rule above. a `PY_START` on every call is
+    // wanted by the one code object that needs it, and neither by one whose
+    // breakpoint is on another line nor by one that holds none
+    const OBSERVES: &str = r#"import pathlib, sys
+
+HERE = pathlib.Path(__file__).parent
+
+
+def one(): return 1  # starts here
+
+
+def two():
+    return 2  # starts above
+
+
+def bare(): return 3
+
+
+for call in (one, two, bare):
+    call()
+    call()
+(HERE / "events").write_text(
+    " ".join(
+        str(sys.monitoring.get_local_events(sys.monitoring.DEBUGGER_ID, call.__code__))
+        for call in (one, two, bare)
+    )
+)
+"#;
+
+    let expected = bpd_test::eval(
+        interpreter(),
+        "import sys; e = sys.monitoring.events; print(e.LINE | e.PY_START, e.LINE, 0)",
+    );
+
+    let fixture = Fixture::new("observes", OBSERVES);
+    let mut debuggee = launch(&fixture);
+    let set = ["# starts here", "# starts above"]
+        .iter()
+        .zip(1..)
+        .map(|(marked, id)| {
+            SourceBreakpoint::at(id, fixture.path(), line_of(OBSERVES, marked)).when("False")
+        })
+        .collect();
+    for resolved in debuggee
+        .set_breakpoints(set)
+        .expect("the breakpoint request was answered")
+    {
+        bound(&resolved);
+    }
+    match debuggee
+        .run(&mut bpd_test::reporting::Unreported)
+        .expect("the debuggee was resumed")
+    {
+        Running::Exited { status, .. } => assert!(status.success(), "exited with {status}"),
+        other => panic!("no condition here is ever true, and got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory().join("events"))
+            .expect("the program reported what its functions were instrumented with"),
+        expected,
+    );
+}
+
+#[test]
+fn a_line_the_frame_starts_on_is_reported_only_while_its_start_is() {
+    // the cpython behaviour the rule above answers, in a **bare** interpreter.
+    // `_Py_call_instrumentation_line` says nothing about a line the previous
+    // instruction was already on, unless that instruction is a `RESUME` or an
+    // `INSTRUMENTED_RESUME` — and one that has run is specialised to a
+    // `RESUME_CHECK`, which is neither. 3.13 free-threaded does not specialise,
+    // so what is asserted of every build is what bpd relies on: with `PY_START`
+    // armed beside it the line is reported on every call
+    let seen = bpd_test::eval(
+        interpreter(),
+        "import sys, sysconfig\n\
+         mon = sys.monitoring\n\
+         mon.use_tool_id(0, 'probe')\n\
+         seen = []\n\
+         mon.register_callback(0, mon.events.LINE, lambda code, line: seen.append(line))\n\
+         mon.register_callback(0, mon.events.PY_START, lambda code, offset: None)\n\
+         def one(): pass\n\
+         def calls(events):\n\
+         \x20   mon.set_local_events(0, one.__code__, events)\n\
+         \x20   seen.clear()\n\
+         \x20   for _ in range(50): one()\n\
+         \x20   return len(seen)\n\
+         for _ in range(50): one()\n\
+         alone = calls(mon.events.LINE)\n\
+         both = calls(mon.events.LINE | mon.events.PY_START)\n\
+         specialises = sys.version_info >= (3, 14) or not sysconfig.get_config_var('Py_GIL_DISABLED')\n\
+         print(both, alone < 50 if specialises else alone == 50)\n",
+    );
+    assert_eq!(
+        seen, "50 True",
+        "cpython reports the line a frame starts on differently now. if `LINE` \
+         alone reports it on every call, `PY_START` need not stay armed for it"
+    );
+}
+
+#[test]
+fn the_first_line_a_line_table_gives_is_the_one_the_frame_starts_on() {
+    // how the agent knows which line a frame starts on without disassembling
+    // it: whatever cpython puts before the `RESUME` is on its line or on none.
+    // a `RESUME` on no line at all, which 3.15 gives a generator expression,
+    // hides no line, so for one of those the answer costs a call and no stop
+    let wrong = bpd_test::eval(
+        interpreter(),
+        "import dis, pathlib, sysconfig, warnings\n\
+         warnings.simplefilter('ignore')\n\
+         def walk(code):\n\
+         \x20   yield code\n\
+         \x20   for held in code.co_consts:\n\
+         \x20       if hasattr(held, 'co_code'): yield from walk(held)\n\
+         seen, wrong = 0, []\n\
+         for path in sorted(pathlib.Path(sysconfig.get_path('stdlib')).glob('*.py')):\n\
+         \x20   for code in walk(compile(path.read_bytes(), str(path), 'exec')):\n\
+         \x20       lines = {start: line for start, end, line in code.co_lines()}\n\
+         \x20       first = next(line for start, line in sorted(lines.items()) if line is not None)\n\
+         \x20       at = next(i.offset for i in dis.get_instructions(code) if i.opname == 'RESUME')\n\
+         \x20       resume = next(line for start, end, line in code.co_lines() if start <= at < end)\n\
+         \x20       seen += 1\n\
+         \x20       if resume not in (None, first): wrong.append((path.name, code.co_qualname, first, resume))\n\
+         print(seen > 1000, wrong[:5])\n",
+    );
+    assert_eq!(wrong, "True []");
+}
+
 #[test]
 fn a_generator_expression_is_its_own_code_object_and_binds_there() {
     let fixture = Fixture::new("widget", WIDGET);

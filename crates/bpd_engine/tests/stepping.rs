@@ -556,6 +556,39 @@ fn a_step_in_stops_on_the_first_line_of_the_call() {
 }
 
 #[test]
+fn a_step_in_lands_in_a_function_on_one_line_on_every_call() {
+    // it returns a value rather than a constant, because a step out of
+    // `return 1` is a different question: 3.13 has an instruction of its own for
+    // that, and this is about how the frame is entered
+    const ONE_LINE: &str = "def one(value=1): return value  # the callee
+for turn in range(3):
+    one()  # the call
+    after = turn
+";
+    let fixture = Fixture::new("one_line", ONE_LINE);
+    let calling = line_of(ONE_LINE, "one()  # the call");
+    let callee = line_of(ONE_LINE, "# the callee");
+
+    let mut driven = launch(&fixture);
+    held_at(&mut driven, &fixture.path(), calling);
+    for turn in 0..3 {
+        let stop = stepped(&mut driven, StepKind::In);
+        landed_on(&driven, &stop, callee);
+        assert_eq!(function(&mut driven), "one");
+        if turn == 2 {
+            break;
+        }
+        let stop = stepped(&mut driven, StepKind::Out);
+        landed_on(&driven, &stop, calling);
+        for line in [calling + 1, calling - 1, calling] {
+            let stop = stepped(&mut driven, StepKind::Over);
+            landed_on(&driven, &stop, line);
+        }
+    }
+    to_exit(&mut driven);
+}
+
+#[test]
 fn a_step_in_on_a_line_that_calls_nothing_is_a_step_over() {
     let fixture = Fixture::new("program", PROGRAM);
     let plain = line_of(PROGRAM, "stop_here = 1");

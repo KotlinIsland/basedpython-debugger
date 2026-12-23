@@ -225,6 +225,42 @@ onto such a line has to restart everything
 a step pays for the same thing, for the same reason: a line it has to be offered
 may have disabled itself on an earlier pass. see [stepping](stepping.md)
 
+## a line the frame starts on
+
+`def f(): g()` puts a frame's first line on the line the frame starts on, and
+cpython does not report such a line by itself after the first call. a line event
+is held back when the instruction before it was on the same line, and
+`_Py_call_instrumentation_line` in `Python/instrumentation.c` makes one
+exception: the instruction before is a `RESUME` or an `INSTRUMENTED_RESUME`,
+which is what starts a frame. a `RESUME` that nothing instruments is specialised
+to a `RESUME_CHECK` once it has run, and that is neither. so with `LINE` armed
+alone, five calls of `def f(): g()` report the line no times, and with
+`PY_START` armed beside it, five — measured on 3.13, 3.14, 3.14t, 3.15 and
+3.15t. 3.13t does not specialise and reports five either way
+
+discovery answers `PY_START` with `DISABLE` the first time a code object runs,
+which is what let the `RESUME` be specialised: the breakpoint stopped on the
+first call and never again
+
+so a breakpoint **on the line a frame starts on** keeps `PY_START` armed on that
+code object for as long as it is set. the rule is about the line and not about
+functions written on one line: a lambda, a generator, a generator expression, a
+coroutine, a class body and a closure are all the same case, and `a_breakpoint_on_the_line_a_frame_starts_on_fires_on_every_call`
+counts the stops in each. a breakpoint on any other line of the same code does
+not ask for it
+
+the same holds wherever every line of the program is wanted — a stopped world, a
+pause and the [trail](trail.md) — so no `PY_START` is disabled while one of them
+is on. a step needs nothing more: it follows a frame the agent has just been
+told about, whose `RESUME` has not run again since
+
+which line a frame starts on is read off the line table: it is the first line
+the table gives, because whatever cpython puts before the `RESUME` is on the
+same line or on none. 3.15 puts a generator expression's `RESUME` on no line,
+which hides nothing, and there the rule keeps a `PY_START` it did not need.
+`the_first_line_a_line_table_gives_is_the_one_the_frame_starts_on` holds that
+against the standard library
+
 ## conditions, hit counts and logpoints
 
 a breakpoint carries three optional things beyond its location, and they are
@@ -520,18 +556,22 @@ thread is kept off a fork, is on the [threads](threads.md) page
 
 with breakpoints set, the steady state is:
 
-- `PY_START` fires once per code object, natively, and returns `DISABLE`
+- `PY_START` fires once per code object, natively, and returns `DISABLE` — but
+    for code with a breakpoint on
+    [the line its frames start on](#a-line-the-frame-starts-on), where it fires
+    on every call
 - the code objects that hold a breakpoint have `LINE` enabled *locally*, via
     `set_local_events`. every other code object in the program has no line
     instrumentation at all
 - inside an instrumented code object, a line that is not a breakpoint returns
     `DISABLE` the first time it is reached and is never offered again
 
-so the cost is bounded by the number of *distinct lines executed once* in the
-handful of code objects that hold a breakpoint, not by the number of lines
-executed. `a_breakpoint_fires_on_every_pass_over_the_line` is what stops that
-optimisation from eating the answer: the lines around a breakpoint are disabled
-and the breakpoint still fires on every pass
+so apart from the calls of code whose starting line holds a breakpoint, the cost
+is bounded by the number of *distinct lines executed once* in the handful of code
+objects that hold a breakpoint, not by the number of lines executed.
+`a_breakpoint_fires_on_every_pass_over_the_line` is what stops that optimisation
+from eating the answer: the lines around a breakpoint are disabled and the
+breakpoint still fires on every pass
 
 neither callback materialises a frame to decide whether a line is interesting:
 that needs the code object's address and a line number, and nothing about the

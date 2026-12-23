@@ -106,6 +106,12 @@ the middle row is [the whole architecture](breakpoints.md#what-it-costs) in one
 number: six callbacks for nine hundred thousand line executions. recording needs
 every one of them, and that is about **4×** a bare run for the delivery alone
 
+starting it calls `restart_events()`, because a line the interpreter was told to
+forget before the recording began would be missing from it, and no function's
+start is forgotten while it is on:
+[the line a frame starts on](breakpoints.md#a-line-the-frame-starts-on) is
+reported only while its start is
+
 so it is **off by default**, turned on for a region of a run rather than a
 session, and both front ends say so when it starts — DAP on the `important`
 console category, MCP in the answer's own words

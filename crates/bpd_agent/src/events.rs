@@ -251,10 +251,13 @@ pub(crate) struct Local {
     pub(crate) py_return: bool,
     /// every entry into it is reported
     ///
-    /// `PY_START` is armed globally for code object discovery, and **locally**
-    /// for the two code objects the django template hooks are on — where the
-    /// question is not "has this code object been seen" but "which node is
-    /// about to render", which is a different question about every call
+    /// `PY_START` is armed globally for code object discovery, which answers
+    /// `DISABLE` the first time a code object is seen. asking for it **here**
+    /// is what stops that answer, and two things do: the code objects the
+    /// django template hooks are on, where the question is "which node is about
+    /// to render" on every call, and one with a breakpoint on the line its
+    /// frames start on, whose `LINE` cpython reports only while its start is
+    /// instrumented — see [`crate::breakpoints::local`]
     pub(crate) py_start: bool,
 }
 

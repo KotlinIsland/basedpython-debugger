@@ -229,6 +229,11 @@ pub(crate) struct Unit {
     pub(crate) first_line: u32,
     /// every executable line, and the first instrumentable offset for each
     pub(crate) lines: BTreeMap<u32, u32>,
+    /// the line its frames start on, which is the line of its `RESUME` when
+    /// that has one — 3.15 gives a generator expression's none
+    ///
+    /// `None` for a module, whose `RESUME` cpython puts on line 0
+    pub(crate) starts_on: Option<u32>,
     /// whether this is code the program holds, rather than code bpd compiled
     /// from the file to see its whole structure — see [`recompiled`]. only a
     /// live unit is ever armed
@@ -404,8 +409,14 @@ fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
     let first_line: u32 = code.getattr("co_firstlineno")?.extract()?;
 
     let mut lines: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut starts_on = None;
     for entry in code.call_method0("co_lines")?.try_iter()? {
         let (start, _end, line): (u32, u32, Option<u32>) = entry?.extract()?;
+
+        // the table is in offset order, and what cpython puts before the
+        // `RESUME` is on its line or on none — see
+        // `the_first_line_a_line_table_gives_is_the_one_the_frame_starts_on`
+        starts_on = starts_on.or(line);
 
         // an entry with no line is bytecode the compiler could not attribute to
         // one. line 0 is cpython's way of saying the same thing for a module's
@@ -429,6 +440,7 @@ fn inspect(code: &Bound<'_, PyAny>) -> PyResult<(String, Unit)> {
             qualname,
             first_line,
             lines,
+            starts_on: starts_on.filter(|line| *line > 0),
             live: true,
         },
     ))
