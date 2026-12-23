@@ -14,7 +14,10 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use bpd_core::python::Capabilities;
-use bpd_core::{Again, Binding, FrameId, Restarted, Running, SourceBreakpoint, Stop, StopReason};
+use bpd_core::{
+    Again, Binding, Blocked, FrameId, Refusal, Restarted, Running, SourceBreakpoint, Stop,
+    StopReason, Unresettable,
+};
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
 
@@ -542,6 +545,102 @@ fn a_discarded_frame_that_held_a_block_open_says_its_cleanup_did_not_run() {
         1,
         "one context manager was left open by the discarded frame: {ran}"
     );
+}
+
+/// frames entered from native code, whose forced return it would be handed
+///
+/// `key` falls off its end for a large argument, so its clean exit returns
+/// `None`, which `sorted` cannot compare. every function records that it ran, so
+/// an unwind that let the native code carry on shows in what the program did
+const THROUGH_NATIVE: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+
+
+def key(n):
+    RAN.append(("key", n))
+    keyed = n
+    if keyed < 5:
+        return keyed * 1
+
+
+class Built:
+    def __init__(self, n):
+        RAN.append(("built", n))
+        self.n = n
+
+
+def sorts():
+    RAN.append("sorts")
+    got = sorted([2, 1], key=key)
+    after = got
+
+
+def maps():
+    RAN.append("maps")
+    got = list(map(Built, [1, 2]))
+    after = got
+
+
+def constructs():
+    RAN.append("constructs")
+    got = Built(3)
+    after = got
+
+
+sorts()
+maps()
+constructs()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn an_unwind_never_forces_a_return_into_native_code() {
+    for (caller, called, line) in [
+        ("sorts", "key", "    keyed = n"),
+        ("maps", "Built.__init__", "        self.n = n"),
+        ("constructs", "Built.__init__", "        self.n = n"),
+    ] {
+        let fixture = Fixture::new(&format!("reset_through_native_{caller}"), THROUGH_NATIVE);
+        let mut debuggee = launch(&fixture);
+        let stack = loop {
+            held_at(
+                &mut debuggee,
+                &fixture.path(),
+                line_of(THROUGH_NATIVE, line),
+            );
+            let stack = debuggee.the_stack(None).expect("the stack was answered");
+            if stack.frames[1].name() == caller {
+                break stack;
+            }
+        };
+        assert_eq!(stack.frames[0].name(), called);
+
+        let restarted = debuggee.restart_frame(stack.frames[1].id, Again::Either);
+        let Err(bpd_engine::Error::Session(bpd_core::Error::Refused {
+            reason:
+                Refusal::NotRestartable {
+                    reason:
+                        Blocked::InPlace(Unresettable::AFrameAboveWasCalledThroughNative { function }),
+                    ..
+                },
+        })) = &restarted
+        else {
+            panic!("`{caller}` was not refused for the native call above it: {restarted:?}");
+        };
+        assert_eq!(function, called);
+
+        // the refusal is the safe half. this is the claim: the program goes on
+        // as though nobody had asked
+        to_exit(&mut debuggee);
+        assert_eq!(
+            recorded(&fixture),
+            "['sorts', ('key', 2), ('key', 1), 'maps', ('built', 1), ('built', 2), \
+             'constructs', ('built', 3)]",
+            "the refused unwind of `{caller}` changed what the program ran"
+        );
+    }
 }
 
 /// wait for the next stop, which is where an unwind put the thread

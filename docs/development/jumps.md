@@ -351,8 +351,8 @@ clean exit, and `AFrameAboveHasNoCleanExit` is a frame that has none. and the
 **target** must reach another line after its call returns — `return helper()`,
 and a body that is only `helper()`, are `NoLineFollowsTheCall`
 
-that last one is worth stating precisely, because the obvious reading of it is
-wrong. since a step out lands on an `INSTRUCTION` event in the caller — see
+`NoLineFollowsTheCall` is worth stating precisely, because the obvious reading of
+it is wrong. since a step out lands on an `INSTRUCTION` event in the caller — see
 [stepping](stepping.md) — bpd *does* get control in such a frame when the call
 comes back, before any of the tail runs. the moment exists. what does not exist
 is permission to **move** the frame from it: `frame_lineno_set_impl` in cpython's
@@ -366,6 +366,37 @@ a body with nothing after its call has none of those left in it — `POP_TOP` an
 `RETURN_CONST` are neither a line nor a branch — so the refusal is cpython's
 rather than bpd's, and the message says so. `a_frame_whose_call_is_its_last_statement_says_cpython_will_not_move_it`
 is the acceptance
+
+#### native code between two frames
+
+`f_back` steps over native code, so a frame `sorted` called as its `key` has the
+frame that called `sorted` as its `f_back`. every other question here is asked of
+the two python frames and none of them sees what is between
+
+a forced return there goes into the native code, which carries on. measured on
+3.14, held in the first `key` of `sorted([2, 1], key=key)`:
+
+| what `key` was forced to return | what happened                                                             |
+| ------------------------------- | ------------------------------------------------------------------------- |
+| its argument                    | `sorted` called `key` again, so the program ran during the unwind         |
+| `None`                          | the same, and then `sorted` raised `TypeError` and the program died of it |
+
+so every frame above the target has to have been called by the next one down
+**directly**, read off the interpreter's own `previous` link the way
+[not called directly](#the-other-four-refusals) is, and one that was not is
+`AFrameAboveWasCalledThroughNative`. it is decided with the rest of the chain, so
+nothing has moved, and the stack says `restartable: false` for every frame below
+it. the frame native code called can still be run again itself, because that
+never returns into anything
+
+**this refuses the caller of a class whose `__init__` is held too**, and that one
+used to work: `None` is what an `__init__` returns anyway. it is given up because
+the frame cannot say which case it is. `list(map(C, items))` enters an `__init__`
+from native code with the same `f_back` as `C()` does, and there `map` goes on to
+build the next object
+
+`an_unwind_never_forces_a_return_into_native_code` is the acceptance, and it
+checks what the program ran rather than what `bpd` said
 
 ## what a restart really is
 

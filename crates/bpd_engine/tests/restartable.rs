@@ -284,6 +284,44 @@ def main():
 main()
 "#;
 
+/// a stack with native code between two of its frames
+///
+/// `by_sorted`'s line only stores into a local of its own after the call, and a
+/// line follows it, so nothing but the `sorted` between it and `leaf` stands in
+/// its way — and in the way of `outer` below it
+const THROUGH_NATIVE: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+
+
+def leaf(n):
+    RAN.append(("leaf", n))
+    here = n
+    return here
+
+
+def by_sorted(n):
+    got = sorted([n], key=leaf)
+    after = got
+    return after
+
+
+def outer(n):
+    got = by_sorted(n)
+    after = got
+    return after
+
+
+def main():
+    got = outer(1)
+    RAN.append(("main", got))
+    (HERE / "ran.txt").write_text(repr(RAN))
+
+
+main()
+"#;
+
 #[test]
 fn every_frame_of_a_stack_is_restartable_exactly_when_the_restart_takes_it_up() {
     // the shapes each fixture was written to have, so a sweep that agreed with
@@ -310,6 +348,16 @@ fn every_frame_of_a_stack_is_restartable_exactly_when_the_restart_takes_it_up() 
             ("middle", true),
             ("rebinds", false),
             ("outer", true),
+        ],
+    );
+    agrees_on_every_frame(
+        "through_native",
+        THROUGH_NATIVE,
+        &[
+            ("leaf", true),
+            ("by_sorted", false),
+            ("outer", false),
+            ("main", false),
         ],
     );
 }
