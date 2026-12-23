@@ -286,6 +286,17 @@ in a bare interpreter. on a free-threaded build another thread can execute that
 code object between the two calls and miss a breakpoint, and a missed breakpoint
 is not a price this project pays for a faster step
 
+a step that begins to wait for a frame to be **entered** part way through
+restarts them again. nothing waited for one until then, so every function called
+on the way answered `DISABLE` for its start. a step out through a library is the
+one that does it: it lands in the program's code that the library calls next, and
+that may be a function the program called while the step was still leaving it —
+`with_just_my_code_a_step_out_lands_in_a_callback_the_program_called_on_the_way`.
+a restart waits for its fresh frame the same way, once the caller is rewound, and
+a finaliser may have called the same function before that —
+`a_rewind_lands_in_a_function_that_was_called_while_its_frame_was_forced_out`.
+both go through `armed::wait_for_a_frame`
+
 ### nothing disables a line while anything is stepping
 
 `DISABLE` is **process wide**. a line reported on one thread and disabled there
