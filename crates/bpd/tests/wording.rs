@@ -78,7 +78,11 @@ fn gaps(line: &str) -> Option<usize> {
     None
 }
 
-/// which part of each line is inside a string literal
+/// each part of a line that is inside a string literal, with the line's number
+///
+/// two literals on one line are two entries. joined, the end of one and the
+/// indentation a second one opens with would read as a gap in a sentence that
+/// nobody wrote
 ///
 /// a scanner rather than "does the line have a quote in it", because the
 /// sentences worth checking are the long ones and a long one is written across
@@ -126,7 +130,6 @@ fn inside_strings(text: &str) -> Vec<(usize, String)> {
         // wrong answer, and every message in this workspace has one
         let characters: Vec<char> = line.chars().collect();
         let mut at = 0;
-        let mut content = String::new();
         let mut from = 0;
 
         while at < characters.len() {
@@ -143,7 +146,7 @@ fn inside_strings(text: &str) -> Vec<(usize, String)> {
                     if characters[at] == '\\' {
                         at += 2;
                     } else if characters[at] == '"' {
-                        content.extend(&characters[from..at]);
+                        found.push((number + 1, characters[from..at].iter().collect()));
                         open = None;
                         at += 1;
                     } else {
@@ -170,13 +173,30 @@ fn inside_strings(text: &str) -> Vec<(usize, String)> {
         // a plain literal still open at the end of the line carries on to the
         // next, and the rest of this line is its content
         if matches!(open, Some(Open::Plain)) {
-            content.extend(&characters[from.min(characters.len())..]);
-        }
-        if !content.is_empty() {
-            found.push((number + 1, content));
+            let rest = &characters[from.min(characters.len())..];
+            found.push((number + 1, rest.iter().collect()));
         }
     }
     found
+}
+
+#[test]
+fn a_gap_is_one_inside_a_literal_and_not_one_between_two() {
+    let found = |text: &str| -> Vec<usize> {
+        inside_strings(text)
+            .into_iter()
+            .filter(|(_, content)| gaps(content).is_some())
+            .map(|(number, _)| number)
+            .collect()
+    };
+
+    assert_eq!(found(r#"("sorts", "key", "    keyed = n")"#), [0_usize; 0]);
+    assert_eq!(found(r#"("sorts", "the frame    above it")"#), [1]);
+    // the middle of a literal written across lines carries no quote of its own
+    let wrapped = r#"say("one \
+  two    three \
+  four")"#;
+    assert_eq!(found(wrapped), [2]);
 }
 
 #[test]
