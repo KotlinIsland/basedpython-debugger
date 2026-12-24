@@ -665,6 +665,9 @@ fn on_line<'py>(
         // thread parked in the code object's critical section — is applied
         // before this `DISABLE` and so undone by it. the window is written up
         // in the threads doc; it is not closable from here
+        if attributes::begins_a_line_here(python, code.as_ptr() as usize)? {
+            return Ok(python.None().into_bound(python));
+        }
         return Ok(events::disable(python));
     }
 
