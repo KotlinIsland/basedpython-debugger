@@ -144,3 +144,9 @@ opt-level = 3
 
 [profile.dev.package.memchr]
 opt-level = 3
+
+# every launch and every attach hashes the whole agent to name its cache entry:
+# 0.6s of cpu unoptimised and 6ms optimised, which on a busy machine was thirty
+# seconds of a test that had a minute
+[profile.dev.package.sha2]
+opt-level = 3
