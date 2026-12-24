@@ -84,15 +84,24 @@ thread_local! {
     static PUT_BACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// the frame a thread is held in was moved by a jump, which is not told of the line
-/// it goes to — the one it is at the top of included
-pub(crate) fn moved_by_a_jump() {
-    PUT_BACK.set(false);
-}
-
 /// whether an offset is where a frame's body has its `RESUME`
 pub(crate) fn at_its_resume(code: &Bound<'_, PyAny>, at: u32) -> PyResult<bool> {
     Ok(bytecode::body(code)?.is_some_and(|body| body.resume == at))
+}
+
+/// whether the line a frame is on is the one its body begins with, and still ahead
+///
+/// true of a function written on one line that stands at its `RESUME`, whichever way
+/// it was sent there. the line is announced when the frame gets to it, for as long as
+/// its start is instrumented — which a breakpoint on it sees to, see
+/// [`crate::breakpoints::local`]
+pub(crate) fn has_its_line_ahead(frame: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let code = frame.getattr("f_code")?;
+    let Some(body) = bytecode::body(&code)? else {
+        return Ok(false);
+    };
+    Ok(at(frame)? == body.resume
+        && bytecode::line_at(&code, body.resume)? == bytecode::line_at(&code, body.first)?)
 }
 
 /// have the line a frame begins on announced to it, as this thread is let go
@@ -105,14 +114,7 @@ pub(crate) fn have_its_line_announced(python: Python<'_>) -> PyResult<()> {
     if !PUT_BACK.take() {
         return Ok(());
     }
-    let frame = events::current_frame(python)?;
-    let code = frame.getattr("f_code")?;
-    let Some(body) = bytecode::body(&code)? else {
-        return Ok(());
-    };
-    if at(&frame)? == body.resume
-        && bytecode::line_at(&code, body.resume)? == bytecode::line_at(&code, body.first)?
-    {
+    if has_its_line_ahead(&events::current_frame(python)?)? {
         events::restart(python)?;
     }
     Ok(())

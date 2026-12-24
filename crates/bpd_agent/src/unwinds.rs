@@ -258,9 +258,15 @@ impl Drop for Awaiting {
 }
 
 /// what the landings in the process want of one code object
+///
+/// `LINE` as well, which nothing here reads: giving the landing's tool back takes it
+/// off in the line's own event, and cpython 3.13 then leaves out the `INSTRUCTION` of
+/// the instruction the line begins with — see [`crate::attributes::local`]
 pub(crate) fn local(address: usize) -> events::Local {
+    let awaited = awaited().contains_key(&address);
     events::Local {
-        instruction: awaited().contains_key(&address),
+        line: awaited,
+        instruction: awaited,
         ..events::Local::default()
     }
 }

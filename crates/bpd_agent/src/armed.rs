@@ -127,6 +127,19 @@ fn republish() {
     );
 }
 
+/// have one thread's operation wait for a frame to be entered from here on
+///
+/// until now nothing had to be waiting for one, so the start of every function
+/// called since the operation was armed may have answered `DISABLE` — and the
+/// frame it waits for may be of one of those. so the locations go back, after
+/// the flag that stops the next start from being forgotten is up
+///
+/// the caller refreshes the global events afterwards, which is what arms them
+pub(crate) fn wait_for_a_frame(python: Python<'_>, thread: u64) -> PyResult<()> {
+    amend(thread, |interest| interest.entering = true);
+    restart_locations(python)
+}
+
 /// put the interpreter's disabled locations back, for an operation being armed
 ///
 /// a location that has already run told the interpreter never to offer it

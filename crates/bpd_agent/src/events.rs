@@ -251,10 +251,13 @@ pub(crate) struct Local {
     pub(crate) py_return: bool,
     /// every entry into it is reported
     ///
-    /// `PY_START` is armed globally for code object discovery, and **locally**
-    /// for the two code objects the django template hooks are on — where the
-    /// question is not "has this code object been seen" but "which node is
-    /// about to render", which is a different question about every call
+    /// `PY_START` is armed globally for code object discovery, which answers
+    /// `DISABLE` the first time a code object is seen. asking for it **here**
+    /// is what stops that answer, and two things do: the code objects the
+    /// django template hooks are on, where the question is "which node is about
+    /// to render" on every call, and one with a breakpoint on the line its
+    /// frames start on, whose `LINE` cpython reports only while its start is
+    /// instrumented — see [`crate::breakpoints::local`]
     pub(crate) py_start: bool,
 }
 
@@ -409,6 +412,16 @@ pub(crate) fn watch_globally(python: Python<'_>, wanted: Global) -> PyResult<()>
 /// that lands in either window finds a code object listed that has nothing on
 /// it, and clearing that one is a no-op — the other order would lose one that
 /// really was armed
+///
+/// a return is asked for **with `LINE`** before it is asked for without. cpython
+/// keeps the instruction a line starts with beside the `INSTRUMENTED_LINE` it
+/// puts there, and runs the one it kept when the line's event is over. taking
+/// `LINE` off leaves that copy as it was, and a return asked for afterwards is
+/// written over the instruction and not the copy — so a thread inside the event
+/// of a line whose first instruction returns, which is where a step out is asked
+/// for, would return without saying so. `LINE` put on again makes the copy again
+/// from what is instrumented now. the mask only grows and then loses `LINE`, so
+/// nothing another thread is waiting for is off in between
 pub(crate) fn watch_locally(
     python: Python<'_>,
     code: &Bound<'_, PyAny>,
@@ -439,10 +452,11 @@ pub(crate) fn watch_locally(
         }
     }
 
-    handles
-        .set_local_events
-        .bind(python)
-        .call1((DEBUGGER_TOOL_ID, code, events))?;
+    let set_local_events = handles.set_local_events.bind(python);
+    if wanted.py_return && !wanted.line {
+        set_local_events.call1((DEBUGGER_TOOL_ID, code, events | handles.line))?;
+    }
+    set_local_events.call1((DEBUGGER_TOOL_ID, code, events))?;
 
     if events == 0 {
         let mut armed = armed_locally();

@@ -51,6 +51,17 @@ pub(crate) fn log(record: LogRecord) {
     attach::send(&FromAgent::Logged { record });
 }
 
+/// whether every line the program runs is wanted, whichever code it is in
+///
+/// what arms `LINE` for the whole program, and so what keeps every location
+/// from being forgotten while it is: a line one thread has no use for is one
+/// another thread is to be caught at, or one the trail has to have. the same
+/// goes for a `PY_START`, because cpython reports the line a frame starts on
+/// only while that is instrumented — see [`breakpoints::local`]
+pub(crate) fn every_line_wanted() -> bool {
+    world::parking() || pause::pausing() || crate::trail::recording()
+}
+
 /// put the global instrumentation back to what the session currently needs
 ///
 /// `set_events` replaces the whole mask, so everything that can be armed
@@ -89,7 +100,7 @@ pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
         python,
         events::Global {
             py_start: true,
-            line: world::parking() || pause::pausing() || crate::trail::recording(),
+            line: every_line_wanted(),
             py_unwind: following
                 || exceptions::uncaught_armed()
                 || watches::wants_exits()
@@ -288,6 +299,12 @@ pub(crate) fn about_the_process(python: Python<'_>, request: FromEngine) -> PyRe
             // the instrumentation follows the mode: recording arms `LINE` for
             // the whole program, and stopping takes it off again
             refresh_events(python)?;
+            // a line or a start the interpreter was told to forget before now
+            // is one the trail would leave out, and arming `LINE` globally does
+            // not undo that
+            if on {
+                events::restart(python)?;
+            }
             attach::send(&FromAgent::Recording { on, held, dropped });
         }
         FromEngine::Trail => {

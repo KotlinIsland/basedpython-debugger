@@ -99,6 +99,25 @@ in the armed code, an instruction that uses no watched name answers `DISABLE`
 and is not offered again. one that uses the name is offered every time, because
 the next object it is used on may be a watched one
 
+it has `LINE` on as well, and that is for the use a line **begins** with: a chain
+in brackets with `a` on one line and `.b` on the next begins the second line with
+the read
+
+cpython keeps the instruction a line begins with beside the line's own, and on
+3.13 its `INSTRUCTION` event goes missing when `LINE` comes off that place before
+the line's event is over. three things did that, and each lost the use:
+
+- the breakpoint was set while a thread was held on that line, by a breakpoint, a
+    step or a pause, and asked for instructions without lines
+- the breakpoint was set while a thread was held there by a data breakpoint, and
+    the line was answered with `DISABLE` as it went on
+- the function had a breakpoint on some other line, so every line of it was
+    reported once and then forgotten
+
+so `LINE` stays on for as long as the attribute is watched, and a line that
+begins with a use is never forgotten. every other line still is. 3.14 and later
+report the use either way, and are asked the same thing
+
 the operand stack is read out of cpython's own frame, whose layout bpd measures
 before it trusts it. on an interpreter where the measurement does not hold, the
 breakpoint is refused
@@ -130,5 +149,6 @@ loop that reads one attribute a million times:
 - a use of the watched **name** costs about 280 ns, whichever class it turns out
     to be on. a breakpoint on `Unrelated.hot` made a loop reading `watched.hot` ten
     times slower without stopping once, so a common name in a hot loop is felt
+- a line that begins with a use has its line event offered every time as well
 - a stop and a resume over DAP is about half a millisecond when the machine is
     quiet enough to say

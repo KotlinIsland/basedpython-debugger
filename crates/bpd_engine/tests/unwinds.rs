@@ -1195,6 +1195,61 @@ f(True, [])
     to_exit(&mut debuggee);
 }
 
+/// the first instruction of the line can be the last the frame runs. cpython 3.13
+/// leaves the event of that one out when `LINE` comes off in the line's own event,
+/// which is what giving the landing's tool back does — unless something else wants
+/// the line, so the breakpoint is set where the exception is raised, which is no
+/// line. and unless the frame is moved, so it is a module, which is put back at the
+/// line itself
+#[test]
+fn a_line_whose_first_instruction_raises_is_over_when_it_has() {
+    let program = "import pathlib
+inner = pathlib.Path(__file__).parent / 'inner.py'
+inner.write_text('h()')
+code = compile(inner.read_text(), str(inner), 'exec')
+def g():
+    globals().pop('h')
+    return 1  # here
+for i in range(3):
+    h = g
+    try: exec(code)
+    except NameError: pass
+";
+    let fixture = Fixture::new("landing_raises", program);
+    let inner = fixture
+        .path()
+        .parent()
+        .expect("a program is in a directory")
+        .join("inner.py");
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(program));
+    let (_, reset) = unwound(&mut debuggee, 1);
+    assert_eq!(
+        (reset.frame.function.as_str(), reset.frame.line),
+        ("<module>", 1)
+    );
+    debuggee
+        .set_exception_breakpoints(true, false)
+        .expect("the exception breakpoints were set");
+    let stop = went_on(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Raised { error, .. } if error.kind == "NameError"),
+        "{:?}",
+        stop.reason
+    );
+    debuggee
+        .set_exception_breakpoints(false, false)
+        .expect("the exception breakpoints were cleared");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(2, inner, 1)])
+        .expect("the breakpoint request was answered");
+    for i in 1..3 {
+        went_on(&mut debuggee);
+        assert_eq!(evaluated(&mut debuggee, "i"), i.to_string());
+    }
+    to_exit(&mut debuggee);
+}
+
 /// what `bpd_agent`'s `unwinds.rs` rests on to know that a line is
 /// over: the instruction the line begins with is told of, armed as late as it is and
 /// whether or not the tool was told of the line
@@ -1443,38 +1498,53 @@ log(ids())
     assert_eq!(read(&fixture), ["[None, None, None, None, 'mine']"]);
 }
 
-/// a jump is not told of the line it goes to, and that is so of a frame that had just
-/// been put back there as well
+/// a jump is not told of the line it goes to, but a function written on one line is
+/// sent to where it starts, and that line is still ahead of it. so the breakpoint on
+/// it fires, whether or not the frame had just been reset, and is not said not to
 #[test]
-fn a_jump_after_a_reset_says_what_happens_to_the_breakpoint_on_its_line() {
+fn a_jump_to_the_line_a_function_starts_on_is_told_of_the_line() {
     let program = "def g(n):\n    return n  # here\ndef f(n): return g(n)  # one line\nf(1)\n";
-    let fixture = Fixture::new("jump_after_a_reset", program);
-    let mut debuggee = launch(&fixture);
-    let one_line = line_of(program, "# one line");
-    debuggee
-        .set_breakpoints(vec![
-            SourceBreakpoint::at(1, fixture.path(), one_line),
-            SourceBreakpoint::at(2, fixture.path(), here(program)),
-        ])
-        .expect("the breakpoint request was answered");
-    while frames(&mut debuggee)[0].name() != "f" {
+    for reset in [false, true] {
+        let fixture = Fixture::new(&format!("jump_to_the_start_{reset}"), program);
+        let mut debuggee = launch(&fixture);
+        let one_line = line_of(program, "# one line");
+        debuggee
+            .set_breakpoints(vec![
+                SourceBreakpoint::at(1, fixture.path(), one_line),
+                SourceBreakpoint::at(2, fixture.path(), here(program)),
+            ])
+            .expect("the breakpoint request was answered");
+        while frames(&mut debuggee)[0].name() != "f" {
+            went_on(&mut debuggee);
+        }
+        if reset {
+            let id = frames(&mut debuggee)[0].id;
+            debuggee
+                .restart_frame(id, Again::InPlace)
+                .expect("the restart was answered");
+        }
+        let id = frames(&mut debuggee)[0].id;
+        let jumped = debuggee
+            .set_next_statement(id, one_line)
+            .expect("the frame was asked to move");
+        assert!(
+            matches!(&jumped.outcome, bpd_core::Jump::Moved { unannounced, .. } if unannounced.is_empty()),
+            "{jumped:?}"
+        );
         went_on(&mut debuggee);
+        assert_eq!(
+            frames(&mut debuggee)[0].name(),
+            "f",
+            "after a reset: {reset}"
+        );
+        went_on(&mut debuggee);
+        assert_eq!(
+            frames(&mut debuggee)[0].name(),
+            "g",
+            "after a reset: {reset}"
+        );
+        to_exit(&mut debuggee);
     }
-    let id = frames(&mut debuggee)[0].id;
-    debuggee
-        .restart_frame(id, Again::InPlace)
-        .expect("the restart was answered");
-    let id = frames(&mut debuggee)[0].id;
-    let jumped = debuggee
-        .set_next_statement(id, one_line)
-        .expect("the frame was asked to move");
-    assert!(
-        matches!(&jumped.outcome, bpd_core::Jump::Moved { unannounced, .. } if unannounced == &[1]),
-        "{jumped:?}"
-    );
-    went_on(&mut debuggee);
-    assert_eq!(frames(&mut debuggee)[0].name(), "g");
-    to_exit(&mut debuggee);
 }
 
 /// a function on one line begins again on the line it is on, which cpython announces

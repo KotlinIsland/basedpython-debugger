@@ -29,6 +29,7 @@
 //! an instruction of armed code that uses no watched name answers `DISABLE`, so
 //! it is offered once. one that uses the name on some unrelated object is never
 //! forgotten, because the next pass may use it on a watched one
+//! — and neither is the line it begins, when it begins one: see [`local`]
 //!
 //! ## which class
 //!
@@ -110,12 +111,22 @@ pub(crate) fn armed() -> bool {
 }
 
 /// what the watched attributes want of one code object
+///
+/// its lines as well as its instructions, and nothing here reads the lines.
+/// cpython 3.13 runs the instruction a line begins with from what it kept
+/// beside `INSTRUMENTED_LINE`, and leaves its `INSTRUCTION` event out when
+/// `LINE` has come off that place by the end of the line's own event. a thread
+/// is held in that event when a breakpoint is set, so instructions asked for on
+/// their own would lose the use it is about to make. [`begins_a_line_here`] is
+/// the other way `LINE` comes off
 pub(crate) fn local(address: usize) -> events::Local {
+    let uses = armed()
+        && read()
+            .as_ref()
+            .is_some_and(|state| state.armed.contains_key(&address));
     events::Local {
-        instruction: armed()
-            && read()
-                .as_ref()
-                .is_some_and(|state| state.armed.contains_key(&address)),
+        line: uses,
+        instruction: uses,
         ..events::Local::default()
     }
 }
@@ -326,6 +337,21 @@ pub(crate) fn here(address: usize, offset: u32) -> Here {
     sites
         .get(&offset)
         .map_or(Here::Nothing, |site| Here::Used(site.clone()))
+}
+
+/// whether the line this thread is being offered begins with a use
+///
+/// such a line is never answered with `DISABLE`: that takes `LINE` off in the
+/// line's own event, and 3.13 then runs the use without reporting it — see
+/// [`local`]. in a `LINE` event the frame is at the line's first instruction
+pub(crate) fn begins_a_line_here(python: Python<'_>, address: usize) -> PyResult<bool> {
+    if matches!(here(address, 0), Here::NotMine) {
+        return Ok(false);
+    }
+    let offset: u32 = events::current_frame(python)?
+        .getattr("f_lasti")?
+        .extract()?;
+    Ok(matches!(here(address, offset), Here::Used(_)))
 }
 
 /// a use of an attribute some breakpoint is on, about to happen

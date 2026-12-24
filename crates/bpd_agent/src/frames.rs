@@ -1448,10 +1448,7 @@ impl<'py> Stopped<'py> {
         };
         // straight after the move, before anything reads `sys.exception()`
         let discarding = match moved {
-            Ok(()) => {
-                inplace::moved_by_a_jump();
-                handled::named(self.python, &leaving.moved(&frame)?)
-            }
+            Ok(()) => handled::named(self.python, &leaving.moved(&frame)?),
             Err(_) => Vec::new(),
         };
 
@@ -1472,7 +1469,11 @@ impl<'py> Stopped<'py> {
                 // against the line the frame is on now rather than the line that
                 // was asked for. they are the same line, and one of them is a
                 // reading and the other is an expectation
-                unannounced: crate::breakpoints::bound_at(code.as_ptr() as usize, landed),
+                unannounced: if inplace::has_its_line_ahead(&frame)? {
+                    Vec::new()
+                } else {
+                    crate::breakpoints::bound_at(code.as_ptr() as usize, landed)
+                },
                 discarding,
             },
             Err(error) => Jump::Refused {

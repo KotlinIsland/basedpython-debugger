@@ -757,6 +757,129 @@ fn code_already_running_when_the_breakpoint_is_set_is_watched() {
     assert_eq!(lines, [at("# generator"), at("# thread"), at("# after")]);
 }
 
+/// lines whose first instruction is the use, which is the instruction cpython
+/// keeps beside the line's own while the line is being reported
+const BEGINS_WITH_THE_USE: &str = "\
+class A:
+    b = 1
+
+
+def ask(a):
+    one = 1
+    got = (
+        a
+        .b
+        .real
+    )
+    a.b = got + one
+    return (
+        a
+        .b
+    )
+
+
+a = A()
+print(ask(a), ask(a))
+";
+
+/// run to the line that begins with a use, `how` it is reached, watch the
+/// attribute from there, and check the use on that line is the first one seen
+fn watched_from_the_line_it_is_on(module: &str, reach: impl FnOnce(&mut Debuggee, &Fixture)) {
+    let fixture = Fixture::new(module, BEGINS_WITH_THE_USE);
+    let mut debuggee = launch(&fixture.path());
+    reach(&mut debuggee, &fixture);
+    let first = line_of(BEGINS_WITH_THE_USE, ".real") - 1;
+    set(
+        &mut debuggee,
+        vec![using(1, &fixture, "b = 1", WatchAccess::ReadWrite)],
+    );
+    let one_call = [
+        (first, AccessKind::Read),
+        (first + 3, AccessKind::Write),
+        (first + 6, AccessKind::Read),
+    ];
+    assert_eq!(every_use(&mut debuggee), one_call.repeat(2));
+}
+
+#[test]
+fn a_use_that_begins_a_line_is_seen_beside_a_breakpoint_on_another_line() {
+    // the breakpoint on a line is what has the function's lines reported, and a
+    // line nothing is on is one cpython is told to forget
+    let fixture = Fixture::new("attribute_begins_beside", BEGINS_WITH_THE_USE);
+    let mut debuggee = launch(&fixture.path());
+    let first = line_of(BEGINS_WITH_THE_USE, ".real") - 1;
+    set(
+        &mut debuggee,
+        vec![
+            using(1, &fixture, "b = 1", WatchAccess::ReadWrite),
+            SourceBreakpoint::at(9, fixture.path(), line_of(BEGINS_WITH_THE_USE, "one = 1"))
+                .when("False"),
+        ],
+    );
+    let one_call = [
+        (first, AccessKind::Read),
+        (first + 3, AccessKind::Write),
+        (first + 6, AccessKind::Read),
+    ];
+    assert_eq!(every_use(&mut debuggee), one_call.repeat(2));
+}
+
+#[test]
+fn a_use_that_begins_the_line_a_breakpoint_holds_is_seen_when_it_is_watched_from_there() {
+    watched_from_the_line_it_is_on("attribute_begins_breakpoint", |debuggee, fixture| {
+        let line = line_of(BEGINS_WITH_THE_USE, ".real") - 1;
+        let bindings = set(
+            debuggee,
+            vec![SourceBreakpoint::at(9, fixture.path(), line)],
+        );
+        assert!(
+            matches!(bindings[0], Binding::Bound { line: at, .. } if at == line),
+            "{bindings:?}"
+        );
+        match debuggee.run(&mut Unreported).expect("the debuggee ran") {
+            Running::Stopped { stop, .. } => assert!(
+                matches!(stop.reason, StopReason::Breakpoint { line: at, .. } if at == line),
+                "{:?}",
+                stop.reason
+            ),
+            other => panic!("expected the breakpoint, got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn a_use_that_begins_the_line_a_step_landed_on_is_seen_when_it_is_watched_from_there() {
+    watched_from_the_line_it_is_on("attribute_begins_step", |debuggee, fixture| {
+        set(
+            debuggee,
+            vec![SourceBreakpoint::at(
+                9,
+                fixture.path(),
+                line_of(BEGINS_WITH_THE_USE, "one = 1"),
+            )],
+        );
+        debuggee.run(&mut Unreported).expect("the debuggee ran");
+        let wanted = line_of(BEGINS_WITH_THE_USE, ".real") - 1;
+        loop {
+            debuggee
+                .the_step(StepKind::Over)
+                .expect("the step was taken");
+            match debuggee.wait(&mut Unreported).expect("the debuggee ran") {
+                Running::Stopped { stop, .. } => {
+                    let StopReason::Stepped { line, .. } = stop.reason else {
+                        panic!("expected the step to land, got {:?}", stop.reason)
+                    };
+                    assert!(line <= wanted, "the step went past line {wanted}");
+                    if line == wanted {
+                        break;
+                    }
+                }
+                other => panic!("expected the step to land, got {other:?}"),
+            }
+        }
+    });
+}
+
 #[test]
 fn a_breakpoint_set_before_its_module_is_imported_binds_when_it_is() {
     let source = "\
@@ -962,6 +1085,77 @@ loop(A())
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_use_that_begins_the_line_a_write_landed_on_is_seen_when_it_is_watched_from_there() {
+    // the breakpoint in `take` is what has its lines reported, so the write
+    // lands in the line event of the line after it, which begins with a use
+    let source = "\
+class A:
+    b = 1
+
+
+box = {'k': A()}
+
+
+def take():
+    held = box  # held
+    return (
+        held.pop('k')
+        .b
+    )
+
+
+take()
+";
+    let fixture = Fixture::new("attribute_begins_landing", source);
+    let mut debuggee = launch(&fixture.path());
+    set(
+        &mut debuggee,
+        vec![SourceBreakpoint::at(
+            9,
+            fixture.path(),
+            line_of(source, "# held"),
+        )],
+    );
+    let held = match debuggee.run(&mut Unreported).expect("the debuggee ran") {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("{other:?}"),
+    };
+    let watched = debuggee
+        .data_breakpoint_info(
+            FrameId {
+                stop: held.stop,
+                depth: 0,
+            },
+            Target::Expression {
+                expression: "box['k']".to_string(),
+            },
+        )
+        .expect("the place was answered");
+    let Watchable::Place { place } = watched else {
+        panic!("{watched:?}")
+    };
+    debuggee
+        .set_data_breakpoints(vec![DataBreakpoint::on(1, place.id)])
+        .expect("the data breakpoint was answered");
+    match debuggee.run(&mut Unreported).expect("the debuggee ran") {
+        Running::Stopped { stop, .. } => assert!(
+            matches!(stop.reason, StopReason::DataBreakpoint { .. }),
+            "{:?}",
+            stop.reason
+        ),
+        other => panic!("{other:?}"),
+    }
+    set(
+        &mut debuggee,
+        vec![using(1, &fixture, "b = 1", WatchAccess::Read)],
+    );
+    assert_eq!(
+        every_use(&mut debuggee),
+        [(line_of(source, "        .b"), AccessKind::Read)]
+    );
 }
 
 #[test]

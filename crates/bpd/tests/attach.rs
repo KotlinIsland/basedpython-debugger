@@ -679,16 +679,71 @@ fn a_by_program_whose_map_no_longer_matches_its_files_is_refused_and_given_back(
     assert!(target.ended().success());
 }
 
-/// a program whose main thread is inside a long C call when bpd arrives, so the
-/// request waits, and which says afterwards what bpd left in it
+/// a program whose main thread is inside a C call until [`wake`] is called, so a
+/// request written meanwhile waits, and which says afterwards what bpd left in it
+///
+/// opening a fifo blocks until its other end is opened. a sleep of any length
+/// would be a race against how fast `bpd` gets to its request
 #[cfg(unix)]
 const ASLEEP: &str = r#"import os, sys, time
 errors = open("stderr.txt", "w")
 os.dup2(errors.fileno(), 2)
+os.mkfifo("wake")
 print("ready", flush=True)
-time.sleep(5)
+os.close(os.open("wake", os.O_RDONLY))
 print("tool", sys.monitoring.get_tool(0), "agent" if "bpd_agent" in sys.modules else "no agent", flush=True)
 "#;
+
+/// let the main thread of an [`ASLEEP`] program go on, for as long as what this
+/// returns is held
+///
+/// opened for both ends, which never blocks, so a program that has ended fails
+/// the test where it is next asked something rather than hanging it here
+#[cfg(unix)]
+#[must_use]
+fn wake(directory: &Path) -> std::fs::File {
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(directory.join("wake"))
+        .expect("the program made its fifo before it said it was ready")
+}
+
+/// start an attach that stages into `cache`, and return once its request is
+/// waiting in the program
+#[cfg(unix)]
+fn attach_and_wait_for_the_request(bpd: &Path, pid: u32, cache: &Path) -> std::process::Child {
+    let mut waiting = Command::new(bpd)
+        .args(["attach", &pid.to_string()])
+        .env("XDG_CACHE_HOME", cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary was built by the same cargo invocation as this test");
+    let requests = cache.join("bpd").join("attach");
+    let patience = Duration::from_mins(1);
+    let deadline = std::time::Instant::now() + patience;
+    while std::fs::read_dir(&requests).map_or(true, |mut entries| entries.next().is_none()) {
+        if let Some(status) = waiting
+            .try_wait()
+            .expect("the attach is a child of this test")
+        {
+            let output = waiting.wait_with_output().expect("the attach has ended");
+            let (stdout, stderr) = said(&output);
+            panic!("the attach ended with {status} before its request: {stdout}{stderr}");
+        }
+        if std::time::Instant::now() >= deadline {
+            drop(waiting.kill());
+            panic!("bpd wrote no request within {patience:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // the directory is made a moment before the request is written into the
+    // program, and nothing outside either process says when it has been
+    std::thread::sleep(Duration::from_secs(1));
+    waiting
+}
 
 #[cfg(unix)]
 #[test]
@@ -707,27 +762,8 @@ fn an_interrupted_attach_takes_its_request_back_and_leaves_nothing_in_the_progra
         |_| {},
     );
 
-    let mut waiting = Command::new(&bpd)
-        .args(["attach", &target.pid().to_string()])
-        .env("XDG_CACHE_HOME", cache.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary was built by the same cargo invocation as this test");
-    // the request is written and waiting for a main thread that is asleep
+    let mut waiting = attach_and_wait_for_the_request(&bpd, target.pid(), cache.path());
     let requests = cache.path().join("bpd").join("attach");
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    while std::fs::read_dir(&requests).map_or(true, |mut entries| entries.next().is_none()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "bpd wrote no request within 4s"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // the directory is made a moment before the request is written into the
-    // program, and this is about a request that was
-    std::thread::sleep(Duration::from_millis(300));
     let interrupted = Command::new("kill")
         .args(["-INT", &waiting.id().to_string()])
         .status()
@@ -747,7 +783,8 @@ fn an_interrupted_attach_takes_its_request_back_and_leaves_nothing_in_the_progra
     );
 
     // when the main thread wakes there is no request for it to take
-    target.until("tool None no agent", Duration::from_secs(20));
+    let _awake = wake(directory.path());
+    target.until("tool None no agent", Duration::from_mins(1));
     let again = attach_within(&bpd, target.pid(), Duration::from_mins(1));
     let (stdout, stderr) = said(&again);
     assert!(
@@ -819,7 +856,8 @@ fn a_keyboard_interrupt_that_arrives_during_the_attach_is_named_by_the_refusal()
 
 /// a program with subinterpreters made after its main one, so the runtime's
 /// list of interpreters starts with one that is not the main: one idle and one
-/// running on a thread of its own
+/// running on a thread of its own. the loops call only C, for the reason
+/// [`LOOPING`]'s do
 #[cfg(unix)]
 const SUBINTERPRETERS: &str = r#"import os, threading, time
 from concurrent import interpreters
@@ -827,14 +865,14 @@ idle = interpreters.create()
 busy = interpreters.create()
 code = """
 import os, time
-while not os.path.exists("go"):
+while not os.access("go", os.F_OK):
     time.sleep(0.005)
 """
 worker = threading.Thread(target=busy.exec, args=(code,))
 worker.start()
 print("ready", flush=True)
 n = 0
-while not os.path.exists("go"):
+while not os.access("go", os.F_OK):
     n += 1
     time.sleep(0.005)
 worker.join()
@@ -864,8 +902,9 @@ fn a_program_with_subinterpreters_is_attached_to_in_its_main_interpreter() {
         output.status.success(),
         "the newest interpreter is not the program's main one: {stdout}{stderr}"
     );
+    // whichever line of the loop it was sampled on
     assert!(
-        stdout.contains("target.py:16 in <module>"),
+        (14..=16).any(|line| stdout.contains(&format!("target.py:{line} in <module>"))),
         "the main thread is the main interpreter's, in its loop: {stdout}"
     );
     go(directory.path());
@@ -931,16 +970,8 @@ fn a_second_attach_while_a_request_waits_is_refused_and_the_first_attaches() {
         &[],
         |_| {},
     );
-    let pid = target.pid().to_string();
-    let first = Command::new(&bpd)
-        .args(["attach", &pid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary was built by the same cargo invocation as this test");
-    // the first request is written and waiting for the main thread to wake
-    std::thread::sleep(Duration::from_secs(1));
+    let cache = tempfile::tempdir().expect("a temporary directory can be made");
+    let first = attach_and_wait_for_the_request(&bpd, target.pid(), cache.path());
     let second = attach_within(&bpd, target.pid(), Duration::from_secs(20));
     let (stdout, stderr) = said(&second);
     assert!(!second.status.success(), "{stdout}{stderr}");
@@ -948,6 +979,7 @@ fn a_second_attach_while_a_request_waits_is_refused_and_the_first_attaches() {
         stderr.contains("already waiting"),
         "the second attach says another request is waiting: {stderr}"
     );
+    let _awake = wake(directory.path());
     let first = first.wait_with_output().expect("the first attach ends");
     let (stdout, stderr) = said(&first);
     assert!(

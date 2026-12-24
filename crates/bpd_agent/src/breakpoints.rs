@@ -41,6 +41,8 @@ struct Pending {
 struct Armed {
     /// the strong reference that keeps this code object's address unique
     code: Py<PyAny>,
+    /// the line its frames start on — see [`code::Unit::starts_on`]
+    starts_on: Option<u32>,
     /// line -> what the breakpoints bound to it do, smallest id first
     lines: BTreeMap<u32, Vec<Arc<Plan>>>,
 }
@@ -123,12 +125,30 @@ pub(crate) fn bound_at(address: usize, line: u32) -> Vec<u32> {
 ///
 /// half of what the interpreter is told about it — a step being made in the
 /// same code object wants the other half, and `set_local_events` takes one mask
+///
+/// a breakpoint on the line a frame **starts** on wants `PY_START` beside
+/// `LINE`, on every call. cpython reports a line only when the instruction
+/// before it was on another one, and makes one exception for the instruction
+/// that starts a frame: `_Py_call_instrumentation_line` goes on when that is a
+/// `RESUME` or an `INSTRUMENTED_RESUME`. a `RESUME` nothing instruments is
+/// specialised to a `RESUME_CHECK` the first time it runs, which is neither, so
+/// from the next call on the line is never reported. `PY_START` is what keeps
+/// it instrumented — `a_line_the_frame_starts_on_is_reported_only_while_its_start_is`
+///
+/// only that line, so a breakpoint anywhere else in a function costs its calls
+/// nothing
 pub(crate) fn local(address: usize) -> events::Local {
+    let state = read();
+    let Some(armed) = state.armed.get(&address) else {
+        return events::Local::default();
+    };
     events::Local {
-        line: read().armed.contains_key(&address),
+        line: true,
         instruction: false,
         py_return: false,
-        py_start: false,
+        py_start: armed
+            .starts_on
+            .is_some_and(|line| armed.lines.contains_key(&line)),
     }
 }
 
@@ -706,6 +726,7 @@ fn arm_sites(
             .entry(unit.code.as_ptr() as usize)
             .or_insert_with(|| Armed {
                 code: unit.code.clone_ref(python),
+                starts_on: unit.starts_on,
                 lines: BTreeMap::new(),
             });
         let plans = entry.lines.entry(line).or_default();

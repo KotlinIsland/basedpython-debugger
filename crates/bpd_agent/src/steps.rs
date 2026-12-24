@@ -293,7 +293,7 @@ fn go_on_entering(python: Python<'_>, step: &mut Step, whatever_the_kind: bool) 
         return Ok(());
     }
     step.entering = true;
-    armed::amend(step.thread, |interest| interest.entering = true);
+    armed::wait_for_a_frame(python, step.thread)?;
     session::refresh_events(python)
 }
 

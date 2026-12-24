@@ -556,6 +556,98 @@ fn a_step_in_stops_on_the_first_line_of_the_call() {
 }
 
 #[test]
+fn a_step_in_lands_in_a_function_on_one_line_on_every_call() {
+    // it returns a value rather than a constant, because a step out of
+    // `return 1` is a different question: 3.13 has an instruction of its own for
+    // that, and this is about how the frame is entered
+    const ONE_LINE: &str = "def one(value=1): return value  # the callee
+for turn in range(3):
+    one()  # the call
+    after = turn
+";
+    let fixture = Fixture::new("one_line", ONE_LINE);
+    let calling = line_of(ONE_LINE, "one()  # the call");
+    let callee = line_of(ONE_LINE, "# the callee");
+
+    let mut driven = launch(&fixture);
+    held_at(&mut driven, &fixture.path(), calling);
+    for turn in 0..3 {
+        let stop = stepped(&mut driven, StepKind::In);
+        landed_on(&driven, &stop, callee);
+        assert_eq!(function(&mut driven), "one");
+        if turn == 2 {
+            break;
+        }
+        let stop = stepped(&mut driven, StepKind::Out);
+        landed_on(&driven, &stop, calling);
+        for line in [calling + 1, calling - 1, calling] {
+            let stop = stepped(&mut driven, StepKind::Over);
+            landed_on(&driven, &stop, line);
+        }
+    }
+    to_exit(&mut driven);
+}
+
+#[test]
+fn a_step_out_from_the_line_the_frame_returns_on_lands_whatever_it_returns() {
+    // the thread is held at the instruction that returns, which is what each of
+    // these is written for: the step that put it there has let go of the line,
+    // and the step out asks for the return from inside the same line's event
+    const RETURNS: &str = "def one_line(): return 1
+
+def constant():
+    kept = 1
+    return 2
+
+def nothing():
+    kept = 1
+    pass
+
+def spread(value=1):
+    kept = 1
+    return (
+        value
+    )
+
+def value(kept=1):
+    return kept
+
+for turn in range(2):
+    one_line()  # call one_line
+    constant()  # call constant
+    nothing()  # call nothing
+    spread()  # call spread
+    value()  # call value
+    after = turn
+";
+    let fixture = Fixture::new("returns", RETURNS);
+    let mut driven = launch(&fixture);
+    // the function, how many steps over reach its return, and the line that is on
+    for (name, over, returning) in [
+        ("one_line", 0, "def one_line(): return 1"),
+        ("constant", 1, "return 2"),
+        ("nothing", 1, "pass"),
+        ("spread", 2, "return ("),
+        ("value", 0, "return kept"),
+    ] {
+        let calling = line_of(RETURNS, &format!("# call {name}"));
+        held_at(&mut driven, &fixture.path(), calling);
+        let mut stop = stepped(&mut driven, StepKind::In);
+        for _ in 0..over {
+            stop = stepped(&mut driven, StepKind::Over);
+        }
+        landed_on(&driven, &stop, line_of(RETURNS, returning));
+        assert_eq!(function(&mut driven), name);
+
+        let stop = stepped(&mut driven, StepKind::Out);
+        landed_as(&driven, &stop, StepKind::Out);
+        landed_on(&driven, &stop, calling);
+        assert_eq!(function(&mut driven), "<module>", "out of `{name}`");
+    }
+    to_exit(&mut driven);
+}
+
+#[test]
 fn a_step_in_on_a_line_that_calls_nothing_is_a_step_over() {
     let fixture = Fixture::new("program", PROGRAM);
     let plain = line_of(PROGRAM, "stop_here = 1");

@@ -395,3 +395,47 @@ fn a_step_that_kept_only_some_of_a_frames_names_says_so() {
         deepest.held
     );
 }
+
+#[test]
+fn a_trail_has_every_call_of_a_function_on_one_line() {
+    const ONE_LINE: &str = "def one(): return 1  # the callee
+one()
+one()
+begins = 1
+for turn in range(3):
+    one()
+ends = 1
+";
+    let fixture = Fixture::new("one_line", ONE_LINE);
+    let callee = line_of(ONE_LINE, "# the callee");
+    let mut debuggee = launch(&fixture);
+    debuggee
+        .set_breakpoints(vec![
+            SourceBreakpoint::at(1, fixture.path(), line_of(ONE_LINE, "begins = 1")),
+            SourceBreakpoint::at(2, fixture.path(), line_of(ONE_LINE, "ends = 1")),
+        ])
+        .expect("the breakpoints were answered");
+    let to_stop = |debuggee: &mut Debuggee| match debuggee
+        .run(&mut bpd_test::reporting::Unreported)
+        .expect("the debuggee was resumed")
+    {
+        Running::Stopped { .. } => {}
+        other => panic!("expected a breakpoint stop, got {other:?}"),
+    };
+
+    // recording begins after the function has run twice, so the interpreter has
+    // been told to forget both its start and that it has anything to report
+    to_stop(&mut debuggee);
+    debuggee
+        .record(true, bpd_core::Depth::Where)
+        .expect("recording was answered");
+    to_stop(&mut debuggee);
+
+    let went = debuggee.trail().expect("the trail was answered");
+    let lines: Vec<u32> = went.went.iter().map(|step| step.line).collect();
+    assert_eq!(
+        lines.iter().filter(|line| **line == callee).count(),
+        3,
+        "the function was called three times while recording: {lines:?}"
+    );
+}

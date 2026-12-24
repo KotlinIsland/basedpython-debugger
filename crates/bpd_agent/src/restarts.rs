@@ -460,7 +460,7 @@ fn entering(
     // the fresh frame is caught by `PY_START` for the whole program: a frame
     // that does not exist yet cannot be watched for on its code object
     restart.phase = Phase::Entering;
-    armed::amend(restart.thread, |interest| interest.entering = true);
+    armed::wait_for_a_frame(python, restart.thread)?;
     let code = restart.code.bind(python).clone();
     watch(python, &mut restart, &code, false, false)?;
     // and the caller returning, which a call that is its line's last act does

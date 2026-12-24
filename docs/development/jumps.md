@@ -395,7 +395,12 @@ the landing leaves a note of the line it was held at, and the note is good until
 thread runs an instruction. bpd's own id has `INSTRUCTION` on the code for that long:
 armed as the line is announced, it is told of the very instruction the line begins
 with, whether or not it was told of the line, which
-`the_interpreter_tells_of_an_instruction_armed_as_its_line_is_announced` measures
+`the_interpreter_tells_of_an_instruction_armed_as_its_line_is_announced` measures.
+it has `LINE` for as long, because cpython 3.13 leaves that first event out when
+`LINE` comes off in the line's own event, which giving the landing's id back would do.
+when that instruction raises it is the only one the frame runs, and the note would be
+taken for the next call's line.
+`a_line_whose_first_instruction_raises_is_over_when_it_has` is what pins it
 
 nothing about the line itself would do instead. the next call can have the same frame
 at the same address, and a loop comes round to the same line of the same frame.
@@ -418,6 +423,12 @@ a frame that was put back standing there, bpd has the interpreter offer its even
 again, which instruments that `RESUME`, and a breakpoint on the line is hit.
 `a_breakpoint_on_a_function_of_one_line_is_hit_when_it_is_run_again` holds both kinds
 of reset to it
+
+a jump to that line goes to the same place, and a breakpoint on it
+[keeps the start instrumented](breakpoints.md#a-line-the-frame-starts-on). so it is
+the one destination of a jump whose line is still announced, and the answer does not
+say that its breakpoints will not fire —
+`a_jump_to_the_line_a_function_starts_on_is_told_of_the_line`
 
 #### a module's first line
 

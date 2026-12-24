@@ -24,7 +24,8 @@
 //! to. the same fact is why [`Jump::Moved::unannounced`] exists: a breakpoint on
 //! the destination line does not fire for the pass the jump lands in, and a
 //! client that was not told would watch a program run past a breakpoint it can
-//! see is set
+//! see is set. a function written on one line is the exception: a jump to that line
+//! goes to where the frame starts, which is before the line
 //!
 //! ## what a jump does to the frame besides moving it
 //!
@@ -533,6 +534,10 @@ pub enum Jump {
         /// breakpoint bound there is not offered the destination's own
         /// execution of it. it is still set, and it fires the next time the line
         /// runs
+        ///
+        /// a function written on one line is the exception: a jump to that line
+        /// goes to where the frame starts, with the line still ahead of it, so a
+        /// breakpoint there does fire and is not named here
         unannounced: Vec<u32>,
         /// exceptions in flight where the frame was, which the move threw away
         /// — see [`discarding_told`]

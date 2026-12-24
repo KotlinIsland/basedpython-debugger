@@ -254,6 +254,62 @@ fn with_just_my_code_a_step_in_goes_through_a_library_to_the_programs_callback()
     }
 }
 
+/// a library calling the program back twice, where the first call makes one of
+/// its own to the same function
+const CALLED_TWICE: &str = r"import json
+
+
+class Thing:
+    def __init__(self, inner):
+        self.inner = inner
+
+
+def convert(value):
+    inner = value.inner
+    if inner:
+        convert(Thing(0))
+    return inner
+
+
+def main():
+    text = json.dumps([Thing(1), Thing(2)], default=convert)
+    return text
+
+
+main()
+";
+
+#[test]
+fn with_just_my_code_a_step_out_lands_in_a_callback_the_program_called_on_the_way() {
+    // the step begins to wait for a callback only once it is back in `json`.
+    // the call `convert` makes before that is one nothing waits for, so the
+    // interpreter was told to forget where `convert` starts
+    let fixture = Fixture::new("called_twice", CALLED_TWICE);
+    let first = line_of(CALLED_TWICE, "inner = value.inner");
+    let mut debuggee = launch(&fixture);
+    debuggee
+        .just_my_code(true)
+        .expect("the setting was answered");
+    held_at(&mut debuggee, &fixture, first);
+    debuggee
+        .the_step(StepKind::Out)
+        .expect("the step was armed");
+    match debuggee
+        .wait(&mut bpd_test::reporting::Unreported)
+        .expect("the step was waited for")
+    {
+        Running::Stopped { stop, .. } => match stop.reason {
+            StopReason::Stepped { file, line, .. } => assert_eq!(
+                (file, line),
+                (fixture.path().display().to_string(), first),
+                "the second call `json` makes to `convert`"
+            ),
+            other => panic!("expected the step to land, got {other:?}"),
+        },
+        other => panic!("expected the step to land, got {other:?}"),
+    }
+}
+
 /// raises of four classes, one of them a library's
 const CLASSES: &str = r#"import json
 

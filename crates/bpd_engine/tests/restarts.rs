@@ -1557,6 +1557,74 @@ fn an_unwind_cannot_be_held_on_its_way_and_so_is_never_taken_off() {
     );
 }
 
+/// a frame whose local calls the same function again as it is freed
+const FREED_BY_CALLING: &str = r#"import pathlib
+
+HERE = pathlib.Path(__file__).parent
+RAN = []
+
+
+class Noisy:
+    def __del__(self):
+        grows(-1)
+
+
+def grows(value):
+    RAN.append(value)
+    if value < 0:
+        return None
+    value = value + 100
+    held = Noisy()
+    total = value + 1
+    return total
+
+
+def calls():
+    got = grows(1)
+    RAN.append(("calls", got))
+
+
+calls()
+(HERE / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_rewind_lands_in_a_function_that_was_called_while_its_frame_was_forced_out() {
+    // the restart begins to wait for the fresh frame only once the caller is
+    // rewound. the call the finaliser makes comes before that, when nothing
+    // waits for a frame to be entered, so the interpreter was told to forget
+    // where `grows` starts
+    let fixture = Fixture::new("freed_by_calling", FREED_BY_CALLING);
+    let mut debuggee = launch(&fixture);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(FREED_BY_CALLING, "    total = value + 1"),
+    );
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart was arranged");
+    arranged(&restarted);
+
+    let stop = landed(&mut debuggee);
+    let StopReason::Restarted { function, line, .. } = &stop.reason else {
+        panic!("expected the restart to land, got {:?}", stop.reason)
+    };
+    assert_eq!(function, "grows");
+    assert_eq!(*line, line_of(FREED_BY_CALLING, "    RAN.append(value)"));
+
+    to_exit(&mut debuggee);
+    assert_eq!(
+        recorded(&fixture),
+        "[1, -1, 1, -1, ('calls', 102)]",
+        "the call was made again, and each frame's local was freed once"
+    );
+}
+
 #[test]
 fn a_stop_that_took_nothing_off_says_nothing_about_a_restart() {
     // the field is about the stop that took a restart off, not about every stop

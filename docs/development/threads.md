@@ -229,6 +229,12 @@ calling `restart_events()`, which undoes **every** `DISABLE` in the process —
 the performance model of this debugger, reset. the program pays it back as those
 lines disable themselves again afterwards
 
+nothing is disabled while it is on, a function's start included. two threads can
+be calling one function written on one line, and cpython reports
+[that line](breakpoints.md#a-line-the-frame-starts-on) only while the start is
+instrumented: the first thread held would otherwise have the function forgotten
+for the second, which would be running python and be counted as native
+
 the world is released when the stop that asked for it is resumed. two held
 threads can both ask, and it is released when the last of them goes. the parked
 threads are woken **whatever putting the instrumentation back says**: they are
@@ -343,7 +349,9 @@ disabling a line of the same code object at the same moment. nothing bpd can
 do closes it: the decision and its application are on either side of a
 return the callback does not control, and a `restart_events()` cannot be
 ordered after an application it cannot see. it has not been reproduced, and
-that is what is claimed — not that it cannot happen
+that is what is claimed — not that it cannot happen. a `PY_START` answered with
+`DISABLE` has the same window, against a breakpoint being set on
+[the line that frame starts on](breakpoints.md#a-line-the-frame-starts-on)
 
 a **pause** is the one request whose whole purpose is to hold a thread, and it
 holds one like every other stop: whichever reaches a line first. see

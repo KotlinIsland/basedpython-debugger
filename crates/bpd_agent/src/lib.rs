@@ -547,7 +547,7 @@ fn on_py_start<'py>(
         // because the set was resolved with this file already registered
         run::mark_stopped_at_entry();
         session::stop(python, events::thread_ident(python)?, StopReason::Entry)?;
-        return Ok(may_forget_a_code_object(python));
+        return Ok(may_forget_a_code_object(python, code));
     }
 
     match registered {
@@ -580,7 +580,7 @@ fn on_py_start<'py>(
     {
         session::stop(python, events::thread_ident(python)?, reason)?;
     }
-    Ok(may_forget_a_code_object(python))
+    Ok(may_forget_a_code_object(python, code))
 }
 
 /// whether the interpreter may be told never to report this code object again
@@ -589,8 +589,19 @@ fn on_py_start<'py>(
 /// had no use for it is one another thread's step in would never be offered —
 /// and a step in that was never offered the frame it entered behaves exactly
 /// like a step over, which is a step landing somewhere other than it claimed
-fn may_forget_a_code_object(python: Python<'_>) -> Bound<'_, PyAny> {
-    if armed::entering_anywhere() {
+///
+/// and cpython reports the line a frame starts on only while its start is
+/// instrumented, so the start of code whose first line is wanted is kept for as
+/// long as the line is — see [`breakpoints::local`]. asked last, after whatever
+/// this start had to arm has been armed
+fn may_forget_a_code_object<'py>(
+    python: Python<'py>,
+    code: &Bound<'py, PyAny>,
+) -> Bound<'py, PyAny> {
+    if armed::entering_anywhere()
+        || session::every_line_wanted()
+        || breakpoints::local(code.as_ptr() as usize).py_start
+    {
         python.None().into_bound(python)
     } else {
         events::disable(python)
@@ -670,12 +681,7 @@ fn on_line<'py>(
     }
 
     let plans = breakpoints::hit(code.as_ptr() as usize, line);
-    if plans.is_none()
-        && !armed::armed_anywhere()
-        && !world::parking()
-        && !pause::pausing()
-        && !trail::recording()
-    {
+    if plans.is_none() && !armed::armed_anywhere() && !session::every_line_wanted() {
         // nothing wants this line now, and nothing in the process could want it
         // again before something arms it. `DISABLE` is process wide, so a line
         // forgotten here is one a step being made on another thread would never
@@ -687,6 +693,9 @@ fn on_line<'py>(
         // thread parked in the code object's critical section — is applied
         // before this `DISABLE` and so undone by it. the window is written up
         // in the threads doc; it is not closable from here
+        if attributes::begins_a_line_here(python, code.as_ptr() as usize)? {
+            return Ok(python.None().into_bound(python));
+        }
         return Ok(events::disable(python));
     }
 
@@ -1265,8 +1274,14 @@ fn on_py_resume<'py>(
         steps::entered_frame(python)?;
     }
     // the code has been looked at, so nothing needs this resumption again until
-    // something is armed — which offers it again
-    Ok(may_forget_a_code_object(python))
+    // something is armed — which offers it again. no line waits on it the way
+    // the line a frame starts on waits on its `PY_START`: a frame goes on in the
+    // middle of the line it was suspended on, which has been reported
+    Ok(if armed::entering_anywhere() {
+        python.None().into_bound(python)
+    } else {
+        events::disable(python)
+    })
 }
 
 /// the `PY_THROW` callback, the third way a frame is entered
