@@ -493,6 +493,23 @@ fn a_frame_whose_call_is_its_last_statement_says_cpython_will_not_move_it() {
 }
 
 #[test]
+fn a_parameter_that_is_deleted_is_not_one_a_reset_can_give_back() {
+    // `del n` leaves the slot empty, so a frame run again would read an unbound
+    // parameter where a call never has one
+    let program = "def f(n):\n    del n\n    x = 1  # here\nf(1)\n";
+    let fixture = Fixture::new("deleted_parameter", program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), line_of(program, "# here"));
+    let frame = top(&mut debuggee);
+    let refused = debuggee
+        .restart_frame(frame, Again::InPlace)
+        .expect_err("the frame has nothing left to start over with")
+        .to_string();
+    assert!(refused.contains("`n`"), "{refused}");
+    to_exit(&mut debuggee);
+}
+
+#[test]
 fn a_discarded_frame_that_held_a_block_open_says_its_cleanup_did_not_run() {
     let fixture = Fixture::new("reset_held", PROGRAM);
     let mut debuggee = launch(&fixture);

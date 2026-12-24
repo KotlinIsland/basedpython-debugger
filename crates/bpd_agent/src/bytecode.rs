@@ -1983,16 +1983,21 @@ fn first_parameter_written(
         .collect::<PyResult<_>>()?;
     for one in instructions {
         // `DELETE_FAST` unbinds rather than rebinds, and loses the argument just
-        // as completely
-        let written = if one.opname == "DELETE_FAST" {
-            one.names.len()
-        } else {
-            writes(one)
-        };
+        // as completely. it is on no list of what [`Instruction::names`] holds,
+        // because no walk of a line follows a value through one, so the slot it
+        // empties is read off its argument
+        if one.opname == "DELETE_FAST" {
+            let slot = one.arg.unwrap_or_else(|| {
+                unreachable!("`DELETE_FAST` names the slot it empties by its argument")
+            });
+            if let Some(name) = parameters.get(slot as usize) {
+                return Ok(Some(name.clone()));
+            }
+        }
         if let Some(name) = one
             .names
             .iter()
-            .take(written)
+            .take(writes(one))
             .find(|name| parameters.iter().any(|parameter| parameter == *name))
         {
             return Ok(Some(name.clone()));
