@@ -50,11 +50,11 @@
 use bpd_core::{Discarded, Reset, Unresettable};
 use pyo3::prelude::*;
 
-use std::cell::Cell;
+use std::cell;
 
 use crate::bytecode::stacks::{self, Kind};
-use crate::interpframe::{Destination, Move};
-use crate::{bytecode, events, frames, handled, interpframe};
+use crate::interpframe::{self, Destination, Move};
+use crate::{bytecode, events, frames, handled};
 
 /// run `frame` again from the top of its own body
 ///
@@ -81,7 +81,7 @@ pub(crate) fn reset(frame: &Bound<'_, PyAny>) -> PyResult<Result<Reset, Unresett
 thread_local! {
     /// whether a frame of this thread's has been put back at its top since the last
     /// time it was let go
-    static PUT_BACK: Cell<bool> = const { Cell::new(false) };
+    static PUT_BACK: cell::Cell<bool> = const { cell::Cell::new(false) };
 }
 
 /// whether an offset is where a frame's body has its `RESUME`
@@ -197,6 +197,7 @@ pub(crate) fn plan(
                 returned_into_at: None,
                 handed_none: returns.takes,
                 emptied: Vec::new(),
+                cells: Vec::new(),
             }
         } else {
             // handed one by the frame above. it stands at the start of its body
@@ -208,6 +209,7 @@ pub(crate) fn plan(
                 returned_into_at: Some(returns.offset),
                 handed_none: false,
                 emptied: Vec::new(),
+                cells: Vec::new(),
             }
         };
         moves.push(Move::to(frame, stack.len(), &destination)?);
@@ -231,6 +233,7 @@ pub(crate) fn plan(
             returned_into_at: None,
             handed_none: false,
             emptied: slots.emptied,
+            cells: slots.cells,
         }
     } else {
         // returned into at the instruction its first line begins with, which is
@@ -240,6 +243,7 @@ pub(crate) fn plan(
             returned_into_at: Some(body.first),
             handed_none: false,
             emptied: slots.emptied,
+            cells: slots.cells,
         }
     };
     let reset = Reset {
@@ -274,21 +278,46 @@ struct Slots {
     kept_names: Vec<String>,
     emptied: Vec<usize>,
     emptied_names: Vec<String>,
+    cells: Vec<interpframe::Cell>,
 }
 
 impl Slots {
     fn of(code: &Bound<'_, PyAny>) -> PyResult<Self> {
-        // a parameter is kept because nothing else holds what the call bound it
-        // to, and a free variable is kept because a fresh frame would be handed
-        // the very same cell by `COPY_FREE_VARS` rather than make a new one.
-        // everything between them is a local a fresh frame has not reached yet
+        // the slots are the names of `co_varnames`, then the cells that are not
+        // among those, then the free variables. a parameter is kept because
+        // nothing else holds what the call bound it to, and a free variable is
+        // kept because a fresh frame would be handed the very same cell by
+        // `COPY_FREE_VARS` rather than make a new one. everything between them is
+        // a local a fresh frame has not reached yet
         let parameters = bytecode::parameter_slots(code)?;
         let mut names: Vec<String> = code.getattr("co_varnames")?.extract()?;
-        let emptied_names = names.split_off(parameters);
+        let captured: Vec<String> = code.getattr("co_cellvars")?.extract()?;
+        let mut cells = Vec::with_capacity(captured.len());
+        for name in captured {
+            let slot = names
+                .iter()
+                .position(|had| *had == name)
+                .unwrap_or_else(|| {
+                    names.push(name);
+                    names.len() - 1
+                });
+            cells.push(interpframe::Cell {
+                slot,
+                parameter: slot < parameters,
+            });
+        }
+        let mut emptied_names = names.split_off(parameters);
+        let mut emptied: Vec<usize> = (parameters..parameters + emptied_names.len()).collect();
+        emptied.retain(|slot| cells.iter().all(|cell| cell.slot != *slot));
+        // a comprehension's variable has a slot of its own beside the free variable of
+        // the same name, which is the one the name is read from and is left bound
+        let free: Vec<String> = code.getattr("co_freevars")?.extract()?;
+        emptied_names.retain(|name| !free.contains(name));
         Ok(Self {
-            emptied: (parameters..parameters + emptied_names.len()).collect(),
+            emptied,
             kept_names: names,
             emptied_names,
+            cells,
         })
     }
 }
@@ -310,15 +339,14 @@ pub(crate) fn resettable(
     if let Some(kind) = frames::suspendable(&code)? {
         return Ok(Err(Unresettable::Suspendable { kind }));
     }
-    let cells: Vec<String> = code.getattr("co_cellvars")?.extract()?;
-    if let Some(name) = cells.first() {
-        return Ok(Err(Unresettable::MakesCells {
-            name: name.clone(),
-            cells: u32::try_from(cells.len()).expect("a function has few cell variables"),
-        }));
-    }
     if let Some(name) = bytecode::rebinds_a_parameter(&code)? {
         return Ok(Err(Unresettable::RebindsAParameter { name }));
+    }
+    if let Some(name) = bytecode::loses_a_free_variable(&code)? {
+        return Ok(Err(Unresettable::LosesAFreeVariable { name }));
+    }
+    if let Some(name) = lost_a_parameter(frame, &code)? {
+        return Ok(Err(Unresettable::LostAParameter { name }));
     }
     if let Err(why) = interpframe::reachable(frame)? {
         return Ok(Err(unreachable_as(why)));
@@ -333,6 +361,30 @@ pub(crate) fn resettable(
         return Ok(Err(Unresettable::NoToolIdLeft));
     }
     Ok(Ok(()))
+}
+
+/// a parameter whose cell something has emptied, if there is one
+///
+/// a parameter a closure captures is kept in a cell, and that is the only place what
+/// the call passed still exists. what the code itself does to it is read off the code,
+/// see [`bytecode::rebinds_a_parameter`]. a cell can be emptied from anywhere that has
+/// it — `del function.__closure__[0].cell_contents` — and no call begins that way. one
+/// that something else was put in cannot be told from one that was left alone
+fn lost_a_parameter(frame: &Bound<'_, PyAny>, code: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let captured: Vec<String> = code.getattr("co_cellvars")?.extract()?;
+    let mut names: Vec<String> = code.getattr("co_varnames")?.extract()?;
+    names.truncate(bytecode::parameter_slots(code)?);
+    names.retain(|name| captured.contains(name));
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let bound = frame.getattr("f_locals")?;
+    for name in names {
+        if !bound.contains(&name)? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// whether one frame above a target can be got out of its way
@@ -524,6 +576,7 @@ impl Landing {
             returned_into_at: None,
             handed_none: false,
             emptied: Vec::new(),
+            cells: Vec::new(),
         };
         // one deep: the value the frame above it returned
         Ok(Self {
@@ -557,6 +610,8 @@ impl Landing {
                 returned_into_at: None,
                 handed_none: false,
                 emptied: Vec::new(),
+                // the frame was given its cells as it was sent to its top
+                cells: Vec::new(),
             },
         )?;
         Ok(Some(Self {

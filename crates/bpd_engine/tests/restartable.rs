@@ -330,7 +330,7 @@ fn every_frame_of_a_stack_is_restartable_exactly_when_the_restart_takes_it_up() 
             ("resets", true),
             ("returns_with_it", true),
             ("stores_through_an_attribute", true),
-            ("makes_a_cell", false),
+            ("makes_a_cell", true),
             ("generating", false),
             ("driving", false),
             ("<module>", false),

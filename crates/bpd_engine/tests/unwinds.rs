@@ -238,6 +238,42 @@ log('done', e(2))
     frames: &[(1, "f 1"), (2, "e 2")],
 };
 
+/// cells of its own: a local, a parameter, a name a comprehension has as well,
+/// and the `__class__` a class body makes
+const WITH_CELLS: Shape = Shape {
+    name: "with_cells",
+    program: "
+def g(n):
+    log('g', n)
+    return n  # here
+def f(n, *rest, **more):
+    log('f', n, rest, more)
+    counted = 0
+    def count():
+        nonlocal counted
+        counted += 1
+        return counted + n + len(rest) + len(more)
+    count()
+    g(count())
+    return count()
+def e(n):
+    log('e', n)
+    later = n
+    before = lambda: later
+    made = [(lambda: later)() + f(later, 1, k=2) for later in range(n)]
+    return made, before()
+def d(n):
+    log('d', n)
+    class Made:
+        log('Made', n)
+        total = sum(e(n)[0])
+        def own(self): return __class__.total
+    return Made().own()
+log('done', d(1))
+",
+    frames: &[(1, "f 0 (1,) {'k': 2}"), (2, "e 1"), (3, "Made 1")],
+};
+
 /// a method, a default, a keyword only, and what a decorator wraps
 const CALLED_EVERY_WAY: Shape = Shape {
     name: "called_every_way",
@@ -288,6 +324,7 @@ shapes! {
     a_frame_is_reached_in_an_except_star: IN_AN_EXCEPT_STAR;
     a_frame_is_reached_recursive: RECURSIVE;
     a_frame_is_reached_in_a_comprehension: IN_A_COMPREHENSION;
+    a_frame_is_reached_with_cells: WITH_CELLS;
     a_frame_is_reached_called_every_way: CALLED_EVERY_WAY;
 }
 
@@ -2020,6 +2057,280 @@ f()
     );
     to_exit(&mut debuggee);
     assert_eq!(read(&fixture), ["f", "g", "caught"]);
+}
+
+/// a closure from the first pass has the cell it was made with, and the second pass
+/// writes one of its own
+#[test]
+fn a_closure_that_got_out_keeps_the_cell_it_was_made_with() {
+    let program = format!(
+        "{LOGGING}
+out = []
+def g():
+    return 1  # here
+def f(n):
+    try: seen
+    except NameError: log('unbound')
+    seen = len(out)
+    out.append(lambda: (seen, n))
+    before = seen
+    seen = before + 10
+    g()
+    log('f', seen, n)
+f(5)
+log('done', [one() for one in out], out[0].__closure__[0] is out[1].__closure__[0])
+"
+    );
+    // from under the frame it called, and where it stands
+    for (name, held, depth) in [
+        ("escaped_from_under", "# here", 1),
+        ("escaped_where_it_stands", "log('f', seen, n)", 0),
+    ] {
+        let fixture = Fixture::new(name, &program);
+        let mut debuggee = launch(&fixture);
+        held_at(&mut debuggee, &fixture.path(), line_of(&program, held));
+        if depth == 0 {
+            let id = frames(&mut debuggee)[0].id;
+            let again = debuggee
+                .restart_frame(id, Again::InPlace)
+                .expect("the restart was answered");
+            assert!(matches!(again, Restarted::Reset(_)), "{name}: {again:?}");
+        } else {
+            unwound(&mut debuggee, depth);
+        }
+        to_exit(&mut debuggee);
+        assert_eq!(
+            read(&fixture),
+            [
+                "unbound",
+                "unbound",
+                "f 11 5",
+                "done [(10, 5), (11, 5)] False"
+            ],
+            "{name}"
+        );
+    }
+}
+
+/// what the call passed is in the cell and nowhere else, whoever writes it
+#[test]
+fn a_captured_parameter_that_anything_inside_writes_cannot_be_given_back() {
+    for (name, body) in [
+        ("written_by_itself", "    n = n + 1\n    k = lambda: n\n"),
+        (
+            "written_two_functions_in",
+            "    def one():\n        def two():\n            nonlocal n\n            \
+             n = 7\n        two()\n    one()\n",
+        ),
+        ("deleted", "    k = lambda: n\n    del n\n"),
+        // only when `n` is one, and the frame is refused whichever it is
+        (
+            "written_past_a_comprehension",
+            "    def one():\n        nonlocal n\n        if n > 1: \
+             [(lambda: n)() for n in (1, 2)]\n        n = 3\n    one()\n",
+        ),
+        (
+            "written_by_a_comprehension",
+            "    ks = [lambda: n for n in (1, 2)]\n",
+        ),
+        // whose end cpython puts after everything else in the function
+        (
+            "written_past_an_async_comprehension",
+            "    async def some(): yield 1\n    async def one():\n        nonlocal n\n        \
+             if n > 1: [(lambda: n)() async for n in some()]\n        n = 3\n    \
+             try: one().send(None)\n    except StopIteration: pass\n",
+        ),
+    ] {
+        let program = format!("def f(n):\n{body}    x = 1  # here\nf(1)\n");
+        let fixture = Fixture::new(&format!("captured_{name}"), &program);
+        let mut debuggee = launch(&fixture);
+        held_at(&mut debuggee, &fixture.path(), here(&program));
+        assert_eq!(
+            refused(&mut debuggee, 0),
+            Unresettable::RebindsAParameter {
+                name: "n".to_string()
+            },
+            "{name}"
+        );
+        to_exit(&mut debuggee);
+    }
+}
+
+/// a comprehension the compiler wrote into a function has the slot of a name it
+/// shares with it for as long as it runs, and what was there is on the stack
+#[test]
+fn a_frame_is_run_again_while_a_comprehension_has_the_place_of_what_it_captured() {
+    let called = "def h(x): return x\n";
+    let function = |inside: &str| {
+        format!(
+            "{LOGGING}passes = []\n{called}def f():\n    passes.append(1)\n    x = 'mine'\n    \
+             g = lambda: x\n    ys = [\n        {inside}\n        for x in ('ab', 'cd')\n        \
+             if h(x)  # here\n    ]\n    log(len(passes), x, g(), ys)\nf()\n"
+        )
+    };
+    for (name, program, says) in [
+        (
+            "its_variable_is_captured",
+            function("(lambda: x)()"),
+            "2 mine mine ['ab', 'cd']",
+        ),
+        (
+            "its_variable_is_not",
+            function("x"),
+            "2 mine mine ['ab', 'cd']",
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("comprehension_{name}"), &program);
+        let mut debuggee = launch(&fixture);
+        held_at(&mut debuggee, &fixture.path(), here(&program));
+        let id = frames(&mut debuggee)[0].id;
+        let again = debuggee
+            .restart_frame(id, Again::InPlace)
+            .expect("the restart was answered");
+        assert!(matches!(again, Restarted::Reset(_)), "{name}: {again:?}");
+        to_exit(&mut debuggee);
+        assert_eq!(read(&fixture), [says], "{name}");
+    }
+}
+
+/// a cell can be written from outside the code that has it, where nothing bpd reads
+/// would show it. so what a parameter holds is said to be that, and not to be what
+/// the call passed
+#[test]
+fn a_parameter_written_through_its_cell_is_kept_as_it_is_and_said_to_be_that() {
+    let program = format!(
+        "{LOGGING}def f(p):
+    log(p)
+    k = lambda: p
+    k.__closure__[0].cell_contents = 'changed'
+    x = 1  # here
+f('arg')
+"
+    );
+    let fixture = Fixture::new("written_through_its_cell", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let id = frames(&mut debuggee)[0].id;
+    let Restarted::Reset(reset) = debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered")
+    else {
+        panic!("it was reset where it stands")
+    };
+    assert_eq!(reset.kept, ["p"]);
+    let said = reset.changed().join(". ");
+    assert!(said.contains("`cell_contents`"), "{said}");
+    to_exit(&mut debuggee);
+    assert_eq!(read(&fixture), ["arg", "changed"]);
+}
+
+/// a parameter is bound in every call, and a cell with nothing in it is one that has
+/// lost what the call passed
+#[test]
+fn a_captured_parameter_emptied_through_its_cell_cannot_be_given_back() {
+    let program = "def f(p):
+    k = lambda: p
+    del k.__closure__[0].cell_contents
+    x = 1  # here
+f('arg')
+";
+    let fixture = Fixture::new("emptied_through_its_cell", program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(program));
+    assert!(!offered(&frames(&mut debuggee)[0]));
+    assert_eq!(
+        refused(&mut debuggee, 0),
+        Unresettable::LostAParameter {
+            name: "p".to_string()
+        }
+    );
+    to_exit(&mut debuggee);
+}
+
+/// the enclosing function's variable is still the frame's parameter, and the
+/// comprehension in the function inside writes one of its own
+#[test]
+fn a_comprehension_of_a_function_inside_does_not_write_the_parameter_it_is_named_for() {
+    let program = format!(
+        "{LOGGING}def f(p):
+    def g(): return p, [(lambda: p)() for p in (1, 2)]
+    def nested(): return p, [[(lambda: p)() for p in 'ab'] for p in 'c']
+    def inner(): return p, [((lambda: p)(), [p for p in 'ab']) for p in 'c']
+    def deep():
+        try: len((p, p, p, p, [(lambda: p)() for p in 'ab']))
+        except ValueError: pass
+        return p, [[(lambda: p)() for p in 'ab'] for p in 'c']
+    log(p, g())
+    x = 1  # here
+f('arg')
+"
+    );
+    let fixture = Fixture::new("named_for_the_parameter", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let id = frames(&mut debuggee)[0].id;
+    let again = debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    assert!(matches!(again, Restarted::Reset(_)), "{again:?}");
+    to_exit(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        ["arg ('arg', [1, 2])", "arg ('arg', [1, 2])"]
+    );
+}
+
+/// a comprehension's variable that nothing captures has a slot of its own, and the
+/// enclosing function's of the same name is where it was
+#[test]
+fn a_free_variable_a_comprehension_is_named_for_is_not_said_to_be_unbound() {
+    let program = "def f():
+    x = 'enclosing'
+    def g():
+        r = [x for x in (1, 2)]
+        y = 1  # here
+        return x
+    return g()
+f()
+";
+    let fixture = Fixture::new("named_for_a_free_variable", program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(program));
+    let id = frames(&mut debuggee)[0].id;
+    let Restarted::Reset(reset) = debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered")
+    else {
+        panic!("it was reset where it stands")
+    };
+    assert_eq!(reset.emptied, ["r", "y"]);
+    assert_eq!(evaluated(&mut debuggee, "len(x)"), "9");
+    to_exit(&mut debuggee);
+}
+
+/// cpython leaves the comprehension's cell where the enclosing function's was, so a
+/// frame run again would print the wrong one from its first line
+#[test]
+fn a_frame_a_comprehension_takes_a_free_variable_from_is_refused() {
+    let program = "def outer():
+    x = 'outer'
+    def f():
+        print(x)
+        ys = [(lambda: x)() for x in ('ab', 'cd')]
+        y = 1  # here
+    return f
+outer()()
+";
+    let fixture = Fixture::new("loses_a_free_variable", program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(program));
+    assert_eq!(
+        refused(&mut debuggee, 0),
+        Unresettable::LosesAFreeVariable {
+            name: "x".to_string()
+        }
+    );
+    to_exit(&mut debuggee);
 }
 
 /// code no compiler made: two ways to one instruction, with a value on the stack

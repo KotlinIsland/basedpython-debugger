@@ -36,7 +36,7 @@
 //! every frame at every stop. so the instructions of a code object are read
 //! once and kept for as long as it lives: see [`Read`]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bpd_core::{Access, Through, Unrestartable, Whose};
@@ -2038,7 +2038,161 @@ fn first_parameter_written(
             return Ok(Some(name.clone()));
         }
     }
+    let captured: Vec<String> = code.getattr("co_cellvars")?.extract()?;
+    for (slot, name) in parameters.into_iter().enumerate() {
+        if captured.contains(&name) && writes_the_cell(code, instructions, &name, slot)? {
+            return Ok(Some(name));
+        }
+    }
     Ok(None)
+}
+
+/// the names of a frame's slots below its stack, and how many of them are the
+/// frame's own
+///
+/// the rest are the free variables. one the function has a name for itself as well is
+/// in both, which is what a comprehension with a variable of the same name does
+fn slot_names(code: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, usize)> {
+    let mut names: Vec<String> = code.getattr("co_varnames")?.extract()?;
+    for captured in code.getattr("co_cellvars")?.extract::<Vec<String>>()? {
+        if !names.contains(&captured) {
+            names.push(captured);
+        }
+    }
+    let own = names.len();
+    names.extend(code.getattr("co_freevars")?.extract::<Vec<String>>()?);
+    Ok((names, own))
+}
+
+/// a variable of an enclosing function's that this code does not find again
+///
+/// a free variable is in a slot the call put the enclosing function's cell in, and a
+/// frame begun again finds it there still. except that a comprehension with a variable
+/// of the same name, captured by a function inside **it**, has a cell made for that
+/// one in the same slot, and cpython never puts the first back: from there on the
+/// function reads the comprehension's. begun again, it would read it from the top
+///
+/// **static**, as [`rebinds_a_parameter`] is
+pub(crate) fn loses_a_free_variable(code: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let (names, own) = slot_names(code)?;
+    Ok(read(code)?
+        .instructions
+        .iter()
+        .skip_while(|one| one.opname != "RESUME")
+        .filter(|one| one.opname == "MAKE_CELL")
+        .filter_map(|one| one.arg)
+        .find(|slot| *slot as usize >= own)
+        .map(|slot| names[slot as usize].clone()))
+}
+
+/// whether this code, or a function written inside it, writes the cell of a name,
+/// which this code has in `slot`
+///
+/// a parameter a closure captures is kept in a cell, and that is the only place
+/// what the call passed still exists. every function that shares the cell has the
+/// name among its free variables, all the way in, and only `nonlocal` lets one
+/// write it
+///
+/// a comprehension's variable of the same name is not it. one the compiler wrote into
+/// a function puts a cell of its own where the captured one was, and writes that. which
+/// instructions are inside one is followed along the paths through the code and not
+/// down it: the end of an `async` one is put after what follows it. one inside another
+/// stores the name too, so the outer is over when the stack is back to what it was
+/// before what the function had by that name was put on it
+fn writes_the_cell(
+    code: &Bound<'_, PyAny>,
+    instructions: &[Instruction],
+    name: &str,
+    slot: usize,
+) -> PyResult<bool> {
+    let (_, own) = slot_names(code)?;
+    let handlers = exception_table(code)?;
+    // `None` for code whose stack does not add up, which a restart is refused for. no
+    // comprehension is found in it, so that nothing it writes is passed over
+    let deep_at = |one: &Instruction| -> PyResult<Option<usize>> {
+        Ok(stacks::asked(code, one.offset)?
+            .ok()
+            .map(|stack| stack.len()))
+    };
+    let index_of = |offset: u32| {
+        instructions
+            .binary_search_by_key(&offset, |one| one.offset)
+            .unwrap_or_else(|_| {
+                unreachable!("a jump and a handler go to an instruction, and {offset} is not one")
+            })
+    };
+    // an instruction, and how deep the stack was before the outermost such
+    // comprehension it is reached inside
+    let mut to_follow: Vec<(usize, Option<usize>)> = instructions
+        .iter()
+        .position(|one| one.opname == "RESUME")
+        .map(|resume| (resume, None))
+        .into_iter()
+        .collect();
+    let mut followed: HashSet<(usize, Option<usize>)> = HashSet::new();
+    while let Some((index, inside)) = to_follow.pop() {
+        if !followed.insert((index, inside)) {
+            continue;
+        }
+        let one = &instructions[index];
+        for handler in &handlers {
+            if (handler.start..handler.end).contains(&one.offset) {
+                // one that keeps less of the stack than the comprehension began with is
+                // outside it
+                let inside = inside.filter(|before| handler.depth as usize >= *before);
+                to_follow.push((index_of(handler.target), inside));
+            }
+        }
+        let of_it = one.arg.is_some_and(|arg| arg as usize == slot);
+        let inside = match one.opname.as_str() {
+            "STORE_DEREF" | "DELETE_DEREF" if of_it && inside.is_none() => return Ok(true),
+            // one in the function whose parameter it is takes the parameter's own slot,
+            // which is a write like any other for as long as it runs
+            "LOAD_FAST_AND_CLEAR"
+                if inside.is_none() && slot >= own && one.names.iter().any(|to| to == name) =>
+            {
+                deep_at(one)?
+            }
+            opname
+                if opname.starts_with("STORE_FAST")
+                    && one.names.iter().take(writes(one)).any(|to| to == name) =>
+            {
+                let left = deep_at(one)?.map(|deep| deep.saturating_sub(writes(one)));
+                inside.filter(|before| left.is_some_and(|left| left > *before))
+            }
+            _ => inside,
+        };
+        if let Some(target) = one.jump_target {
+            to_follow.push((index_of(target), inside));
+        }
+        let goes_on = !matches!(
+            one.opname.as_str(),
+            "RETURN_VALUE"
+                | "RETURN_CONST"
+                | "RAISE_VARARGS"
+                | "RERAISE"
+                | "JUMP_FORWARD"
+                | "JUMP_BACKWARD"
+                | "JUMP_BACKWARD_NO_INTERRUPT"
+        );
+        if goes_on && index + 1 < instructions.len() {
+            to_follow.push((index + 1, inside));
+        }
+    }
+    for constant in code.getattr("co_consts")?.try_iter()? {
+        let inner = constant?;
+        if !inner.is_instance_of::<pyo3::types::PyCode>() {
+            continue;
+        }
+        let (names, own) = slot_names(&inner)?;
+        let Some(among) = names[own..].iter().position(|free| free == name) else {
+            continue;
+        };
+        if writes_the_cell(&inner, &read(&inner)?.instructions, name, own + among)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// where a body begins and where it can be made to return

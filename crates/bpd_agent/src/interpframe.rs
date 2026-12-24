@@ -871,6 +871,16 @@ pub(crate) struct Destination {
     pub(crate) handed_none: bool,
     /// the slots of `localsplus` that are emptied, by index
     pub(crate) emptied: Vec<usize>,
+    /// the slots that are given a cell of their own, as a call would make them
+    pub(crate) cells: Vec<Cell>,
+}
+
+/// a slot of `localsplus` a call puts a fresh cell in
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cell {
+    pub(crate) slot: usize,
+    /// whether it is a parameter, whose cell starts out holding the argument
+    pub(crate) parameter: bool,
 }
 
 /// one frame about to be moved, with every address worked out and nothing
@@ -893,11 +903,50 @@ pub(crate) struct Move {
     stack: Stack,
     /// every slot being emptied: the locals asked for, and the whole live stack
     emptied: Vec<usize>,
+    /// the cells made for it already, and the slots they go in
+    cells: Vec<(usize, Py<PyAny>)>,
     /// the slot the stack begins at
     bottom: usize,
     null_bits: usize,
     /// what is left on the stack, when anything is
     handed: Option<usize>,
+}
+
+/// the cell a call would have made for a slot that holds `bits`
+///
+/// only a parameter's old one is looked at. the slot of any other can hold no cell
+/// at all while a comprehension the compiler wrote into the function is running,
+/// which takes the slot for a name of its own and keeps what was there on the stack.
+/// one that did so to a parameter is refused before this is asked
+fn fresh_cell(python: Python<'_>, bits: usize, cell: Cell) -> PyResult<Py<PyAny>> {
+    let argument = if cell.parameter {
+        assert!(
+            bits != 0 && bits & TAG_BITS == 0,
+            "slot {} holds the cell the start of its code put there, and it holds \
+             {bits:#x}",
+            cell.slot
+        );
+        // SAFETY: an untagged word of a slot is an object the slot owns
+        let had = unsafe { Bound::from_borrowed_ptr(python, bits as *mut pyo3::ffi::PyObject) };
+        // SAFETY: `had` is a live object. `PyCell_Get` answers with a reference of
+        // its own, or null for an empty cell
+        unsafe {
+            assert!(
+                pyo3::ffi::PyCell_Check(had.as_ptr()) != 0,
+                "slot {} holds a cell, and it holds a `{}`",
+                cell.slot,
+                had.get_type()
+            );
+            Bound::from_owned_ptr_or_opt(python, pyo3::ffi::PyCell_Get(had.as_ptr()))
+        }
+    } else {
+        None
+    };
+    let holds = argument
+        .as_ref()
+        .map_or(std::ptr::null_mut(), Bound::as_ptr);
+    // SAFETY: `PyCell_New` takes a live object or null, and makes a new reference
+    unsafe { Ok(Bound::from_owned_ptr_or_err(python, pyo3::ffi::PyCell_New(holds))?.unbind()) }
 }
 
 /// where a frame is and how deep its stack is, in the interpreter's own terms
@@ -931,6 +980,16 @@ impl Move {
             destination.emptied
         );
         let lasti: u32 = frame.getattr("f_lasti")?.extract()?;
+        let mut cells = Vec::with_capacity(destination.cells.len());
+        for cell in &destination.cells {
+            assert!(
+                cell.slot < bottom,
+                "a cell is a local: {cell:?} of {bottom}"
+            );
+            // SAFETY: a slot of this frame's `localsplus`, below its stack
+            let bits = unsafe { data.add(layout.localsplus + cell.slot).read() };
+            cells.push((cell.slot, fresh_cell(frame.py(), bits, *cell)?));
+        }
         // SAFETY: every address below is a header field or a slot of `data`,
         // which [`moving`] checked to be this frame's own. addresses are formed
         // here and nothing is written; `instr_ptr` is read
@@ -965,6 +1024,7 @@ impl Move {
                     .copied()
                     .chain(bottom..bottom + depth)
                     .collect(),
+                cells,
                 bottom,
                 null_bits: layout.null_bits,
                 handed: destination.handed_none.then_some(layout.none_bits),
@@ -1019,6 +1079,18 @@ impl Move {
             if bits & TAG_BITS == 0 {
                 // SAFETY: an untagged slot owns its reference — see the module
                 // note — and it has just been taken out of the slot
+                held.push(unsafe {
+                    Bound::from_owned_ptr(python, bits as *mut pyo3::ffi::PyObject).unbind()
+                });
+            }
+        }
+        for (slot, cell) in self.cells {
+            // SAFETY: as above. the new cell's reference goes into the slot
+            let word = unsafe { self.localsplus.add(slot) };
+            let bits = unsafe { word.read() };
+            unsafe { word.write(cell.into_ptr() as usize) };
+            if bits != self.null_bits && bits & TAG_BITS == 0 {
+                // SAFETY: as above, and it has just been taken out of the slot
                 held.push(unsafe {
                     Bound::from_owned_ptr(python, bits as *mut pyo3::ffi::PyObject).unbind()
                 });

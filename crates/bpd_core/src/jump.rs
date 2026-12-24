@@ -1156,8 +1156,8 @@ impl std::fmt::Display for Again {
 /// what stood in the way of running a frame again
 ///
 /// which halves are here says which were **tried**, and that follows from what
-/// was asked for. a user who asked to rewind the caller is not told about cell
-/// variables, because cell variables were never what stood in their way
+/// was asked for. a user who asked to rewind the caller is not told about a
+/// parameter the frame writes over, because that was never what stood in their way
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Blocked {
@@ -1348,8 +1348,8 @@ pub struct Reset {
     ///
     /// they are not re-evaluated and they are not re-derived: the `CALL` moved
     /// the caller's operands into these slots. bpd cannot see a write that came
-    /// through `f_locals`, or one a client made at an earlier stop. a frame that
-    /// writes over one of its own parameters is refused rather than restarted with
+    /// through `f_locals` or the `cell_contents` of a closure that captured one, or
+    /// one a client made at an earlier stop. a frame that writes over one of its own parameters is refused rather than restarted with
     /// bpd's value — see
     /// [`Unresettable::RebindsAParameter`]
     pub kept: Vec<String>,
@@ -1473,8 +1473,9 @@ impl Reset {
             said.push(format!(
                 "{} hold what they held, read out of the frame rather than worked \
                  out again. nothing in the body writes to one, so that is what the \
-                 call passed unless it was set from outside — by the debugger, or \
-                 through `f_locals`",
+                 call passed unless it was set another way — by the debugger, \
+                 through `f_locals`, or through the `cell_contents` of a closure \
+                 that captured it",
                 named(&self.kept)
             ));
         }
@@ -1624,30 +1625,14 @@ impl Unwinding {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Unresettable {
-    /// the code object makes cells of its own, and bpd does not make them again
-    ///
-    /// `MAKE_CELL` sits before the `RESUME` a frame is put back at, and turns the
-    /// slot it is given into a cell of what that held. a slot that is a cell
-    /// already cannot be put through it a second time
-    ///
-    /// keeping the cells instead is not the same thing and is not offered: a
-    /// fresh call makes **new** cells, and a closure the first pass created is
-    /// still holding the old ones. a restarted frame sharing them would let the
-    /// escaped closure see the second pass's writes, which is a program
-    /// behaviour the program does not have
-    MakesCells {
-        /// one of the names it closes over
-        name: String,
-        /// how many it closes over
-        cells: u32,
-    },
-
     /// the frame writes over one of its own parameters
     ///
     /// the arguments are the one thing about a call that cannot be worked out
     /// again. the `CALL` **moved** the caller's operands into the frame's
     /// parameter slots, so the caller's stack no longer holds them and there is
-    /// nowhere else they survive — the slots themselves are the only copy
+    /// nowhere else they survive — the slots themselves are the only copy. a
+    /// parameter a closure captures is in a cell rather than a slot, and a function
+    /// written inside this one can write that
     ///
     /// so a frame that writes over one has lost what it was called with, and
     /// restarting it would call it with bpd's value rather than the program's.
@@ -1658,6 +1643,20 @@ pub enum Unresettable {
     /// has already happened and then run the store on the second pass
     RebindsAParameter {
         /// the parameter it writes over
+        name: String,
+    },
+
+    /// a comprehension in the frame takes the place of a variable it closes over
+    ///
+    /// when the comprehension has a variable of the same name, and something inside
+    /// **it** captures that one. cpython makes the new cell in the slot the enclosing
+    /// function's was in, and never puts that back. a frame run again would read the
+    /// comprehension's from its first line, where a call reads the enclosing
+    /// function's
+    ///
+    /// decided over the whole code object, as [`Self::RebindsAParameter`] is
+    LosesAFreeVariable {
+        /// the variable, which is the comprehension's as well
         name: String,
     },
 
@@ -1804,6 +1803,15 @@ pub enum Unresettable {
     /// about the frame asked about only when frames have to be forced out above it
     NoToolIdLeft,
 
+    /// a parameter's cell has been emptied from outside the body
+    ///
+    /// a parameter a closure captures is kept in a cell, and `del` of that cell's
+    /// `cell_contents` loses what the call passed. no call begins that way
+    LostAParameter {
+        /// the parameter
+        name: String,
+    },
+
     /// the body has no first line to be put back at
     ///
     /// the instruction a body begins with carries no line of the file. an empty
@@ -1837,20 +1845,53 @@ fn values(count: Option<u32>) -> String {
     }
 }
 
+/// how [`Unresettable::StackMiscounted`] is said
+fn stack_miscounted(
+    formatter: &mut std::fmt::Formatter<'_>,
+    function: &str,
+    offset: u32,
+    expected: Option<u32>,
+    found: Option<u32>,
+) -> std::fmt::Result {
+    write!(
+        formatter,
+        "`{function}` is at offset {offset}, where its code says there {} on its \
+         stack and the frame says there {}. what is on it would have to be let go \
+         of, and bpd will not do that to a stack it cannot count — please report \
+         this",
+        values(expected),
+        values(found)
+    )
+}
+
+/// how [`Unresettable::CodeDoesNotAddUp`] is said
+fn code_does_not_add_up(
+    formatter: &mut std::fmt::Formatter<'_>,
+    function: &str,
+    offset: u32,
+    why: &str,
+) -> std::fmt::Result {
+    write!(
+        formatter,
+        "what is on the stack of `{function}` cannot be worked out: {why}, at offset \
+         {offset}. no compiler makes code like that, so something rewrote it"
+    )
+}
+
 impl std::fmt::Display for Unresettable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MakesCells { name, cells } => write!(
-                formatter,
-                "it closes over {cells} name{} of its own, `{name}` among them, and \
-                 a closure its first pass made would share them with the second: \
-                 a call would have made new ones, and bpd does not",
-                if *cells == 1 { "" } else { "s" }
-            ),
             Self::RebindsAParameter { name } => write!(
                 formatter,
-                "it writes over its own parameter `{name}`, and its parameter slots \
-                 are the only place what it was called with still exists"
+                "its own parameter `{name}` is written over, by it, by a \
+                 comprehension in it or by a function inside it, and that is the \
+                 only place what it was called with still exists"
+            ),
+            Self::LosesAFreeVariable { name } => write!(
+                formatter,
+                "a comprehension in it has a `{name}` of its own that something \
+                 inside captures, and the interpreter leaves that one where the \
+                 `{name}` of the function around it was"
             ),
             Self::Suspendable { kind } => write!(
                 formatter,
@@ -1901,29 +1942,22 @@ impl std::fmt::Display for Unresettable {
                 offset,
                 expected,
                 found,
-            } => write!(
-                formatter,
-                "`{function}` is at offset {offset}, where its code says there {} \
-                 on its stack and the frame says there {}. what is on it would \
-                 have to be let go of, and bpd will not do that to a stack it \
-                 cannot count — please report this",
-                values(*expected),
-                values(*found)
-            ),
+            } => stack_miscounted(formatter, function, *offset, *expected, *found),
             Self::CodeDoesNotAddUp {
                 function,
                 offset,
                 why,
-            } => write!(
-                formatter,
-                "what is on the stack of `{function}` cannot be worked out: {why}, \
-                 at offset {offset}. no compiler makes code like that, so something \
-                 rewrote it"
-            ),
+            } => code_does_not_add_up(formatter, function, *offset, why),
             Self::NoToolIdLeft => formatter.write_str(
                 "the frames above it have to return first, and bpd listens for that \
                  on a `sys.monitoring` tool id of its own: every id is taken, so \
                  stop one of the tools that hold them and ask again",
+            ),
+            Self::LostAParameter { name } => write!(
+                formatter,
+                "its parameter `{name}` holds nothing any more. a closure captured it, \
+                 and the cell the two share has been emptied through `cell_contents`, \
+                 so what the call passed is gone"
             ),
             Self::NoTopToReturnTo => formatter.write_str(
                 "the instruction its body begins with carries no line, so it has \

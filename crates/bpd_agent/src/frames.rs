@@ -1135,8 +1135,8 @@ impl<'py> Stopped<'py> {
         in_place: Option<&bpd_core::Unresettable>,
     ) -> PyResult<Restart<'py>> {
         // what is reported names the ways that were **tried**. a user who asked
-        // to rewind the caller is not told about the frame's cell variables,
-        // because cell variables were never what stood in their way
+        // to rewind the caller is not told about a parameter the frame
+        // writes over, because that was never what stood in their way
         let refuse = |reason: Unrestartable| {
             Ok(Restart::Refused(Refusal::NotRestartable {
                 frame: id,

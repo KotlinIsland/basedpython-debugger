@@ -1441,10 +1441,7 @@ pub fn tools() -> Vec<Tool> {
                 finaliser is not hit.\n\n\
                 refused, by name, when: the frame **writes over one of its own \
                 parameters** (the parameter slots are the only place what the \
-                call passed still exists, so it has been lost); the code object \
-                **closes over names of its own** (a call makes new cells, and \
-                reusing the old ones would let a closure the first pass created \
-                see the second pass's writes); it is a generator or coroutine; or \
+                call passed still exists, so it has been lost); it is a generator or coroutine; or \
                 bpd could not establish where this interpreter keeps a frame's \
                 locals. and for a frame with others above it, when one of those is \
                 a generator or coroutine, was called by **native code** (the key \

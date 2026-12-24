@@ -170,8 +170,8 @@ answer is right for both — so the request carries which is wanted:
 | `through_the_caller`   | the rewind, or the reason it cannot be done |
 
 a refusal names the ways that were **tried**, and only those. a user who asked to
-rewind the caller is not told about the frame's cell variables, because cell
-variables were never what stood in their way
+rewind the caller is not told about a parameter the frame writes over, because
+that was never what stood in their way
 
 the reset is what `either` prefers, because of what it does *not* do. the rewind
 re-executes the caller's whole line, so every question about whether a restart is
@@ -188,15 +188,15 @@ because of it. reset the frame instead and the caller stays suspended in its
 | `f()` as the last statement   | refused — nothing runs after the call | restarted                       |
 
 what the reset costs instead is a much smaller list, and it is about the frame
-rather than about its caller — see `Unresettable`. the two that matter:
+rather than about its caller — see `Unresettable`. the one that matters most:
 
 - a frame that **writes over one of its own parameters** cannot be reset. the
     `CALL` moved the caller's operands into the parameter slots, so those slots are
     the only place what the call passed still exists, and a frame that has written
     over one has lost it. this is the case the rewind still serves, because
-    rewinding re-evaluates the arguments
-- a frame that **closes over names of its own** cannot be reset, because the
-    closures its first pass made would share its cells — see below
+    rewinding re-evaluates the arguments. a parameter that a closure captures is
+    held in a cell, which a function written inside this one can write with
+    `nonlocal`, so those are read for it too
 
 ### it is written, not asked for
 
@@ -287,17 +287,37 @@ and a tagged slot is left alone, which is what `PyStackRef_CLOSE` does with one
 
 ### a frame that makes cells of its own
 
-`MAKE_CELL` sits before the `RESUME` a frame is put back at. it turns the slot it
-is given into a cell of what that slot held, so a slot that is a cell already
-cannot be put through it again
+a name a nested function captures lives in a cell, and a call makes a new one for
+each: `MAKE_CELL` sits before the `RESUME` a frame is put back at, so going back
+there does not run it. a closure the first pass made can have got out — into a
+list, a callback, a thread — and a second pass sharing its cell would write where
+that closure reads, which no call ever does
 
-free variables are unaffected — a fresh frame is handed the very same cells by
+so a reset does what the call would have. every slot of `co_cellvars` is given a
+new cell, empty for a local and holding the argument for a parameter, and the old
+one stays with whatever still holds it.
+`a_closure_that_got_out_keeps_the_cell_it_was_made_with` has one that did
+
+what the call passed is in that cell and nowhere else, so a parameter that the body or
+anything inside it writes is `RebindsAParameter`, as one with no cell is. which
+instructions are the parameter's and which are a comprehension's variable of the same
+name is followed along the paths through the code: cpython puts the end of an `async`
+comprehension after the rest of the function. a cell can also be reached from outside
+the code. one that was **emptied** through `cell_contents` is `LostAParameter`, and one
+that something else was put in looks like any other, so the reset says that a parameter
+holds what it held rather than what was passed
+
+**free** variables are left alone. a fresh frame is handed the very same cells by
 `COPY_FREE_VARS` rather than making new ones, so keeping those slots is exactly
-right. **cell** variables are not: a fresh call makes new cells, and a closure
-the first pass created is still holding the old ones. a reset frame sharing them
-would let that escaped closure see the second pass's writes, which is a program
-behaviour the program does not have. so a code object with cell variables is
-refused
+right
+
+a comprehension is compiled into the function it is in, and its variables borrow the
+slots of names it shares with it. for a local or a cell the function's own is put
+back when the comprehension ends, so a frame can be run again from the middle of one.
+for a **free** variable it is not: where something in the comprehension captures its
+variable, cpython makes the new cell in the slot the enclosing function's was in and
+leaves it there. the function reads the comprehension's from then on, and one run
+again would read it from its first line. that is `LosesAFreeVariable`
 
 ### it leaves no block
 
