@@ -1632,6 +1632,35 @@ pub enum Unresettable {
         kind: Suspendable,
     },
 
+    /// a frame above the one asked about was entered from native code
+    ///
+    /// the `key` of a `sorted`, a function `map` calls, an `__init__`. `f_back`
+    /// steps over the native code, so the frame below looks like the caller and
+    /// is not: a forced return is handed to the native code, which carries on
+    /// with a value the program never computed and may call the program again
+    /// before the frame below runs anything. measured on 3.14: `sorted` called
+    /// its key a second time during the unwind, and raised `TypeError` in the
+    /// program on being handed `None`
+    ///
+    /// **an `__init__` is no exception**, though the `None` it is forced to
+    /// return is what it returns anyway. `list(map(C, items))` enters one from
+    /// native code just as `C()` does, with the same `f_back`, and there the
+    /// native code goes on to build the next object
+    AFrameAboveWasCalledThroughNative {
+        /// the frame in the way
+        function: String,
+    },
+
+    /// bpd could not read which frame a frame above this one returns to
+    ///
+    /// the interpreter's own link between two frames is matched against a probe,
+    /// for the reason [`Self::LayoutUnknown`] gives, and a program running under
+    /// a PEP 523 frame evaluator is one where nothing matches
+    AFrameAboveHasAnUnknownLink {
+        /// the frame in the way
+        function: String,
+    },
+
     /// something would run in a frame between the forced return and bpd getting
     /// control back
     ///
@@ -1750,6 +1779,20 @@ impl std::fmt::Display for Unresettable {
                 "`{function}` is above it and is {kind}, so forcing it out would \
                  raise `StopIteration` in whatever drives it rather than \
                  returning down the stack"
+            ),
+            Self::AFrameAboveWasCalledThroughNative { function } => write!(
+                formatter,
+                "`{function}` is above it and was called by native code rather \
+                 than by the frame below it directly, so forcing it out would \
+                 hand that native code a value the program never computed, and it \
+                 could raise or call the program again. `{function}` itself is \
+                 not stopped from being run again by this"
+            ),
+            Self::AFrameAboveHasAnUnknownLink { function } => write!(
+                formatter,
+                "`{function}` is above it, and bpd could not read from this \
+                 interpreter whether native code called it, which is what would \
+                 be handed its forced return"
             ),
             Self::ATailWouldRun { function, opcode } => write!(
                 formatter,

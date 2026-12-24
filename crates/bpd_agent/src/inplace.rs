@@ -207,6 +207,9 @@ pub(crate) fn leaves(
             kind,
         }));
     }
+    if let Err(why) = returns_to_its_caller(frame, &function)? {
+        return Ok(Err(why));
+    }
     // the innermost is not suspended in a call — it is where the thread is
     // held — so it has no tail and always has to be forced
     let forcing = if innermost {
@@ -226,6 +229,39 @@ pub(crate) fn leaves(
         return Ok(Err(Unresettable::AFrameAboveHasNoCleanExit { function }));
     }
     Ok(Ok(()))
+}
+
+/// whether a forced return of this frame goes to the frame below it, rather than
+/// into native code that called it
+///
+/// native code handed one carries on with it, and what it does next is the
+/// program's to say: `sorted` calls its key again, and raises on a `None`. every
+/// other question here is about the two python frames, and `f_back` names the
+/// same one either way
+fn returns_to_its_caller(
+    frame: &Bound<'_, PyAny>,
+    function: &str,
+) -> PyResult<Result<(), Unresettable>> {
+    let caller = frame.getattr("f_back")?;
+    if caller.is_none() {
+        // the outermost frame, which has nothing below it to be unwound to. a
+        // stack asks this of every frame it passes, the last one included
+        return Ok(Ok(()));
+    }
+    Ok(match interpframe::called_directly(frame, &caller)? {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Unresettable::AFrameAboveWasCalledThroughNative {
+            function: function.to_string(),
+        }),
+        // the layout itself was read for the target already, so what is not
+        // known is the link
+        Err(interpframe::Unreachable::Uncalibrated) => {
+            Err(Unresettable::AFrameAboveHasAnUnknownLink {
+                function: function.to_string(),
+            })
+        }
+        Err(why @ interpframe::Unreachable::NotItsOwnCode) => Err(unreachable_as(why)),
+    })
 }
 
 /// whether the target of an unwind is ever executing again once the frames
