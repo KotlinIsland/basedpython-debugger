@@ -23,10 +23,9 @@ use bpd_test::debuggee::{Fixture, line_of};
 
 /// the program the restart was offered on everywhere, as it was reported
 ///
-/// stopped on the first `print(a)`, `f` is reset where it stands, and
-/// `<module>` is refused: nothing follows its call to `f`, so once `f` has been
-/// forced out of the way the module frame returns as well and is never
-/// executing again
+/// stopped on the first `print(a)`, `f` is reset where it stands. `<module>` used
+/// to be refused, because nothing follows its call to `f` and nothing could be
+/// done to it before it returned as well
 const REPORTED: &str = "def f():
     a = 2
     print(a)
@@ -36,30 +35,28 @@ f()
 ";
 
 #[test]
-fn the_frame_a_restart_would_refuse_says_so_and_the_one_it_would_take_up_does_not() {
-    let fixture = Fixture::new("reported", REPORTED);
-    let mut debuggee = launch(&fixture);
-    held_at(&mut debuggee, &fixture.path(), 3);
+fn a_frame_whose_call_is_the_last_thing_it_does_is_offered_and_taken_up() {
+    for (depth, function) in [(0, "f"), (1, "<module>")] {
+        let fixture = Fixture::new(&format!("reported_{depth}"), REPORTED);
+        let mut debuggee = launch(&fixture);
+        held_at(&mut debuggee, &fixture.path(), 3);
 
-    let stack = debuggee.the_stack(None).expect("the stack was answered");
-    assert_eq!(said(&stack), [("f", true), ("<module>", false)]);
-
-    // and the restart agrees, both ways round
-    let error = debuggee
-        .restart_frame(stack.frames[1].id, Again::Either)
-        .expect_err("the module frame was said not to be restartable");
-    assert!(
-        error.to_string().contains("nothing follows the call"),
-        "the refusal is the one that made the stack say so: {error}"
-    );
-    match debuggee
-        .restart_frame(stack.frames[0].id, Again::Either)
-        .expect("`f` was said to be restartable")
-    {
-        Restarted::Reset(_) => {}
-        other => panic!("expected `f` to be reset where it stands, got {other:?}"),
+        let stack = debuggee.the_stack(None).expect("the stack was answered");
+        assert_eq!(said(&stack), [("f", true), ("<module>", true)]);
+        let restarted = debuggee
+            .restart_frame(stack.frames[depth].id, Again::Either)
+            .expect("the frame was said to be restartable");
+        match (depth, restarted) {
+            (0, Restarted::Reset(_)) => {}
+            (1, Restarted::Unwinding(_)) => {
+                landed(&mut debuggee);
+            }
+            (_, other) => panic!("`{function}` was not run again where it stands: {other:?}"),
+        }
+        let stack = debuggee.the_stack(None).expect("the stack was answered");
+        assert_eq!(stack.frames[0].name(), function);
+        to_exit(&mut debuggee);
     }
-    to_exit(&mut debuggee);
 }
 
 /// a frame only the rewind can restart, a generator, and a coroutine
@@ -177,10 +174,9 @@ fn a_generator_and_a_coroutine_are_not_restartable() {
 ///
 /// held in `leaf`, these are, from the top: a frame the reset takes up; one
 /// whose frames above can be forced out; one whose call is the last thing its
-/// line does, so it returns as soon as they do; one whose line stores the
-/// result through an attribute, which is the program's code running after the
-/// forced return; one that makes a cell; a generator; a coroutine; asyncio's
-/// own frames; and the module
+/// line does; one whose line stores the result through an attribute; one that
+/// makes a cell; a generator, which nothing below can have forced out of its
+/// way; a coroutine; asyncio's own frames; and the module
 const EVERY_SHAPE: &str = r#"import asyncio
 import pathlib
 
@@ -332,8 +328,8 @@ fn every_frame_of_a_stack_is_restartable_exactly_when_the_restart_takes_it_up() 
         &[
             ("leaf", true),
             ("resets", true),
-            ("returns_with_it", false),
-            ("stores_through_an_attribute", false),
+            ("returns_with_it", true),
+            ("stores_through_an_attribute", true),
             ("makes_a_cell", false),
             ("generating", false),
             ("driving", false),

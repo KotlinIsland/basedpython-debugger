@@ -13,8 +13,8 @@ single rule of cpython's
 
 ## the rule: cpython asks the thread, not the frame
 
-every way `bpd` restarts anything is a move made by assigning `frame.f_lineno`,
-and `frame_lineno_set_impl` decides whether to allow one by
+a restart through the caller is a move made by assigning `frame.f_lineno`, and
+`frame_lineno_set_impl` decides whether to allow one by
 `tstate->what_event` — the event the **thread** is in. a move is permitted from
 `PY_RESUME`, `JUMP`, `BRANCH`, `LINE` and `PY_YIELD` and from nothing else.
 measured from `sys.monitoring` callbacks on 3.13, 3.14, 3.14t and 3.15:
@@ -29,6 +29,11 @@ measured from `sys.monitoring` callbacks on 3.13, 3.14, 3.14t and 3.15:
 | `PY_UNWIND`                          | `can only jump from a 'line' trace event`               |
 | `EXCEPTION_HANDLED`                  | `can only jump from a 'line' trace event`               |
 | no callback at all — a fork's stop   | `f_lineno can only be set in a trace function`          |
+
+a reset [where the frame stands](jumps.md#it-is-written-not-asked-for) assigns
+nothing and is under the same rule for a reason of its own: after a `LINE` callback
+the interpreter goes on from where the frame says it is, and after a `PY_RETURN`, a
+`RAISE` or a `PY_UNWIND` it finishes what it was doing whatever the frame says
 
 so at an exception stop **no frame of the stack can be moved**, whichever is
 asked about. before this, the stack offered `restartable: true` — DAP's

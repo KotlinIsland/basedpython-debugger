@@ -833,6 +833,23 @@ pub enum Missed {
         interpreter: i64,
     },
 
+    /// raised on a thread bpd was restarting a frame of, where it holds nothing
+    ///
+    /// the catchpoints are the ones whose **name** covers the event; their conditions
+    /// were not asked
+    WhileRestarting {
+        /// every catchpoint whose name covers the event, smallest id first
+        catchpoints: Vec<u32>,
+        /// the event cpython raised
+        event: String,
+        /// the interpreter's identity for the thread that raised it
+        thread: u64,
+        /// whether it was a finaliser of something the frames held, run as bpd let
+        /// go of it. otherwise it was another tool of the program's own, as it was
+        /// told of the frames returning
+        finalising: bool,
+    },
+
     /// bpd failed, deciding whether to stop or letting the thread go after it
     /// had
     ///
@@ -869,6 +886,28 @@ impl fmt::Display for Missed {
                  and the event went ahead. said once for each event of each \
                  interpreter until the catchpoints are set again"
             ),
+            Self::WhileRestarting {
+                catchpoints,
+                event,
+                thread,
+                finalising,
+            } => {
+                let raised = if *finalising {
+                    "it was raised by a finaliser of something the restarted frames \
+                     held, which bpd was letting go of"
+                } else {
+                    "it was raised by another tool of the program's own, as it was told \
+                     of a frame returning, and the frames were part way to where they \
+                     were being sent"
+                };
+                write!(
+                    formatter,
+                    "thread {thread} raised `{event}`, which catchpoint \
+                     {catchpoints:?} names, while bpd was restarting a frame of it, \
+                     and bpd did not stop for it: {raised}. no condition was asked and \
+                     the event went ahead"
+                )
+            }
             Self::Failed {
                 catchpoints,
                 event,

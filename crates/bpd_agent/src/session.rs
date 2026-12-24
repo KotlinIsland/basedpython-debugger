@@ -38,7 +38,7 @@ use pyo3::prelude::*;
 
 use crate::{
     armed, attach, breakpoints, conditions, events, exceptions, frames, pause, replace, restarts,
-    sources, steps, stops, templates, threads, unwinds, watches, world,
+    sources, steps, stops, templates, threads, watches, world,
 };
 
 /// tell the engine what a logpoint had to say, and carry straight on
@@ -90,7 +90,10 @@ pub(crate) fn refresh_events(python: Python<'_>) -> PyResult<()> {
         events::Global {
             py_start: true,
             line: world::parking() || pause::pausing() || crate::trail::recording(),
-            py_unwind: following || exceptions::uncaught_armed() || watches::wants_exits(),
+            py_unwind: following
+                || exceptions::uncaught_armed()
+                || watches::wants_exits()
+                || crate::unwinds::wants_exits(),
             // and the code a watched attribute is used in is looked at as a
             // frame of it is entered
             py_throw: entering || crate::attributes::armed(),
@@ -120,7 +123,8 @@ pub(crate) fn refresh_code(python: Python<'_>, code: &Bound<'_, PyAny>) -> PyRes
             | templates::local(address)
             | crate::tasks::local(address)
             | watches::local(address)
-            | crate::attributes::local(address),
+            | crate::attributes::local(address)
+            | crate::unwinds::local(address),
     )
 }
 
@@ -369,16 +373,9 @@ fn restarting(
             attach::send(&FromAgent::Restarting { restarted });
             Ok(Answered::StayHeld)
         }
-        frames::Restart::Unwinding {
-            unwinding,
-            target,
-            above,
-            function,
-        } => {
-            // armed before the answer goes out, for the reason a rewind is: a
-            // client which reads it and asks something of this session must not
-            // find a thread that is neither held nor watched for
-            unwinds::arm(python, thread, ticket.stop, &target, &above, function)?;
+        // the frames are written and the landing is armed, so the thread has to
+        // be let go: nothing between here and that may fail
+        frames::Restart::Unwinding(unwinding) => {
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {
                 restarted: bpd_core::Restarted::Unwinding(unwinding),
@@ -569,6 +566,7 @@ pub(crate) fn stop_taking_off(
     // stop it belongs to, and there is nothing here for one from an older stop
     // to be answered against
     drop(stopped);
+    crate::inplace::have_its_line_announced(python)?;
 
     // the one exception that does leave here. the program was asked to end and
     // its signal handler ran inside an evaluation of bpd's, so the exit it

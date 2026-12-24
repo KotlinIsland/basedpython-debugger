@@ -5700,15 +5700,10 @@ fn restarting(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
                 reset.frame.function,
                 reset.frame.file,
                 reset.frame.line,
-                if reset.emptied.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        ". {:?} are unbound again, the way a call that had just \
-                         started would have them",
-                        reset.emptied
-                    )
-                }
+                reset
+                    .changed()
+                    .iter()
+                    .fold(String::new(), |said, changed| said + ". " + changed)
             ),
             Vec::new(),
         ),
@@ -5726,8 +5721,17 @@ fn restarting(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
             "pause",
             format!(
                 "the restart of `{function}` could not be finished: {why}. the \
-                 thread is held at {file}:{line}, and line {wanted} of the \
-                 caller is where the restart was going"
+                 thread is held at {}{}",
+                bpd_core::place(file, *line),
+                // a frame run again where it stands was never going to its caller
+                if matches!(why, bpd_core::Abandoned::AnotherToolRaised { .. }) {
+                    String::new()
+                } else {
+                    format!(
+                        ", and line {wanted} of the caller is where the restart was \
+                         going"
+                    )
+                }
             ),
             Vec::new(),
         ),
@@ -6644,6 +6648,22 @@ mod tests {
     use bpd_core::Unbound;
 
     use super::*;
+
+    #[test]
+    fn a_restart_that_was_abandoned_at_no_line_does_not_name_line_zero() {
+        // a module the exception is leaving stands before its first line
+        let (_, said, _) = restarting(&StopReason::RestartAbandoned {
+            function: "<module>".to_string(),
+            wanted: 0,
+            file: "app.py".to_string(),
+            line: 0,
+            why: bpd_core::Abandoned::AnotherToolRaised {
+                error: None,
+                reached_a_handler: false,
+            },
+        });
+        assert!(said.ends_with("app.py, at no line of it"), "{said}");
+    }
 
     /// a directory a program on **this** platform could really be in
     ///

@@ -7,7 +7,9 @@
 //! suspended ancestor of the raising frame is refused at a `RAISE` exactly as
 //! the raising frame is. so a stop made in any other event can move nothing,
 //! whichever frame is asked about — and one made with an exception in flight
-//! can still have a frame **retried**, once the exception reaches its caller
+//! can still have a frame **retried**, once the exception reaches its caller.
+//! a frame bpd writes the position of itself is under the same rule, because it
+//! is only after a line that the interpreter goes on from where a frame says it is
 //!
 //! the stop does not know which callback it was made from, and every one of
 //! them would have to say so at every place it holds a thread. so each callback
@@ -30,7 +32,7 @@ use pyo3::prelude::*;
 pub(crate) enum Inside {
     /// a `LINE` event: every mechanism of restart frame is open
     Line,
-    /// an event cpython moves no frame from, with nothing in flight
+    /// an event no frame can be sent anywhere from, with nothing in flight
     Unmovable(HeldIn),
     /// a `RAISE` or a `PY_UNWIND`, and the exception it carries
     ///

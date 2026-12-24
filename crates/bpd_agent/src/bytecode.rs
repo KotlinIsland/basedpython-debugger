@@ -516,7 +516,9 @@ struct Read {
     /// [`rebinds_a_parameter`], once it has been asked for
     rebinds: OnceLock<Option<String>>,
     /// what `stacks::marked` works out, once it has been asked for
-    stacks: OnceLock<HashMap<u32, Vec<stacks::Kind>>>,
+    stacks: OnceLock<stacks::Walked>,
+    /// [`body`], once it has been asked for
+    body: OnceLock<Option<Body>>,
 }
 
 /// one code object's [`Read`], and the code object it is of
@@ -600,6 +602,7 @@ fn read(code: &Bound<'_, PyAny>) -> PyResult<Arc<Read>> {
         tails: OnceLock::new(),
         rebinds: OnceLock::new(),
         stacks: OnceLock::new(),
+        body: OnceLock::new(),
     });
     // a code object that will not take a weak reference is answered without
     // being kept, rather than refused: keeping it is an economy, not a
@@ -695,6 +698,14 @@ fn spans(code: &Bound<'_, PyAny>) -> PyResult<Vec<Span>> {
     Ok(spans)
 }
 
+/// the line the instruction at an offset carries, if it carries one of the file
+pub(crate) fn line_at(code: &Bound<'_, PyAny>, offset: u32) -> PyResult<Option<u32>> {
+    Ok(spans(code)?
+        .iter()
+        .find(|span| offset >= span.start && offset < span.end)
+        .map(|span| span.line))
+}
+
 /// one contiguous run of instructions that carry one line
 struct Span {
     start: u32,
@@ -745,8 +756,32 @@ fn destination(spans: &[Span], line: u32) -> Option<u32> {
 /// the format is four varints per entry, six bits to a byte, bit 6 continuing
 /// and bit 7 opening an entry, with the offsets in **code units**
 pub(crate) fn inside_a_block(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<bool> {
-    Ok(handler_covering(code, lasti)?.is_some())
+    let kept = read(code)?;
+    let mut around = handler_covering(code, lasti)?;
+    while let Some(handler) = around {
+        let opens = kept
+            .instructions
+            .iter()
+            .find(|one| one.offset == handler)
+            .unwrap_or_else(|| {
+                unreachable!("a handler begins at an instruction, and {handler} is not one")
+            });
+        if !COMPILERS_OWN.contains(&opens.opname.as_str()) {
+            return Ok(true);
+        }
+        around = handler_covering(code, handler)?;
+    }
+    Ok(false)
 }
+
+/// what a handler opens with when no block of the program's asked for it
+///
+/// in the order here: a comprehension putting back the names it shadowed, a
+/// generator turning a `StopIteration` into a `RuntimeError`, an `await` or a
+/// `yield from` that was thrown into, and an `async for` that has run out. a
+/// handler of a `with` or a `try` opens with none of them, which was read off
+/// every handler in 500 modules of the stdlib on 3.13, 3.14 and 3.15
+const COMPILERS_OWN: &[&str] = &["SWAP", "CALL_INTRINSIC_1", "CLEANUP_THROW", "END_ASYNC_FOR"];
 
 /// the offset of the handler the exception table sends `lasti` to, if any
 ///
@@ -2006,154 +2041,193 @@ fn first_parameter_written(
     Ok(None)
 }
 
-/// the offset a jump to the top of a code object lands at
+/// where a body begins and where it can be made to return
 ///
-/// **not zero.** the prologue cpython puts before `RESUME` — `MAKE_CELL` for
-/// every cell variable, `COPY_FREE_VARS` for a closure — is in a `co_lines`
-/// range carrying **no line at all**, measured on 3.13, 3.14 and 3.15 as
-/// `(0, 2, None)`. `f_lineno` chooses among marks and a range with no line has
-/// none, so offset 0 is not somewhere a frame can be sent
-///
-/// what it lands on instead is the first range that does carry a line, which is
-/// the `RESUME`. that is why a code object with cell variables cannot be reset:
-/// its `MAKE_CELL` is on the far side of a door there is no handle on
-pub(crate) fn top_offset(code: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
-    Ok(spans(code)?.iter().map(|span| span.start).min())
-}
-
-/// the stores on [`BESIDE_THE_CALL`] that write somewhere the frame is not
-///
-/// a rewind may permit these — it separately reasons about what the restarted
-/// call could read — but an unwind may not. the frame carrying them is about to
-/// be discarded and the write is not, so it outlives the frame that made it
-///
-/// it exists to be **checked against**, in `tails_and_the_call_agree`, rather
-/// than to be consulted: [`AFTER_A_FORCED_RETURN`] is written out in full so
-/// that an opcode added to [`BESIDE_THE_CALL`] is not permitted here by
-/// derivation
-#[cfg(test)]
-const OUTSIDE_THE_FRAME: &[&str] = &["STORE_DEREF", "STORE_GLOBAL", "STORE_NAME"];
-
-/// what may run between a forced return arriving in a frame and bpd getting
-/// control back
-///
-/// spelled out rather than derived as "[`BESIDE_THE_CALL`] minus
-/// `OUTSIDE_THE_FRAME`", deliberately: derived, an opcode added to that list
-/// would be permitted here without anybody deciding it should be, which is the
-/// silent widening an allow list exists to prevent. `tails_and_the_call_agree`
-/// keeps the two from contradicting each other instead
-const AFTER_A_FORCED_RETURN: &[&str] = &[
-    "LOAD_FAST",
-    "LOAD_FAST_BORROW",
-    "LOAD_FAST_CHECK",
-    "LOAD_FAST_LOAD_FAST",
-    "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
-    "LOAD_CONST",
-    "LOAD_COMMON_CONSTANT",
-    "LOAD_SMALL_INT",
-    "LOAD_GLOBAL",
-    "LOAD_DEREF",
-    "LOAD_NAME",
-    "PUSH_NULL",
-    "COPY",
-    "SWAP",
-    "BUILD_TUPLE",
-    "BUILD_LIST",
-    "POP_TOP",
-    "STORE_FAST",
-    "STORE_FAST_STORE_FAST",
-    "STORE_FAST_LOAD_FAST",
-    "NOP",
-    "NOT_TAKEN",
-    "RESUME",
-    "CACHE",
-    "EXTENDED_ARG",
-];
-
-/// what a frame does after a call it is suspended in returns
-pub(crate) struct Tail {
-    /// the line the call is on
-    pub(crate) line: u32,
-    /// whether the frame returns rather than reaching another line
+/// what a restart aims a frame at. a function of the instructions alone, so it
+/// is kept with them — see [`Read`]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Body {
+    /// the `RESUME` the body is entered through
     ///
-    /// when it does, no `LINE` event fires in it again: it is gone as soon as
-    /// the frame above it is. that is what bpd wants of a frame it is unwinding
-    /// **past**, and it is the end of the road for the frame it is unwinding
-    /// **to**
-    pub(crate) returns: bool,
-    /// an instruction after the call that is not on the allow list, if any
-    pub(crate) runs: Option<String>,
+    /// the prologue before it — `MAKE_CELL` for every cell variable,
+    /// `COPY_FREE_VARS` for a closure — is what a call does once, and has been
+    /// done
+    pub(crate) resume: u32,
+    /// the instruction after it, which is the first of the program's
+    pub(crate) first: u32,
+    /// the return a frame being discarded is sent to, if there is one
+    pub(crate) returns: Option<Return>,
 }
 
-/// what runs in `code` after the call at `lasti` hands control back
+/// a return instruction outside every handler of its code object
 ///
-/// only as far as the end of the run the call is in. past that is either a new
-/// line — which is where bpd gets control — or a range carrying no line, and
-/// neither is something that runs before the event
+/// outside, because a tool of the program's own can raise from the event a
+/// return is announced with, and an exception raised where a handler covers it
+/// would run that handler in a frame that is being discarded
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Return {
+    pub(crate) offset: u32,
+    /// whether it returns what is on the stack, rather than a constant of its
+    /// own the way 3.13's `RETURN_CONST` does
+    pub(crate) takes: bool,
+}
+
+/// where this code object's body begins and returns
 ///
-/// `None` when `lasti` is at an offset the code object's own line table does not
-/// cover, which is the same thing [`Unrestartable::CallerHasNoLine`] reports and
-/// is not something to guess about
-pub(crate) fn tail_after(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<Tail>> {
+/// `None` for one with no `RESUME`, which no compiler emits
+pub(crate) fn body(code: &Bound<'_, PyAny>) -> PyResult<Option<Body>> {
     let kept = read(code)?;
-    let read = &kept.instructions;
-    let spans = spans(code)?;
-    let Some(holding) = spans
+    if let Some(body) = kept.body.get() {
+        return Ok(*body);
+    }
+    // worked out before the cell is asked, because working it out can raise.
+    // another thread may fill it meanwhile, with the same answer
+    let table = exception_table(code)?;
+    let worked_out = body_of(&kept.instructions, &table);
+    Ok(*kept.body.get_or_init(|| worked_out))
+}
+
+/// [`body`], worked out
+fn body_of(instructions: &[Instruction], table: &[Handler]) -> Option<Body> {
+    // the low two bits of its argument say what it resumes from, and zero is a
+    // function's start. a generator expression has more than one of those, and
+    // the first is the one it is entered through
+    let entered = instructions
         .iter()
-        .find(|span| lasti >= span.start && lasti < span.end)
-    else {
+        .position(|one| one.opname == "RESUME" && one.arg.unwrap_or(0) % 4 == 0)?;
+    let first = instructions.get(entered + 1)?;
+    let returning = |opname: &str| {
+        instructions
+            .iter()
+            .find(|one| {
+                one.opname == opname
+                    && !table
+                        .iter()
+                        .any(|entry| one.offset >= entry.start && one.offset < entry.end)
+            })
+            .map(|one| Return {
+                offset: one.offset,
+                takes: opname == "RETURN_VALUE",
+            })
+    };
+    let resume = instructions[entered].offset;
+    let in_reach = |one: &Return| u16::try_from((one.offset - resume) / 2).is_ok();
+    // the one that takes a value first: a frame that is handed one can leave
+    // through it with nothing left over. but not ahead of one that can be reached
+    let returns = match (returning("RETURN_VALUE"), returning("RETURN_CONST")) {
+        (Some(value), Some(constant)) if !in_reach(&value) && in_reach(&constant) => Some(constant),
+        (value, constant) => value.or(constant),
+    };
+    Some(Body {
+        resume,
+        first: first.offset,
+        returns,
+    })
+}
+
+/// where a frame running this body stands to begin it again
+///
+/// its `RESUME`, which carries the line of the `def`. a **module's** carries line
+/// 0, which is not a line of the file, so a module stands at the first
+/// instruction after it — which is the first of the program's either way
+///
+/// `None` when neither carries a line, or when the instruction after the
+/// `RESUME` does not. that one is where the interpreter announces the first line
+/// of a frame it has returned into, so a body without it — an empty module — has
+/// no first line at all
+pub(crate) fn top(code: &Bound<'_, PyAny>, body: &Body) -> PyResult<Option<u32>> {
+    // read each time rather than kept, for the reason [`Read`] gives
+    if line_at(code, body.first)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(if line_at(code, body.resume)?.is_some() {
+        body.resume
+    } else {
+        body.first
+    }))
+}
+
+/// how many values the call a frame is suspended in has taken off its stack
+///
+/// the walk [`stacks`] makes says what is on the stack **before** an
+/// instruction. a call that pushed a frame has already moved its operands into
+/// it, and has not yet pushed the one value it leaves, so what is gone is one
+/// less than what the instruction does in all. measured to hold for every
+/// instruction that enters a python frame — the calls, a property read, a
+/// `__getitem__` — over some 12000 call sites on each of six builds
+///
+/// `None` when no instruction is at `lasti`, or when one there would have to
+/// have taken fewer than none
+pub(crate) fn taken_by_the_call(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<usize>> {
+    let kept = read(code)?;
+    let Some(call) = kept.instructions.iter().find(|one| one.offset == lasti) else {
         return Ok(None);
     };
+    let dis = crate::stdlib::dis(code.py())?;
+    Ok(usize::try_from(1 - stacks::effect_of(&dis, call)?).ok())
+}
 
-    let mut tail = Tail {
-        line: holding.line,
-        returns: false,
-        runs: None,
+/// where a frame suspended at `lasti` goes on from when what it entered returns
+///
+/// the next instruction, or where a `SEND` says: what it drives has finished,
+/// and it leaves the loop. `None` when nothing is at `lasti`, or nothing follows
+pub(crate) fn goes_on_from(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Option<u32>> {
+    let kept = read(code)?;
+    let Some(at) = kept.instructions.iter().position(|one| one.offset == lasti) else {
+        return Ok(None);
     };
-    for one in read
-        .iter()
-        .filter(|one| one.offset > lasti && one.offset < holding.end)
-    {
-        if RETURNING.contains(&one.opname.as_str()) {
-            tail.returns = true;
-            break;
-        }
-        if tail.runs.is_none() && !AFTER_A_FORCED_RETURN.contains(&one.opname.as_str()) {
-            tail.runs = Some(one.opname.clone());
-        }
-    }
-    Ok(Some(tail))
+    let one = &kept.instructions[at];
+    Ok(if one.opname == "SEND" {
+        one.jump_target
+    } else {
+        kept.instructions.get(at + 1).map(|next| next.offset)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    /// the unwind's allow list says nothing the call's does not
+    use super::{
+        BESIDE_THE_CALL, EXITING, Instruction, THROUGH_GLOBALS, THROUGH_LOCALS, WRITES_A_NAME,
+        body_of, written_after_the_call,
+    };
+
+    /// which return a frame above is sent to, when a body has both kinds
     ///
-    /// they are written out separately so that neither widens the other by
-    /// accident, and this is what stops them drifting into disagreement: an
-    /// opcode this permits and `BESIDE_THE_CALL` does not would be one an unwind
-    /// runs and a rewind refuses, which is two answers about the same bytecode
+    /// on 3.13, which is the one that has both. the interpreter keeps how far away
+    /// it is in sixteen bits, so the kind that is preferred is not the one to take
+    /// when only the other can be reached
     #[test]
-    fn tails_and_the_call_agree() {
-        for opname in AFTER_A_FORCED_RETURN {
-            assert!(
-                BESIDE_THE_CALL.contains(opname),
-                "`{opname}` may run after a forced return but not beside a call"
-            );
-        }
-        for opname in OUTSIDE_THE_FRAME {
-            assert!(
-                !AFTER_A_FORCED_RETURN.contains(opname),
-                "`{opname}` writes outside the frame and may not run after a \
-                 forced return"
-            );
+    fn a_return_that_can_be_reached_is_taken_before_one_that_cannot() {
+        let one = |offset: u32, opname: &str| Instruction {
+            offset,
+            opname: opname.to_string(),
+            opcode: 0,
+            attribute: None,
+            names: Vec::new(),
+            arg: Some(0),
+            jump_target: None,
+        };
+        // two bytes to a code unit, and the furthest is 65535 of them
+        let far = 2 * 65536;
+        for (value, constant, taken) in [
+            (20, 10, (20, true)),
+            (far, 10, (10, false)),
+            (far - 2, 10, (far - 2, true)),
+            (far, far + 2, (far, true)),
+        ] {
+            let mut body = vec![
+                one(0, "RESUME"),
+                one(2, "NOP"),
+                one(value, "RETURN_VALUE"),
+                one(constant, "RETURN_CONST"),
+            ];
+            body.sort_by_key(|one| one.offset);
+            let returns = body_of(&body, &[])
+                .and_then(|body| body.returns)
+                .expect("the body returns");
+            assert_eq!((returns.offset, returns.takes), taken);
         }
     }
-
-    use super::{
-        AFTER_A_FORCED_RETURN, BESIDE_THE_CALL, EXITING, Instruction, OUTSIDE_THE_FRAME,
-        THROUGH_GLOBALS, THROUGH_LOCALS, WRITES_A_NAME, written_after_the_call,
-    };
 
     /// nothing at a frame's own exit writes through a namespace
     ///

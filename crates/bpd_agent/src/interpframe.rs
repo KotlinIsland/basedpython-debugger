@@ -1,13 +1,17 @@
 //! the frame's own data, reached by a layout that is measured rather than declared
 //!
 //! cpython will move a running frame — `frame.f_lineno = line` pops the operand
-//! stack, closes what it pops, runs the block cleanup that a jump implies and
-//! sets the instruction pointer. what it will not do is **unbind a local**. a
-//! jump binds every unbound local of the frame to `None`, and a frame restarted
-//! at the top of its own body therefore starts with names bound that a frame
-//! the interpreter had just built would not have
+//! stack, closes what it pops and sets the instruction pointer. three things it
+//! will not do, and a restart needs all of them:
 //!
-//! that is the whole of the difference, and it is not a cosmetic one:
+//! - move a frame that is **not the one executing**. it crashes rather than
+//!   refuses, measured on 3.13, 3.14 and 3.15, and the frames of a stack that is
+//!   to be unwound are all but one of them not executing
+//! - move one with more than 21 values on its stack, or across an instruction its
+//!   own walk of the code gives up on
+//! - **unbind a local**. a jump binds every unbound local of the frame to `None`,
+//!   so a frame moved to the top of its own body starts with names bound that a
+//!   frame the interpreter had just built would not have:
 //!
 //! ```py
 //! def f(arg):
@@ -16,10 +20,11 @@
 //!     print(cond)          # a fresh call raises UnboundLocalError
 //! ```
 //!
-//! a frame reset by a jump alone prints `None` there. so the reset is a jump
-//! **and** this: every slot of `localsplus` that a fresh call would not have
-//! bound is put back to empty, after the jump, because the jump is what bound
-//! them
+//! so a restart does not ask cpython to move anything. it writes what a move is:
+//! where the frame is, what is on its stack, and what its locals hold — see
+//! [`Move`]. everything that can be refused is read and decided before the first
+//! word is written, and what is written are plain stores, which cannot fail
+//! half way
 //!
 //! ## why the layout is measured
 //!
@@ -72,6 +77,8 @@ use std::sync::OnceLock;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::bytecode::stacks;
+
 /// how far into either object a field is looked for
 ///
 /// `PyFrameObject` is ten words and `localsplus` is never past word twelve on
@@ -105,6 +112,8 @@ pub(crate) struct Layout {
     localsplus: usize,
     /// what a slot holding nothing holds
     null_bits: usize,
+    /// what a slot holding `None` holds
+    none_bits: usize,
 }
 
 /// the layout of this interpreter's frames, once calibrated
@@ -167,9 +176,9 @@ pub(crate) fn running(frame: *mut pyo3::ffi::PyObject) -> *mut pyo3::ffi::_PyInt
 /// the slots it does not name are put back to empty and what they held is
 /// released
 ///
-/// **called after the jump, never before.** the jump is what binds the unbound
-/// locals to `None`, so a pass made first would leave exactly the slots this
-/// exists to clear
+/// for a frame that was moved by assigning to `f_lineno`, and **called after
+/// that, never before**: the jump is what binds the unbound locals to `None`, so
+/// a pass made first would leave exactly the slots this exists to clear
 pub(crate) fn unbind_locals(
     frame: &Bound<'_, PyAny>,
     keep: &[bool],
@@ -424,9 +433,9 @@ fn calibrate(python: Python<'_>) -> PyResult<Option<Layout>> {
                 }
                 // SAFETY: the three reads are bounded by the check above
                 let read = |at: usize| unsafe { data.add(localsplus + at).read() };
-                let null_bits = read(2);
+                let (none_bits, null_bits) = (read(1), read(2));
                 let matches = read(0) == held.as_ptr() as usize
-                    && read(1) & !TAG_BITS == none.as_ptr() as usize
+                    && none_bits & !TAG_BITS == none.as_ptr() as usize
                     && null_bits <= 1;
                 if matches {
                     found.push(Layout {
@@ -434,6 +443,7 @@ fn calibrate(python: Python<'_>) -> PyResult<Option<Layout>> {
                         executable,
                         localsplus,
                         null_bits,
+                        none_bits,
                     });
                 }
             }
@@ -556,19 +566,481 @@ fn calibrate_previous(python: Python<'_>, layout: Layout) -> PyResult<Option<usi
     })
 }
 
-/// whether this frame's data can be reached at all, before anything is written
+/// whether this frame's data can be reached at all, and moved
 ///
-/// the calibration and the code-object check, made **before** the jump that a
-/// reset begins with. after the jump the frame has already moved, and a layout
-/// that turned out not to be usable would leave a frame reset half way — which
-/// is the outcome the whole of this exists to prevent
+/// both layouts and the code-object check, asked before a restart decides
+/// anything else about a frame
 pub(crate) fn reachable(frame: &Bound<'_, PyAny>) -> PyResult<Result<(), Unreachable>> {
-    let Some(layout) = layout(frame.py())? else {
+    let python = frame.py();
+    let Some(layout) = layout(python)? else {
         return Ok(Err(Unreachable::Uncalibrated));
     };
+    if position(python, layout)?.is_none() {
+        return Ok(Err(Unreachable::Uncalibrated));
+    }
     let code = frame.getattr("f_code")?;
     match data_of(&layout, frame, &code)? {
         Some(_) => Ok(Ok(())),
         None => Ok(Err(Unreachable::NotItsOwnCode)),
+    }
+}
+
+/// where the fields that say where a frame **is** sit
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    /// the word holding `instr_ptr`, the instruction the frame is at
+    instr_ptr: usize,
+    /// the `uint16_t` holding `return_offset`: how many code units past
+    /// `instr_ptr` the frame goes on from when what it called returns
+    return_offset: usize,
+    /// what says how deep the frame's stack is
+    depth: Depth,
+}
+
+/// how a build records how deep a frame's stack is
+#[derive(Debug, Clone, Copy)]
+enum Depth {
+    /// the `int` counting slots from the start of `localsplus`, which is 3.13's
+    /// `stacktop`
+    Counted(usize),
+    /// the word pointing past the last live slot, which is `stackpointer` from
+    /// 3.14 on
+    Pointed(usize),
+}
+
+/// where those fields are, calibrated once
+fn position(python: Python<'_>, layout: Layout) -> PyResult<Option<Position>> {
+    static POSITION: OnceLock<Option<Position>> = OnceLock::new();
+    if let Some(found) = POSITION.get() {
+        return Ok(*found);
+    }
+    let calibrated = calibrate_position(python, layout)?;
+    Ok(*POSITION.get_or_init(|| calibrated))
+}
+
+/// the probes the position fields are matched against
+///
+/// `depths` is one generator suspended at five places and three depths, so the
+/// field that follows where it is and the one that follows how deep it is are
+/// each the only one that does. the other three are a frame suspended in a call
+/// of each width there is, handing its own frame over while it is: a `CALL` and
+/// its caches, a `CALL_FUNCTION_EX`, and a `SEND`, which goes on from the end of
+/// its loop
+const POSITION_PROBE: &str = "import sys
+
+
+def depths():
+    held = 'bpd frame probe'
+    yield sys._getframe()
+    yield 1
+    (1, held, (yield 2))
+    (1, held, 3, held, (yield 3), 4)
+    yield 5
+
+
+def inner(scan):
+    return scan(sys._getframe(1))
+
+
+def by_call(scan):
+    return inner(scan)
+
+
+def by_star(*scan):
+    return inner(*scan)
+
+
+def driven(scan):
+    yield scan(sys._getframe(1))
+
+
+def by_send(scan):
+    yield from driven(scan)
+";
+
+/// find the position fields by matching them against frames whose place and
+/// depth are known
+///
+/// **one match or none** for each, for the reason [`calibrate`] gives. only the
+/// header words are read, before `localsplus`, of a frame whose data was checked
+/// to hold its own code object
+fn calibrate_position(python: Python<'_>, layout: Layout) -> PyResult<Option<Position>> {
+    let builtins = python.import("builtins")?;
+    let namespace = PyDict::new(python);
+    let compiled = builtins.call_method1(
+        "compile",
+        (POSITION_PROBE, "<bpd frame position probe>", "exec"),
+    )?;
+    builtins.call_method1("exec", (compiled, &namespace))?;
+    let probe = |name: &str| -> PyResult<Bound<'_, PyAny>> {
+        Ok(namespace
+            .get_item(name)?
+            .unwrap_or_else(|| unreachable!("the probe source defines `{name}`")))
+    };
+
+    let generator = probe("depths")?.call0()?;
+    let next = || builtins.call_method1("next", (&generator,));
+    let frame = next()?;
+    let code = frame.getattr("f_code")?;
+    let Some(data) = data_of(&layout, &frame, &code)? else {
+        return Ok(None);
+    };
+    let locals = nlocalsplus(&code)?;
+    let mut seen = Vec::new();
+    for step in 0..5 {
+        if step > 0 {
+            next()?;
+        }
+        let lasti: u32 = frame.getattr("f_lasti")?.extract()?;
+        // a suspended `yield` has given its value away, so its stack is one
+        // shallower than it is when the instruction begins
+        let Ok(before) = stacks::asked(&code, lasti)? else {
+            return Ok(None);
+        };
+        let Some(depth) = before.len().checked_sub(1) else {
+            return Ok(None);
+        };
+        seen.push(Suspended {
+            lasti: lasti as usize,
+            depth: locals + depth,
+            // SAFETY: header words of a suspended frame whose data was checked
+            // to hold its own code object, inside the generator held above
+            words: (0..layout.localsplus)
+                .map(|word| unsafe { data.add(word).read() })
+                .collect(),
+        });
+    }
+
+    let counted: Vec<usize> = (0..layout.localsplus * 2)
+        .filter(|at| seen.iter().all(|one| one.int(*at) == one.depth))
+        .collect();
+    let first = data as usize + layout.localsplus * size_of::<usize>();
+    let pointed: Vec<usize> = (0..layout.localsplus)
+        .filter(|at| {
+            seen.iter()
+                .all(|one| one.words[*at] == first + one.depth * size_of::<usize>())
+        })
+        .collect();
+    let depth = match (counted.as_slice(), pointed.as_slice()) {
+        ([at], []) => Depth::Counted(*at),
+        ([], [at]) => Depth::Pointed(*at),
+        _ => return Ok(None),
+    };
+    let at: Vec<usize> = (0..layout.localsplus)
+        .filter(|at| {
+            seen.iter().all(|one| {
+                one.words[*at].wrapping_sub(seen[0].words[*at])
+                    == one.lasti.wrapping_sub(seen[0].lasti)
+            })
+        })
+        .collect();
+    let [instr_ptr] = at.as_slice() else {
+        return Ok(None);
+    };
+
+    let scan = pyo3::types::PyCFunction::new_closure(
+        python,
+        Some(c"scan"),
+        None,
+        move |arguments: &Bound<'_, pyo3::types::PyTuple>,
+              _: Option<&Bound<'_, PyDict>>|
+              -> PyResult<Vec<usize>> { going_on(&layout, depth, &arguments.get_item(0)?) },
+    )?;
+    let called: Vec<usize> = probe("by_call")?.call1((&scan,))?.extract()?;
+    let starred: Vec<usize> = probe("by_star")?.call1((&scan,))?.extract()?;
+    let sent: Vec<usize> = builtins
+        .call_method1("next", (probe("by_send")?.call1((&scan,))?,))?
+        .extract()?;
+    let all: Vec<usize> = called
+        .into_iter()
+        .filter(|at| starred.contains(at) && sent.contains(at))
+        .collect();
+    let [return_offset] = all.as_slice() else {
+        return Ok(None);
+    };
+    Ok(Some(Position {
+        instr_ptr: *instr_ptr,
+        return_offset: *return_offset,
+        depth,
+    }))
+}
+
+/// what the header of a suspended probe held, and what it should say
+struct Suspended {
+    /// where it was, in bytes from the start of its code
+    lasti: usize,
+    /// how many slots of `localsplus` were live, the stack's included
+    depth: usize,
+    words: Vec<usize>,
+}
+
+impl Suspended {
+    /// the `int` at this place of the header, or an impossible count for one
+    /// that is negative
+    fn int(&self, at: usize) -> usize {
+        let bytes = self.words[at / 2].to_ne_bytes();
+        let half = &bytes[at % 2 * 4..][..4];
+        let int = i32::from_ne_bytes(half.try_into().expect("half a word is four bytes"));
+        usize::try_from(int).unwrap_or(usize::MAX)
+    }
+}
+
+/// every `uint16_t` of a suspended frame's header that says how far on from the
+/// call it goes on from
+fn going_on(layout: &Layout, depth: Depth, frame: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    let code = frame.getattr("f_code")?;
+    let lasti: u32 = frame.getattr("f_lasti")?.extract()?;
+    let (Some(data), Some(from)) = (
+        data_of(layout, frame, &code)?,
+        crate::bytecode::goes_on_from(&code, lasti)?,
+    ) else {
+        return Ok(Vec::new());
+    };
+    let wanted = (from - lasti) / 2;
+    Ok((0..layout.localsplus * 4)
+        // the bytes already known to be the depth's are not a second field
+        .filter(|at| match depth {
+            Depth::Counted(int) => at / 2 != int,
+            Depth::Pointed(word) => at / 4 != word,
+        })
+        // SAFETY: inside the header words of a frame that is executing, whose
+        // data was checked to hold its own code object. a read
+        .filter(|at| u32::from(unsafe { data.cast::<u16>().add(*at).read() }) == wanted)
+        .collect())
+}
+
+/// how many values are on this frame's stack, as the frame itself says
+///
+/// `None` when it says nothing: the interpreter keeps the stack pointer to
+/// itself while a frame runs and writes it down before it leaves the frame for
+/// anything else, and 3.13 marks one that is not written down as `-1`
+///
+/// for a frame [`reachable`] has answered for
+///
+/// # panics
+///
+/// when the layouts were never measured, or did not match
+pub(crate) fn depth(frame: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    let (layout, position, data) = moving(frame)?;
+    let code = frame.getattr("f_code")?;
+    let locals = nlocalsplus(&code)?;
+    let live = match position.depth {
+        // SAFETY: a header field of a frame [`moving`] checked. a read
+        Depth::Counted(at) => usize::try_from(unsafe { data.cast::<i32>().add(at).read() }).ok(),
+        Depth::Pointed(at) => {
+            // SAFETY: as above
+            let pointer = unsafe { data.add(at).read() };
+            let first = data as usize + layout.localsplus * size_of::<usize>();
+            pointer
+                .checked_sub(first)
+                .filter(|bytes| bytes % size_of::<usize>() == 0)
+                .map(|bytes| bytes / size_of::<usize>())
+        }
+    };
+    let deepest: usize = code.getattr("co_stacksize")?.extract()?;
+    Ok(live
+        .and_then(|live| live.checked_sub(locals))
+        .filter(|depth| *depth <= deepest))
+}
+
+/// the layouts and the data of a frame [`reachable`] has answered for
+fn moving(frame: &Bound<'_, PyAny>) -> PyResult<(Layout, Position, *mut usize)> {
+    let python = frame.py();
+    let (Some(layout), code) = (layout(python)?, frame.getattr("f_code")?) else {
+        unreachable!("a frame is only moved once its layout was measured and matched")
+    };
+    let Some(position) = position(python, layout)? else {
+        unreachable!("a frame is only moved once its layout was measured and matched")
+    };
+    let Some(data) = data_of(&layout, frame, &code)? else {
+        unreachable!("a frame is only moved once its data was found to hold its own code object")
+    };
+    Ok((layout, position, data))
+}
+
+/// where a frame is being sent
+#[derive(Debug, Clone)]
+pub(crate) struct Destination {
+    /// the instruction it is at afterwards
+    pub(crate) at: u32,
+    /// where it goes on from when the frame it called returns, for a frame that
+    /// is not the one executing
+    pub(crate) returned_into_at: Option<u32>,
+    /// whether it is left with a `None` on its stack, for the return it is sent
+    /// to to take
+    pub(crate) handed_none: bool,
+    /// the slots of `localsplus` that are emptied, by index
+    pub(crate) emptied: Vec<usize>,
+}
+
+/// one frame about to be moved, with every address worked out and nothing
+/// written
+///
+/// the two halves are apart so that a restart that moves many frames either
+/// moves all of them or none: [`Move::to`] is everything that can fail, and
+/// [`Move::make`] is stores
+pub(crate) struct Move {
+    localsplus: *mut usize,
+    instr_ptr: *mut usize,
+    /// what `instr_ptr` becomes
+    ///
+    /// worked out from what it was and how far the frame is being moved, rather
+    /// than from the start of the code: a free-threaded build runs each thread
+    /// on its own copy of the bytecode, and a frame says which copy it is in only
+    /// by pointing into it
+    at: usize,
+    return_offset: Option<(*mut u16, u16)>,
+    stack: Stack,
+    /// every slot being emptied: the locals asked for, and the whole live stack
+    emptied: Vec<usize>,
+    /// the slot the stack begins at
+    bottom: usize,
+    null_bits: usize,
+    /// what is left on the stack, when anything is
+    handed: Option<usize>,
+}
+
+/// where a frame is and how deep its stack is, in the interpreter's own terms
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Place {
+    instr_ptr: usize,
+    stack: usize,
+}
+
+/// the field that says how deep the stack is, to be written
+enum Stack {
+    Counted(*mut i32),
+    Pointed(*mut usize),
+}
+
+impl Move {
+    /// work out a move of `frame`, whose stack is `depth` deep
+    ///
+    /// for a frame [`reachable`] has answered for, and whose [`depth`] the caller
+    /// has read
+    pub(crate) fn to(
+        frame: &Bound<'_, PyAny>,
+        depth: usize,
+        destination: &Destination,
+    ) -> PyResult<Self> {
+        let (layout, position, data) = moving(frame)?;
+        let bottom = nlocalsplus(&frame.getattr("f_code")?)?;
+        assert!(
+            destination.emptied.iter().all(|slot| *slot < bottom),
+            "only a local is emptied by name, and the stack begins at {bottom}: {:?}",
+            destination.emptied
+        );
+        let lasti: u32 = frame.getattr("f_lasti")?.extract()?;
+        // SAFETY: every address below is a header field or a slot of `data`,
+        // which [`moving`] checked to be this frame's own. addresses are formed
+        // here and nothing is written; `instr_ptr` is read
+        unsafe {
+            let instr_ptr = data.add(position.instr_ptr);
+            Ok(Self {
+                localsplus: data.add(layout.localsplus),
+                instr_ptr,
+                at: instr_ptr
+                    .read()
+                    .wrapping_add(destination.at as usize)
+                    .wrapping_sub(lasti as usize),
+                return_offset: destination.returned_into_at.map(|from| {
+                    let units = (from - destination.at) / 2;
+                    (
+                        data.cast::<u16>().add(position.return_offset),
+                        u16::try_from(units).unwrap_or_else(|_| {
+                            unreachable!(
+                                "a return {units} code units on is refused before a \
+                                 frame is moved to it"
+                            )
+                        }),
+                    )
+                }),
+                stack: match position.depth {
+                    Depth::Counted(at) => Stack::Counted(data.cast::<i32>().add(at)),
+                    Depth::Pointed(at) => Stack::Pointed(data.add(at)),
+                },
+                emptied: destination
+                    .emptied
+                    .iter()
+                    .copied()
+                    .chain(bottom..bottom + depth)
+                    .collect(),
+                bottom,
+                null_bits: layout.null_bits,
+                handed: destination.handed_none.then_some(layout.none_bits),
+            })
+        }
+    }
+
+    /// where the frame would be after this move, were its stack `depth` deep
+    pub(crate) fn place(&self, depth: usize) -> Place {
+        let live = self.bottom + depth;
+        Place {
+            instr_ptr: self.at,
+            stack: match self.stack {
+                Stack::Counted(_) => live,
+                Stack::Pointed(_) => self.localsplus as usize + live * size_of::<usize>(),
+            },
+        }
+    }
+
+    /// where the frame is now, read off the frame
+    pub(crate) fn now(&self) -> Place {
+        // SAFETY: header fields of the frame [`Move::to`] was given, which is on
+        // this thread's stack still. reads
+        unsafe {
+            Place {
+                instr_ptr: self.instr_ptr.read(),
+                stack: match self.stack {
+                    Stack::Counted(at) => usize::try_from(at.read()).unwrap_or(usize::MAX),
+                    Stack::Pointed(at) => at.read(),
+                },
+            }
+        }
+    }
+
+    /// make the move, and keep everything the frame lets go of in `held`
+    ///
+    /// kept rather than released, because releasing runs the program's
+    /// finalisers: one that ran between two of these would run while half the
+    /// stack was moved
+    ///
+    /// the frame must be the one [`Move::to`] was given, not run since
+    pub(crate) fn make(self, python: Python<'_>, held: &mut Vec<Py<PyAny>>) {
+        for slot in &self.emptied {
+            // SAFETY: a live slot of this frame's `localsplus` — see
+            // [`Move::to`] — and the frame is this thread's, which is here
+            let word = unsafe { self.localsplus.add(*slot) };
+            let bits = unsafe { word.read() };
+            if bits == self.null_bits {
+                continue;
+            }
+            unsafe { word.write(self.null_bits) };
+            if bits & TAG_BITS == 0 {
+                // SAFETY: an untagged slot owns its reference — see the module
+                // note — and it has just been taken out of the slot
+                held.push(unsafe {
+                    Bound::from_owned_ptr(python, bits as *mut pyo3::ffi::PyObject).unbind()
+                });
+            }
+        }
+        let live = self.bottom + usize::from(self.handed.is_some());
+        // SAFETY: as above. a stack with a return in its code is at least one
+        // deep, so the slot `None` goes into is the frame's
+        unsafe {
+            if let Some(none) = self.handed {
+                self.localsplus.add(self.bottom).write(none);
+            }
+            match self.stack {
+                Stack::Counted(at) => {
+                    at.write(i32::try_from(live).expect("a frame does not have two billion slots"));
+                }
+                Stack::Pointed(at) => at.write(self.localsplus.add(live) as usize),
+            }
+            self.instr_ptr.write(self.at);
+            if let Some((at, units)) = self.return_offset {
+                at.write(units);
+            }
+        }
     }
 }

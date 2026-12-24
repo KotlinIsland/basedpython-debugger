@@ -439,6 +439,18 @@ it. DAP says it on `important`, MCP under `missed`.
 `an_event_a_subinterpreter_raises_is_said_once_rather_than_skipped` opens a
 file three times from one and is told once
 
+### while a frame is being restarted
+
+not held, and said. [restarting a frame](jumps.md#resetting-a-frame-that-is-not-the-one-executing)
+lets go of what the frames held, which runs the program's finalisers, and a frame
+under others is reached by returning from those, which other `sys.monitoring` tools
+are told of. an event raised by a tool is raised with the frames half way to where
+they were sent, so there is no program to look at. one raised by a finaliser comes
+after every frame has been moved, while bpd is still inside the restart and before the
+thread can be held. the miss says which of the two it was.
+`a_catchpoint_reached_while_a_frame_is_being_restarted_is_said_to_have_been_missed`
+raises one from each
+
 ### when bpd fails deciding
 
 said the same way, as a miss: the catchpoints, the event, the thread and the

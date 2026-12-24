@@ -17,6 +17,9 @@ stdlib, checking what cpython asserts and what the split adds:
 - `PUSH_EXC_INFO` finds a raw exception on top
 - `POP_EXCEPT` finds a saved one
 - `RERAISE` finds an exception of some kind
+- the list an `except*` keeps what its clauses raise in, which only an empty list
+  over the exception with a copy of the exception over it is taken for, is what
+  every `PREP_RERAISE_STAR` finds
 
     uv run --no-project --python 3.13 python scripts/stack_kinds.py
     uv run --no-project --python 3.14 python scripts/stack_kinds.py
@@ -35,8 +38,12 @@ import sysconfig
 import types
 import warnings
 
-OBJECT, NULL, LASTI, ITERATOR, RAW, SAVED, HANDLING = "O", "N", "L", "I", "R", "S", "H"
+OBJECT, NULL, LASTI, ITERATOR = "O", "N", "L", "I"
+RAW, SAVED, HANDLING, COLLECTED = "R", "S", "H", "C"
 EXCEPTIONS = {RAW, SAVED, HANDLING}
+
+# `Include/internal/pycore_intrinsics.h`, the same on every version here
+PREP_RERAISE_STAR = 1
 
 TERMINATES = {"RETURN_VALUE", "RETURN_CONST", "RAISE_VARARGS", "RERAISE"}
 CONDITIONAL = {
@@ -105,6 +112,18 @@ def mark(
                 if not stack or stack[-1] != RAW:
                     raise Broken(f"`PUSH_EXC_INFO` at {one.offset} has {stack}")
                 put(following, (*stack[:-1], SAVED, HANDLING))
+            elif (
+                name == "BUILD_LIST"
+                and arg == 0
+                and stack[-1:] == (HANDLING,)
+                and (instructions[index + 1].opname, instructions[index + 1].arg)
+                == ("COPY", 2)
+            ):
+                put(following, (*stack, COLLECTED))
+            elif name == "CALL_INTRINSIC_2" and arg == PREP_RERAISE_STAR:
+                if stack[-2:] != (HANDLING, COLLECTED):
+                    raise Broken(f"`PREP_RERAISE_STAR` at {one.offset} has {stack}")
+                put(following, stack[:-1])
             elif name == "POP_EXCEPT":
                 if not stack or stack[-1] != SAVED:
                     raise Broken(f"`POP_EXCEPT` at {one.offset} has {stack}")

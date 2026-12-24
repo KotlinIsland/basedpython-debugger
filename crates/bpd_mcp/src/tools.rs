@@ -1416,31 +1416,40 @@ pub fn tools() -> Vec<Tool> {
                 first line. it is the **same frame object**, not a new one — a \
                 call would make a new frame and this does not, so anything the \
                 program holds it by still holds it.\n\n\
-                **it runs no block cleanup either.** sending the frame back to \
-                its first line is an `f_lineno` jump, so a `with` it was inside \
-                gets no `__exit__` and a `try` gets no `finally` — and the body \
-                then re-enters that block from the top, so the program has two \
-                `__enter__` against one `__exit__` and the first context manager \
-                is still open. the answer says `inside_a_block` when this \
-                happened.\n\n\
-                **a frame that is not the one executing** is reached by forcing \
-                out everything above it first, innermost outward. that is the one \
-                reset that **does** resume the thread — a frame leaves by \
-                returning — so it answers `unwinding` and the reset arrives as a \
-                `frame_reset` stop, or `restart_abandoned` if the frame left \
-                before the unwinding reached it. between each link the rest of \
-                the calling line runs with a value the program never computed, so \
-                every frame in the chain is read first and the **whole** request \
-                is refused if any of those remainders would call something or \
-                write a global, a cell or a name.\n\n\
+                **it leaves no block.** a `with` the frame was inside gets no \
+                `__exit__` and a `try` gets no `finally`, and the body then \
+                enters that block again from the top. what the frame was the last \
+                holder of is let go of, and that closes a suspended generator — \
+                so a `@contextlib.contextmanager` does run its cleanup, and a \
+                class with an `__exit__` does not. the answer says \
+                `inside_a_block` when this happened.\n\n\
+                **a frame that is not the one executing** is reached by having \
+                everything above it return first, innermost outward. that is the \
+                one reset that **does** resume the thread, so it answers \
+                `unwinding` and the reset arrives as a `frame_reset` stop. \
+                **nothing of the program runs on the way**: each frame above makes \
+                its return and no more, and the rest of the line it was called \
+                from does not run. so it does not matter where in its line or its \
+                body the frame made the call — `return helper()` as the last \
+                statement is reached like any other. the frames above are gone \
+                rather than suspended. the other end is `restart_abandoned`, when \
+                another `sys.monitoring` tool of the program's raises as it is \
+                told of what is happening. one that ends the whole thread that way \
+                leaves none to hold, and neither stop comes. what those frames were \
+                the last holder \
+                of is finalised before the stop, where a breakpoint in a \
+                finaliser is not hit.\n\n\
                 refused, by name, when: the frame **writes over one of its own \
                 parameters** (the parameter slots are the only place what the \
                 call passed still exists, so it has been lost); the code object \
-                **closes over names of its own** (`MAKE_CELL` carries no line, so \
-                no jump reaches it, and reusing the old cells would let a closure \
-                the first pass created see the second pass's writes); it is a \
-                generator or coroutine; or bpd could not establish where this \
-                interpreter keeps a frame's locals.\n\n\
+                **closes over names of its own** (a call makes new cells, and \
+                reusing the old ones would let a closure the first pass created \
+                see the second pass's writes); it is a generator or coroutine; or \
+                bpd could not establish where this interpreter keeps a frame's \
+                locals. and for a frame with others above it, when one of those is \
+                a generator or coroutine, was called by **native code** (the key \
+                of a `sorted`, an `__init__`), or has no `return` in it at \
+                all.\n\n\
                 `through_the_caller` — **force the frame out and rewind the \
                 caller**, so the interpreter builds a frame that has never run. \
                 ask for this when a genuinely new frame is what you want. it \

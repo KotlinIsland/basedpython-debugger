@@ -257,6 +257,8 @@ fn forked() {
 #[pyfunction]
 fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
     let _ours = crate::catches::ours();
+    // before the session is asked about, because an unwind outlives one
+    crate::unwinds::abandon(python)?;
     if !attach::detach() {
         return Ok(());
     }

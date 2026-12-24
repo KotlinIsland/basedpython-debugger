@@ -78,8 +78,8 @@ executed, and the effects they would have had did not happen
 
 ## a move out of a handler, and the exception it was handling
 
-every way `bpd` moves a frame is an assignment to `f_lineno` — a jump, a reset,
-a forced return, the caller's move back to its call — and cpython's move pops the
+a jump, a restart's forced return and the caller's move back to its call are each
+an assignment to `f_lineno`, and cpython's move pops the
 frame's stack down to where it lands. it reads the stack's kinds off
 `mark_stacks`, and a popped slot of the kind it calls an exception is written
 into `tstate->exc_info` as the exception being handled. that is right for the
@@ -112,10 +112,17 @@ sentence, `discarding_told`, said by both front ends. an exception an `except`
 already matched is not one of these: the handler caught it, and leaving the
 handler early is not throwing anything away that was going anywhere
 
-an unwind's frames above the target are forced out at their next line event, not
-when the answer is made, so theirs is a prediction from where each frame is then
-— and it holds, because all that runs in between is the tail of the frame's call
-line, which `ATailWouldRun` keeps to loads and stores
+an `except*` keeps what its clauses raise in a list, and raises it when the last of
+them has run. so a frame left from a later clause leaves those as well, and each is
+named. the list is told apart by how an `except*` begins, an empty list over the
+exception with a copy of the exception over it, which the sweep in
+`scripts/stack_kinds.py` finds in front of every `PREP_RERAISE_STAR` and which
+nothing a program writes compiles to
+
+a frame run again where it stands is not moved by cpython, so nothing here is put
+right after it — `handled.rs` reads the same kinds off its stack before anything
+is written, and what `sys.exception()` is to answer is part of what is written.
+with frames above it, the outermost handler any of them is inside decides
 
 ## which frame can move
 
@@ -139,12 +146,10 @@ what is left is making each intervening frame **return**, which is a different
 operation and is described as one:
 [resetting a frame that is not the one executing](#resetting-a-frame-that-is-not-the-one-executing)
 is that operation, and it is how restart frame reaches a frame below the top. it
-is not a jump into that frame and it is not free — every frame in the chain is
-decided against the same allow list before the first of them is touched, and none
-of them gets its `finally` and `except` blocks, because the way each is made to
-return is a jump. what a *jump* cannot do is any of it: it moves one frame and
-nothing else. pydevd advertises `supportsRestartFrame: false` rather than
-answering either question
+is not a jump into that frame: every frame in the chain is decided before the
+first of them is touched, and none of them gets its `finally` and `except` blocks.
+what a *jump* cannot do is any of it: it moves one frame and nothing else. pydevd
+advertises `supportsRestartFrame: false` rather than answering either question
 
 a django template frame cannot be moved either. it is synthesised over the
 `Node.render_annotated` frame that renders it and the interpreter has no frame
@@ -190,18 +195,19 @@ rather than about its caller — see `Unresettable`. the two that matter:
     the only place what the call passed still exists, and a frame that has written
     over one has lost it. this is the case the rewind still serves, because
     rewinding re-evaluates the arguments
-- a frame that **closes over names of its own** cannot be reset, because
-    `MAKE_CELL` is unreachable — see below
+- a frame that **closes over names of its own** cannot be reset, because the
+    closures its first pass made would share its cells — see below
 
-### it is a jump, and then the part a jump cannot do
+### it is written, not asked for
 
-the reset is `frame.f_lineno = co_firstlineno`, which is ordinary and supported:
-cpython pops the operand stack, closes what it pops, runs the block cleanup the
-jump implies, and sets the instruction pointer
+assigning to `f_lineno` is how a debugger moves a frame, and it is what a reset
+used to do. it is the wrong operation for this in four ways: cpython makes it only
+for the frame that is executing, only while a tool is being told of a line, only
+off a stack of at most 21 values, and it **binds every unbound local** to `None`
+on the way, with a warning through the program's own machinery
 
-what it will not do is **unbind a local**. a jump binds every unbound local of
-the frame to `None`, so a frame sent back to the top of its own body starts with
-names bound that a frame the interpreter had just built would not have:
+that last is the one that would be a lie. a frame sent back to the top of its body
+has to start with what a call binds and nothing else:
 
 ```py
 def f(arg):
@@ -210,18 +216,31 @@ def f(arg):
     print(cond)  # a fresh call raises UnboundLocalError
 ```
 
-a frame reset by a jump alone prints `None` there. that is a false belief about
-the program, produced by the debugger, with nothing downstream to catch it — so
-the reset is the jump **and** a second pass that puts every slot a fresh call
-would not have bound back to empty
+so what a move is, is written to the interpreter's own frame:
 
-the order is fixed and is not an implementation detail: the jump binds them, so
-the pass has to come after it. a pass made first would clear exactly the slots
-the jump is about to fill
+- where it goes on from — `instr_ptr`
+- where it goes on from **when what it called returns** — `return_offset`, counted
+    from `instr_ptr`
+- how deep its stack is — `stacktop` on 3.13 and `stackpointer` since
+- every slot a call would not have bound, emptied: the locals that are not
+    parameters, and everything on the operand stack
+
+`crates/bpd_agent/src/inplace.rs` reads and decides all of it first, for every
+frame there is, and then makes stores that cannot fail. a refusal is therefore
+always a refusal of the whole, with nothing moved. what the frames let go of is
+kept until the last store is made, because dropping it can run a finaliser
+
+**nothing is let go of that has not been counted twice.** freeing a slot the
+interpreter still counts, or leaving one it does not, is a crash a long way from
+here. so the depth of a frame's stack is read from the interpreter's own field,
+and worked out by walking the code to where the frame is and taking off what the
+call it is suspended in has consumed. a frame the two disagree about is
+`StackMiscounted`, and code whose instructions do not agree with each other —
+which takes something that rewrites bytecode — is `CodeDoesNotAddUp`
 
 ### why the layout is measured rather than written down
 
-that second pass reaches `_PyInterpreterFrame`, which is internal and moves.
+all of that is `_PyInterpreterFrame`, which is internal and moves.
 `localsplus` is word 9 on 3.13, which has an `int stacktop`, and word 10 on 3.14
 and 3.15, which have a `_PyStackRef *stackpointer` instead. `f_frame` is word 3
 of `PyFrameObject` under the gil and word 5 without it, because a free-threaded
@@ -249,6 +268,16 @@ lower — it is bpd not knowing which word is the field, and the next thing it
 would do with that is write. a build that does not match uniquely is one the
 reset refuses on
 
+the position and the depth are found the same way, by where they **change**. the
+same probe is suspended at two places in its code with different depths, and the
+field is the one place in the header that holds the right value at both:
+
+|      | `instr_ptr` | stack depth            | `return_offset` |
+| ---- | ----------- | ---------------------- | --------------- |
+| 3.13 | word 7      | `stacktop`, `int` 16   | `uint16_t` 34   |
+| 3.14 | word 7      | `stackpointer`, word 8 | `uint16_t` 36   |
+| 3.15 | word 7      | `stackpointer`, word 8 | `uint16_t` 38   |
+
 which slots own what they hold needs no table and is argued rather than measured:
 a pointer to a `PyObject` is at least eight-aligned, so its low two bits are
 clear, and every tagged form cpython puts in a slot sets one of them —
@@ -256,13 +285,11 @@ clear, and every tagged form cpython puts in a slot sets one of them —
 `Py_TAG_INVALID` is `2`. so a slot owns a reference exactly when `bits & 3 == 0`,
 and a tagged slot is left alone, which is what `PyStackRef_CLOSE` does with one
 
-### the door there is no handle on
+### a frame that makes cells of its own
 
-`MAKE_CELL` — and `COPY_FREE_VARS` for a closure — sits before `RESUME`, in a
-`co_lines` range carrying **no line at all**. measured as `(0, 2, None)` on 3.13,
-3.14 and 3.15. `f_lineno` chooses among marks and a range with no line has none,
-so offset 0 is not somewhere a frame can be sent: a reset lands on the `RESUME`
-at offset 2, and the prologue never re-runs
+`MAKE_CELL` sits before the `RESUME` a frame is put back at. it turns the slot it
+is given into a cell of what that slot held, so a slot that is a cell already
+cannot be put through it again
 
 free variables are unaffected — a fresh frame is handed the very same cells by
 `COPY_FREE_VARS` rather than making new ones, so keeping those slots is exactly
@@ -270,23 +297,25 @@ right. **cell** variables are not: a fresh call makes new cells, and a closure
 the first pass created is still holding the old ones. a reset frame sharing them
 would let that escaped closure see the second pass's writes, which is a program
 behaviour the program does not have. so a code object with cell variables is
-refused, and the reason names the instruction rather than the symptom
+refused
 
-### it runs no block cleanup either
+### it leaves no block
 
-sending the frame back to its first line is an `f_lineno` jump. cpython pops the
-operand stack and closes what it pops, which is **not** running a block's
-cleanup: a `with` the frame was inside gets no `__exit__` and a `try` gets no
-`finally`, and the body then re-enters that block from the top — measured, two
-`__enter__` against one `__exit__`, so the first context manager is still open
+putting a frame back at its first line lets go of what was on its stack, which is
+**not** running a block's cleanup: a `with` the frame was inside gets no
+`__exit__` and a `try` gets no `finally`, and the body then enters that block again
+from the top — measured, two `__enter__` against one `__exit__`
 
-`Reset::inside_a_block` says when this happened, and both front ends print it. it
-is the one thing a reset does that a call made afresh never would, so it is said
-rather than left to be discovered
+what letting go **does** do is finalise what the frame was the last holder of, and
+a `@contextlib.contextmanager` is a suspended generator. it is closed then, and
+closing one raises `GeneratorExit` at its `yield`, which runs its `finally`. so its
+cleanup has run after all, where a class with an `__exit__` has had none
 
-running the cleanup first is a chain of jumps through the compiler's own
-`__exit__` path — jump to the innermost cleanup, regain control at the next line
-boundary, repeat outward — and it is not built yet
+`Reset::inside_a_block` says when a frame was in a block, and both front ends print
+it with both halves of that. it is read from the exception table, which has entries
+no `with` and no `try` asked for: an inlined comprehension has one to put back the
+names it shadowed, and so do a generator, an `await` and an `async for`. those are
+told apart by what their handler opens with, and looked past
 
 ### what the reset does not claim
 
@@ -297,75 +326,168 @@ it had a new frame would be wrong about the program
 
 ### resetting a frame that is not the one executing
 
-a frame with live frames above it cannot be reset while they are there — cpython
-**crashes** rather than refuses when a frame that is not executing is moved,
-measured on 3.13, 3.14 and 3.15. so they go first, innermost outward, each moved
-to a point in its own code where a return's value is loaded, exactly the way a
-one-frame restart forces its own frame out
-
-that makes it the one reset that **lets the thread go**: a frame leaves by
-returning, and returning is the interpreter running. so it answers
-`Restarted::Unwinding` and the reset itself arrives later, as
-`StopReason::FrameReset` — or as `RestartAbandoned` if the target left before the
-unwinding reached it
+a frame goes on when what it called returns, so the frames above it have to
+return. each is sent to a `RETURN` of its own, and that one instruction is all of
+it that runs:
 
 ```
 outer:3  middle:3  deepest:3   held here, `outer` is asked for
-outer:3  middle:3              `deepest` forced to return
-outer:3                        `middle` forced to return
-outer:1                        `outer` reset, and this is the stop
+outer:3  middle:3              `deepest` returns
+outer:3                        `middle` returns
+outer:1                        `outer` is at its first line, and this is the stop
 outer:3  middle:3  deepest:3   and on, into frames the interpreter built
 ```
 
-a frame being discarded can be inside a `with` or a `try` of its own, and
-forcing it out is a jump, so that cleanup does not run either. `Discarded::
-inside_a_block` says which of them were, and both front ends name them — it is
-worse than the same fact about the frame being reset, because a discarded frame
-is not coming back, so a context manager it had open stays open for the rest of
-the run with nothing left that could close it
+**nothing of the program runs on the way.** the rest of the line each frame was
+called from does not, because the frame has been sent somewhere else: `middle` goes
+on at its own return when `deepest` comes back, and not at whatever followed the
+call. so it does not matter where in its body the frame made the call, or what
+the line does with the answer. `return helper()`, a body that is only `helper()`,
+`self.x = helper()` and a call with thirty values already on the stack are all the
+same case. `crates/bpd_engine/tests/unwinds.rs` holds each of them to the program's
+own account of what it ran
 
-#### what runs between the links
+that makes it the one reset that **lets the thread go**: returning is the
+interpreter running. so it answers `Restarted::Unwinding` and the reset itself
+arrives later, as `StopReason::FrameReset`
 
-**this is the cost, and it is the reason the chain is decided before it starts.**
-when a frame returns, the rest of the line that called it runs — with the value
-the forced return produced, which is a value the program never computed — before
-any event reaches bpd. there is no event between the two, so bpd cannot be there
-for it
+a frame being discarded can be inside a `with` or a `try` of its own, and it does
+not leave that either. `Discarded::inside_a_block` says which of them were, and
+both front ends name them — it is worse than the same fact about the frame being
+reset, because a discarded frame is not coming back
 
-where that remainder is loads and stores into the frame's own locals, nothing
-observable happened: the frame is being discarded, and the target's own locals
-are unbound by the reset anyway. where it calls something, or writes a global, a
-cell or a name, the program has done something it would never have done
+everything the frames held is let go of **at the landing**, before the stop, and
+not as each returns. so a finaliser cannot be somewhere the thread is held half way,
+and a breakpoint in one is not hit. a [catchpoint](catchpoints.md) one reaches is
+reported as missed
 
-so the same allow list that decides a rewind decides this, asked once per frame
-in the chain instead of once — minus the three stores that write outside the
-frame, which a rewind may permit because it separately reasons about what the
-restarted call reads, and an unwind may not because the write outlives the frame
-that made it. `Unresettable::ATailWouldRun` names the frame and the instruction,
-and it refuses the **whole** request: a chain that stopped half way would have
-destroyed frames for a reset that then did not happen
+#### the landing
 
-two more fall out of the same walk. a frame whose line ends in a return leaves on
-its own and needs no forcing; one that does not have to be forced, which takes a
-clean exit, and `AFrameAboveHasNoCleanExit` is a frame that has none. and the
-**target** must reach another line after its call returns — `return helper()`,
-and a body that is only `helper()`, are `NoLineFollowsTheCall`
+the frame below a return is handed what it returned, so the target arrives with one
+value on its stack. it has to come off before the first line runs, which makes the
+landing something that may not be missed
 
-`NoLineFollowsTheCall` is worth stating precisely, because the obvious reading of
-it is wrong. since a step out lands on an `INSTRUCTION` event in the caller — see
-[stepping](stepping.md) — bpd *does* get control in such a frame when the call
-comes back, before any of the tail runs. the moment exists. what does not exist
-is permission to **move** the frame from it: `frame_lineno_set_impl` in cpython's
-`Objects/frameobject.c` switches on `tstate->what_event` and allows an `f_lineno`
-jump only from `PY_RESUME`, `JUMP`, `BRANCH`, `BRANCH_LEFT`, `BRANCH_RIGHT`,
-`LINE` and `PY_YIELD`, with `INSTRUCTION` named in the arm that raises
-`can only jump from a 'line' trace event`. measured on 3.13, 3.14, free-threaded
-3.14 and 3.15
+it is a `LINE` callback on a `sys.monitoring` **tool id of its own**, claimed for as
+long as the unwind takes and given back as it was found. bpd's own id will not do:
+on a free-threaded build a `DISABLE` another thread decided on can be applied after
+this one armed the line, and a detach takes the id away. a `DISABLE` takes off only
+the tool that answered it, and nothing answers it on this one. `PY_START` is armed
+beside it with a callback that does nothing, because cpython announces the line
+after an instrumented `RESUME` even when it is the line the frame was on — which in
+a function written on one line it always is
 
-a body with nothing after its call has none of those left in it — `POP_TOP` and
-`RETURN_CONST` are neither a line nor a branch — so the refusal is cpython's
-rather than bpd's, and the message says so. `a_frame_whose_call_is_its_last_statement_says_cpython_will_not_move_it`
-is the acceptance
+the highest free id is the one taken. cpython tells the tools of an event from the
+highest down and stops at the first that raises, so the higher this one is the
+fewer there are that could keep it from being told
+
+there are six ids, and one of them is bpd's own. when something holds all of them the request
+is `NoToolIdLeft`, and the stack says so before anybody asks
+
+while an unwind is in flight, every other callback of bpd's on that thread answers
+nothing. what they would be told of is a frame returning a value the program did
+not compute. a catchpoint reached then — by another tool, as it is told of a return
+— does not hold the thread either, because the frames are half way and there is no
+program there to look at. it is reported as `Missed::WhileRestarting`
+
+bpd's own id is told of the same line straight afterwards, or not at all when nothing
+was armed there, and must not take it for the program getting there a second time. so
+the landing leaves a note of the line it was held at, and the note is good until this
+thread runs an instruction. bpd's own id has `INSTRUCTION` on the code for that long:
+armed as the line is announced, it is told of the very instruction the line begins
+with, whether or not it was told of the line, which
+`the_interpreter_tells_of_an_instruction_armed_as_its_line_is_announced` measures
+
+nothing about the line itself would do instead. the next call can have the same frame
+at the same address, and a loop comes round to the same line of the same frame.
+`a_breakpoint_set_at_the_landing_is_hit_by_the_next_call` and
+`a_loop_comes_round_to_the_line_it_landed_on` are the two
+
+the frame is not held either: a frame something holds keeps its locals when it
+returns, and what they hold would be finalised when bpd let go rather than when the
+program did. `a_frame_that_was_run_again_lets_go_of_its_locals_as_it_returns` pins that
+
+a trace function can **move** the frame as it is told of that line, which is before
+bpd is. the frame has still been returned into, so it is a landing like any other: what
+it was handed comes off its stack, and the stop says the line it was moved to
+
+#### a function on one line
+
+its body is on the line of its `def`, and cpython announces a line the frame was on
+already only after a `RESUME` nothing has specialised. so as a thread is let go with
+a frame that was put back standing there, bpd has the interpreter offer its events
+again, which instruments that `RESUME`, and a breakpoint on the line is hit.
+`a_breakpoint_on_a_function_of_one_line_is_hit_when_it_is_run_again` holds both kinds
+of reset to it
+
+#### a module's first line
+
+a function is put back at its `RESUME`, which carries the line of the `def`, and its
+first line is announced when it gets there. a module's `RESUME` carries line 0,
+which is not a line of the file, so a module is put back at its first line itself
+
+the interpreter does not announce that line again, which is the same fact
+[a jump](#where-the-program-is-afterwards-is-derived-never-waited-for) meets and is
+answered the same way: `Reset::unannounced` names the breakpoints on it that this
+pass goes by without, and both front ends say so
+
+#### the other tools of a program
+
+they are told of each return, as they would be of any other: a `sys.monitoring`
+tool with `PY_RETURN` set and a `sys.settrace` function both see the frames above
+return `None` — or, on 3.13, the constant of a function that returns one, which
+there is part of the instruction. a profiler that keeps a stack stays balanced for
+it
+
+one that **raises** as it is told has raised into the program, and the frame is not
+run again. the frames above stand where no handler of their code covers them, so the
+exception leaves them all. what happens then depends on where it was raised:
+
+- **out of the target**, when nothing there covers it. the thread is held in the
+    target's `PY_UNWIND`, with the exception in flight
+- **into a handler**, in a frame below the target or in the target itself: a body
+    whose first statement is in a `try` has a first line that is covered, and the
+    first line is one of the things a tool is told of. the thread is held in the
+    `EXCEPTION_HANDLED`, before the handler has run. that is every entry of an
+    exception table — an `except` that may not match, a `finally`, a `with` — so it
+    is said to be on its way into a handler, and never to have been caught
+- **nowhere bpd is told of**, when the tool raises from being told of the exception
+    too. the thread is held at the first thing bpd is told of afterwards, in whatever
+    frame that is. what is there is still to be decided: a breakpoint on that line
+    is hit after it, and a step from it goes to the next one
+
+each is `RestartAbandoned`, with `AnotherToolRaised` naming the exception and saying
+whether it reached a handler. an exception is named only when its traceback goes
+through a frame of the unwind **where the frame had been sent**. one that does not is
+the program's own — raised since, or caught by one of these frames before any of this
+and raised again — and then bpd says that it cannot tell what the tool raised. `PY_UNWIND` and
+`EXCEPTION_HANDLED` are armed for the whole program while an unwind is in flight,
+because cpython takes neither for one code object
+
+a step from any of these goes where the exception does. bpd's own id has `PY_UNWIND`
+for as long as an unwind is in flight, because cpython reads which tools an event is
+for before it tells the first of them, and the event the step has to hear of is the
+one the thread was held in
+
+a tool that ends the whole **thread** by raising from everything leaves none to hold,
+and no stop comes of it. the answer to the request says so. the id is given back by a
+thread of bpd's own
+
+a tool that **forks** as it is told takes the unwind with it, and the frame lands in
+the child as well. a fork made by any *other* thread takes only the claimed ids,
+which the child gives back
+
+#### what refuses a chain
+
+- a frame above that is a generator or a coroutine, whose return is a
+    `StopIteration` in whatever drives it
+- one that **never returns**. a function that only loops or raises has no `RETURN`
+    to be sent to — `AFrameAboveNeverReturns`
+- one with no return within 65535 code units of its start, which is as far as
+    sixteen bits of `return_offset` reach
+- on a **debug build of 3.13**, one that returns only constants. `RETURN_CONST`
+    leaves the value it was handed on the stack, and that build asserts a frame
+    returns with an empty one
+- one that native code called, which is the next section
 
 #### native code between two frames
 
@@ -743,10 +865,10 @@ the field before it was put back may still be reading the bytes behind it, and o
 a free-threaded build nothing serialises the two. they are tens of bytes and
 there is one per forced exit.
 
-### the one `unsafe` in the tree
+### the `unsafe` this takes
 
-`unsafe_code` is denied for the whole workspace and allowed in
-`bpd_agent::linetable`, for two reads and four writes of a single word.
+`unsafe_code` is denied for the whole workspace and allowed in the modules that
+need it, each with its reason. `bpd_agent::linetable` is one, for two reads and four writes of a single word.
 `pyo3-ffi` does not declare `PyCodeObject`; hand-writing the layout is the
 per-version table this project refuses everywhere else; and doing the same poke
 through `ctypes` would only move it out of the lint's sight.
@@ -988,7 +1110,6 @@ and what the program does instead, which is not the same at every point:
 | a retry's exception had not been discarded | `propagating`   | the exception goes on, and the caller's handler runs as written                              |
 | the frame had been made to return          | `returned`      | the caller goes on from the call with the value the forced return loaded, and is not rewound |
 | the caller had been moved back to the call | `calling_again` | the call is made again, and runs on without the stop at its first line                       |
-| an unwind's frames above had not all left  | `unwinding`     | the frames already forced out returned what they loaded, the rest go on, nothing is reset    |
 
 DAP carries it as a console line sent **before** the `stopped` event, because
 `stopped` has no field for it and a client reading the stack on that event has to
@@ -1002,15 +1123,15 @@ what reaches the first two is ordinary. a forced return frees the frame's
 locals, so a `__del__` with a breakpoint in it holds the thread while the frame
 has returned and its caller is not yet rewound —
 `a_rewind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so`.
-for an unwind it is a `__del__` the target's own tail runs storing what the frame
-above returned —
-`an_unwind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so`
-— and not one of the forced-out frame's locals, because the unwind holds the
-frames above the target and a frame it holds keeps its locals until it is let
-go. a retry's is any `finally` — see
+a retry's is any `finally` — see
 [restarts at an exception stop](restarts.md#something-else-holding-the-thread-on-the-way).
-all three failed before the field existed: the stop carried nothing, and the
+both failed before the field existed: the stop carried nothing, and the
 client was left waiting for a `restarted` stop that was never coming
+
+an unwind is not in the table. its frames are written before the thread is let go
+and nothing of the program runs until the last of them has landed, so there is
+nothing for a stop to be made in —
+`an_unwind_cannot_be_held_on_its_way_and_so_is_never_taken_off`
 
 `calling_again` has no test that reaches it. between the rewind and the fresh
 frame's first line the caller runs the prefix of its line, which was checked to

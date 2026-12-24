@@ -588,7 +588,7 @@ fn write(
     if candidates.is_empty() {
         return;
     }
-    if conditions::evaluating() || BPDS.with(Cell::get) || crate::unwinds::armed_here() {
+    if conditions::evaluating() || BPDS.with(Cell::get) {
         return;
     }
     let releasing = RELEASING.with(Cell::get);

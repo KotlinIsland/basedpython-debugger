@@ -1398,9 +1398,7 @@ fn every_shape_that_would_re_run_something_on_the_callers_line_is_refused_by_nam
 /// `grows` writes over its parameter, so a reset refuses it and the rewind is
 /// what `calls` is asked about; its forced return frees `held`. `shed` is
 /// above `target`, which is reset in place once `shed` has been forced out, and
-/// the store of what `shed` returned frees the `Noisy` that `got` held. not
-/// one of `shed`'s own locals: the unwind holds the frames above the target,
-/// so a frame it forces out keeps its locals until the unwind lets go of it
+/// emptying `got` is what frees the `Noisy` it held
 const FINALISED: &str = r#"import pathlib
 
 HERE = pathlib.Path(__file__).parent
@@ -1516,30 +1514,46 @@ fn a_rewind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_
 }
 
 #[test]
-fn an_unwind_a_breakpoint_holds_before_it_is_done_is_taken_off_and_the_stop_says_so() {
-    let fixture = Fixture::new("unwind_taken_off", FINALISED);
+fn an_unwind_cannot_be_held_on_its_way_and_so_is_never_taken_off() {
+    // the same breakpoint in the same finaliser. what the frames of an unwind
+    // held is let go of once the frame is where it was sent, where no event of
+    // the program's is raised — so it runs, and it is not somewhere to stop
+    let fixture = Fixture::new("unwind_not_taken_off", FINALISED);
     let mut debuggee = launch(&fixture);
-    let (arranged_at, restarted, stop) =
-        taken_off_by_the_finaliser(&mut debuggee, &fixture, "    inner = 1", 1, Again::InPlace);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(FINALISED, "    inner = 1"),
+    );
+    let gone = line_of(FINALISED, "        RAN.append(\"noisy gone\")");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), gone)])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let restarted = debuggee
+        .restart_frame(stack.frames[1].id, Again::InPlace)
+        .expect("the restart was answered");
     assert!(
         matches!(restarted, Restarted::Unwinding(_)),
         "expected an unwind to `target`, got {restarted:?}"
     );
-    assert_eq!(
-        stop.taken_off.as_deref(),
-        Some(&TakenOff {
-            arranged_at,
-            function: "target".to_string(),
-            midway: Midway::Unwinding,
-        })
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::FrameReset(reset) if reset.frame.function == "target"),
+        "{:?}",
+        stop.reason
     );
+    assert_eq!(stop.taken_off, None);
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
 
     to_exit(&mut debuggee);
     assert_eq!(
         recorded(&fixture),
-        "[('grows', 1), 'noisy gone', ('calls', 102), 'noisy gone', ('target', None)]",
-        "`target` was not reset, and went on with what the forced return of \
-         `shed` loaded"
+        "[('grows', 1), 'noisy gone', ('calls', 102), 'noisy gone', 'noisy gone', \
+         ('target', 1)]",
+        "the first pass's `Noisy` went at the landing, and `target` ran again"
     );
 }
 

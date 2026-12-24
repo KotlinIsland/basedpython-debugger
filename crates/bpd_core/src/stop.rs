@@ -647,6 +647,24 @@ pub enum Abandoned {
         directly: bool,
     },
 
+    /// a reset that had to unwind first: another tool raised on the way
+    ///
+    /// a `sys.monitoring`, `sys.setprofile` or `sys.settrace` tool of the program's
+    /// own is told of each frame above returning, and of the first line of the one
+    /// that was to be run again, as it would be of any other. one that raises has
+    /// raised into the program. the thread is held where the exception has got to
+    AnotherToolRaised {
+        /// what it raised
+        ///
+        /// `None` when bpd cannot say: the tool raised again from being told of the
+        /// exception, which keeps every tool after it from hearing
+        error: Option<PythonError>,
+        /// whether it is on its way into a handler: an `except` that may not match
+        /// it, a `finally`, or a `with`. nothing is known yet of whether it is caught
+        /// there. `false` when it is leaving the frame, or bpd cannot say
+        reached_a_handler: bool,
+    },
+
     /// the caller went on from the line without the call starting a frame
     ///
     /// the line re-executed and its call completed without starting any python
@@ -722,6 +740,34 @@ impl std::fmt::Display for Abandoned {
                     " through native code"
                 }
             ),
+            Self::AnotherToolRaised {
+                error,
+                reached_a_handler,
+            } => {
+                formatter.write_str(
+                    "the frames above it were returning, and another tool of the \
+                     program's own raised as it was told of one of them or of the \
+                     line they return to. its locals had been emptied already. ",
+                )?;
+                match error {
+                    Some(error) if *reached_a_handler => write!(
+                        formatter,
+                        "it raised `{error}`, which is on its way into a handler in \
+                         the frame the thread is held in — an `except` that may not \
+                         match it, a `finally`, or a `with`"
+                    ),
+                    Some(error) => write!(
+                        formatter,
+                        "it raised `{error}`, which is on its way out of the frame \
+                         the thread is held in"
+                    ),
+                    None => formatter.write_str(
+                        "bpd cannot say what it raised or where that went, because \
+                         the tool raised again from being told of it. the thread is \
+                         held at the first thing bpd has been told of since",
+                    ),
+                }
+            }
             Self::NotCalledAgain => formatter.write_str(
                 "the line was run again and its call finished without starting \
                  a python frame or raising — what it called this time was \
@@ -771,8 +817,6 @@ pub enum Midway {
     /// a rewind or a retry whose caller had been moved back to the call, and
     /// whose fresh frame had not reached its first line
     CallingAgain,
-    /// an unwind whose frames above the target had not all left yet
-    Unwinding,
 }
 
 impl std::fmt::Display for TakenOff {
@@ -784,7 +828,7 @@ impl std::fmt::Display for TakenOff {
         } = self;
         let what = match midway {
             Midway::Propagating => "retry",
-            Midway::Returned { .. } | Midway::CallingAgain | Midway::Unwinding => "restart",
+            Midway::Returned { .. } | Midway::CallingAgain => "restart",
         };
         write!(
             formatter,
@@ -810,13 +854,6 @@ impl std::fmt::Display for TakenOff {
                 "the caller had already been moved back to the call, so \
                  `{function}` is being called again, and it runs on without the \
                  stop at its first line the restart would have made"
-            ),
-            Midway::Unwinding => write!(
-                formatter,
-                "the frames above `{function}` that had already been made to \
-                 return returned a value the program did not compute, the ones \
-                 that had not go on from where they are, and `{function}` is \
-                 not reset"
             ),
         }
     }
@@ -897,7 +934,6 @@ mod tests {
                 "`main` goes on from the call",
             ),
             (Midway::CallingAgain, "restart", "is being called again"),
-            (Midway::Unwinding, "restart", "is not reset"),
         ] {
             let said = TakenOff {
                 arranged_at: 4,

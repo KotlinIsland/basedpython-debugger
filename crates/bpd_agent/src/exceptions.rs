@@ -329,6 +329,12 @@ pub(crate) fn newly_raised(
     Ok(true)
 }
 
+/// the thread is about to be held for this exception, by something other than a
+/// `RAISE`, so its going on into another frame is not news
+pub(crate) fn told_of(exception: &Bound<'_, PyAny>) {
+    REPORTED.with(|cell| *cell.borrow_mut() = Some(exception.clone().unbind()));
+}
+
 /// whether the instruction a `RAISE` event names is a `raise` statement
 ///
 /// `co_code` rather than the adaptive bytecode: `RAISE_VARARGS` has no

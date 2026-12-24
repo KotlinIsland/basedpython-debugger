@@ -844,6 +844,17 @@ fn now() -> u64 {
         .expect("the clock is between 1970 and 2554")
 }
 
+/// whether an exit [`exit_of_the_programs`] would hand over is waiting to be
+/// raised when this thread is let go
+pub(crate) fn an_exit_is_waiting() -> bool {
+    let asked = ASKED_TO_END.load(Ordering::SeqCst);
+    LEFT_BY.with(|left| {
+        left.borrow()
+            .as_ref()
+            .is_some_and(|(_, ended)| asked != 0 && *ended >= asked)
+    })
+}
+
 /// the exit a signal handler of the program's raised into an evaluation of
 /// bpd's on this thread, once, if one did
 ///

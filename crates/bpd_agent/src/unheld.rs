@@ -98,6 +98,9 @@ enum Job {
     /// one job however many writes left work, because the work is taken in
     /// one go: a second one queued behind it would find nothing left to do
     Watches,
+    /// give back the tool ids of threads that ended with one — see
+    /// [`crate::unwinds::give_back_ids`]
+    Ids,
 }
 
 /// what is waiting to be answered, and who is answering it
@@ -169,6 +172,13 @@ pub(crate) fn deliver_watches() {
     push(&mut state, Job::Watches);
 }
 
+/// have the thread give back the tool ids of a thread that has ended
+///
+/// called as the thread goes, when it has no interpreter
+pub(crate) fn give_back_ids() {
+    queue(Job::Ids);
+}
+
 fn queue(job: Job) {
     let mut state = answering();
     push(&mut state, job);
@@ -233,6 +243,7 @@ fn answer_requests() {
         match job {
             Job::Answer(request) => answer_one(request),
             Job::Watches => watches_one(),
+            Job::Ids => ids_one(),
         }
 
         answering().in_flight = false;
@@ -288,6 +299,19 @@ fn watches_one() {
         // a thread of the agent's own, so what it writes is bpd's
         let _bpds = crate::watches::bpds_own();
         crate::watches::deliver(python);
+    });
+}
+
+/// give back what ended threads had claimed, attached
+///
+/// an interpreter that is finalizing takes its tools with it
+fn ids_one() {
+    let _finished = Python::try_attach(|python| {
+        let _bpds = crate::watches::bpds_own();
+        crate::unwinds::give_back_ids(python).expect(
+            "an id bpd claimed is given back with the calls that claimed it, and nothing \
+             else can hold it",
+        );
     });
 }
 

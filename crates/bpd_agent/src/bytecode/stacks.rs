@@ -24,8 +24,12 @@
 //! swept over every code object of the 3.13, 3.14, 3.14t and 3.15 standard
 //! libraries it finds the split consistent wherever cpython's own asserts are:
 //! the stacks agree at every join, `PUSH_EXC_INFO` always finds a raw
-//! exception and `POP_EXCEPT` a saved one. here those are `assert!`s, so a code
-//! object this walk read wrong stops the answer rather than steering it
+//! exception and `POP_EXCEPT` a saved one. here each of those is checked, and a
+//! code object that breaks one is a [`Disagrees`] rather than an answer. a move
+//! panics on it, because a move decided off a wrong walk is the defect this
+//! exists to remove. a restart **refuses** on it, because every stack bpd
+//! describes asks whether its frames can be restarted, and a program running
+//! bytecode it rewrote itself must not die of being looked at
 //!
 //! `mark_stacks` is the same on 3.13, 3.14 and 3.15 but for two things this
 //! covers without a branch: 3.15's `GET_ITER` leaves two iterator slots, which
@@ -68,6 +72,11 @@ pub(crate) enum Kind {
     /// matched has popped it — the exception is caught, and is only in
     /// `exc_info` from then on
     Handling,
+    /// the list an `except*` keeps what its clauses raise in
+    ///
+    /// **in flight**, every exception in it: they are raised together when the last
+    /// clause has run
+    Collected,
 }
 
 impl Kind {
@@ -78,43 +87,129 @@ impl Kind {
     pub(crate) const fn is_an_exception(self) -> bool {
         matches!(self, Self::Raw | Self::Saved | Self::Handling)
     }
+}
 
-    /// whether the exception in a slot of this kind has not been caught
-    pub(crate) const fn in_flight(self) -> bool {
-        matches!(self, Self::Raw | Self::Handling)
+/// the slots of a stack that hold what nothing has caught, topmost first
+///
+/// of the [`Kind::Handling`] ones, the topmost of each handler. an `except*` keeps
+/// the group it was entered with under what is left of it, and only what is left
+/// has not been caught. everywhere else a handler has the one, or a copy of it
+pub(crate) fn uncaught(stack: &[Kind]) -> Vec<usize> {
+    let mut slots = Vec::new();
+    let mut found_this_handlers = false;
+    for (index, kind) in stack.iter().enumerate().rev() {
+        match kind {
+            Kind::Raw | Kind::Collected => slots.push(index),
+            Kind::Handling => {
+                if !found_this_handlers {
+                    slots.push(index);
+                }
+                found_this_handlers = true;
+            }
+            Kind::Saved => found_this_handlers = false,
+            Kind::Object | Kind::Null | Kind::Lasti | Kind::Iterator => {}
+        }
     }
+    slots
+}
+
+/// the walk of one code object, or why there is none
+pub(super) type Walked = Result<HashMap<u32, Vec<Kind>>, Disagrees>;
+
+/// a code object the walk could not make one answer of
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Disagrees {
+    /// the instruction it did not hold together at
+    pub(crate) offset: u32,
+    /// what was wrong there
+    pub(crate) why: String,
+}
+
+/// why a walk stopped: the interpreter raised, or the code did not add up
+enum Stopped {
+    Raised(PyErr),
+    Disagrees(Disagrees),
+}
+
+impl From<PyErr> for Stopped {
+    fn from(error: PyErr) -> Self {
+        Self::Raised(error)
+    }
+}
+
+/// the refusal at one instruction
+fn disagrees(one: &Instruction, why: impl std::fmt::Display) -> Stopped {
+    Stopped::Disagrees(Disagrees {
+        offset: one.offset,
+        why: format!("`{}` {why}", one.opname),
+    })
 }
 
 /// the kinds of the values on the stack when `offset` is about to run
 ///
 /// `None` for an offset cpython's walk never reaches, which is one it refuses
 /// to move to or from
+///
+/// # panics
+///
+/// when the walk does not agree with itself, which no compiler's output does.
+/// [`asked`] is the same question for a caller that can refuse instead
 pub(crate) fn at(code: &Bound<'_, PyAny>, offset: u32) -> PyResult<Option<Vec<Kind>>> {
+    walked(code, |stacks| match stacks {
+        Ok(stacks) => stacks.get(&offset).cloned(),
+        Err(Disagrees { offset, why }) => {
+            panic!("cpython's walk holds together, and this one does not at {offset}: {why}")
+        }
+    })
+}
+
+/// [`at`], for a caller that refuses when there is no answer
+///
+/// an offset the walk never reaches is one more way of there being none: the
+/// caller is asking about a frame that is there
+pub(crate) fn asked(
+    code: &Bound<'_, PyAny>,
+    offset: u32,
+) -> PyResult<Result<Vec<Kind>, Disagrees>> {
+    walked(code, |stacks| match stacks {
+        Ok(stacks) => stacks.get(&offset).cloned().ok_or_else(|| Disagrees {
+            offset,
+            why: "no path through the code reaches it".to_string(),
+        }),
+        Err(disagrees) => Err(disagrees.clone()),
+    })
+}
+
+/// read something off the walk of a code object, made once for as long as it
+/// lives
+fn walked<T>(code: &Bound<'_, PyAny>, reading: impl FnOnce(&Walked) -> T) -> PyResult<T> {
     let kept = read(code)?;
     let stacks = match kept.stacks.get() {
         Some(stacks) => stacks,
         // worked out before the cell is asked, because working it out can
         // raise. another thread may fill it meanwhile, with the same answer
         None => {
-            let worked_out = marked(code.py(), &kept.instructions, &exception_table(code)?)?;
+            let worked_out = match marked(code.py(), &kept.instructions, &exception_table(code)?) {
+                Ok(stacks) => Ok(stacks),
+                Err(Stopped::Disagrees(disagrees)) => Err(disagrees),
+                Err(Stopped::Raised(error)) => return Err(error),
+            };
             kept.stacks.get_or_init(|| worked_out)
         }
     };
-    Ok(stacks.get(&offset).cloned())
+    Ok(reading(stacks))
 }
 
 /// `mark_stacks`, with the exception kind split — see the module note
 ///
-/// a `panic!` where cpython has an `assert`, with the same condition: a stack
-/// that disagrees with itself at a join, or a handler instruction that does
-/// not find what its handler pushed, is this mirror being wrong about the
-/// interpreter, and a move decided off a wrong mirror is the defect this exists
-/// to remove
+/// [`Disagrees`] where cpython has an `assert`, with the same condition: a stack
+/// that disagrees with itself at a join, or a handler instruction that does not
+/// find what its handler pushed
 fn marked(
     python: Python<'_>,
     read: &[Instruction],
     table: &[Handler],
-) -> PyResult<HashMap<u32, Vec<Kind>>> {
+) -> Result<HashMap<u32, Vec<Kind>>, Stopped> {
     let dis = crate::stdlib::dis(python)?;
     let index_of: HashMap<u32, usize> = read
         .iter()
@@ -134,15 +229,18 @@ fn marked(
             let Some(stack) = stacks.get(&one.offset).cloned() else {
                 continue;
             };
-            let following = read.get(index + 1).map(|next| next.offset);
-            for (to, flowed) in step(&dis, one, stack, following)? {
+            for (to, flowed) in step(&dis, one, stack, read.get(index + 1))? {
                 match stacks.get(&to) {
-                    Some(had) => assert_eq!(
-                        *had, flowed,
-                        "cpython's walk holds the stack the same at every join, \
-                         and {to} is reached from {} with another",
-                        one.offset
-                    ),
+                    Some(had) if *had == flowed => {}
+                    Some(had) => {
+                        return Err(disagrees(
+                            one,
+                            format_args!(
+                                "reaches {to} with {flowed:?} on the stack, and \
+                                 another path reaches it with {had:?}"
+                            ),
+                        ));
+                    }
                     None => {
                         // a backward edge reaches an instruction this pass has
                         // already gone past, which is the one thing that needs
@@ -158,7 +256,7 @@ fn marked(
             if stacks.contains_key(&handler.target) {
                 continue;
             }
-            if let Some(entered) = entered(handler, read, &index_of, &stacks) {
+            if let Some(entered) = entered(handler, read, &index_of, &stacks)? {
                 stacks.insert(handler.target, entered);
                 todo = true;
             }
@@ -172,78 +270,92 @@ fn step(
     dis: &Bound<'_, PyAny>,
     one: &Instruction,
     mut stack: Vec<Kind>,
-    following: Option<u32>,
-) -> PyResult<Vec<(u32, Vec<Kind>)>> {
+    next: Option<&Instruction>,
+) -> Result<Vec<(u32, Vec<Kind>)>, Stopped> {
     let target = || {
         one.jump_target
             .unwrap_or_else(|| unreachable!("`dis` gives every jump `{}` a target", one.opname))
     };
+    let after = || {
+        next.map(|next| next.offset)
+            .ok_or_else(|| disagrees(one, "falls through, and no instruction follows it"))
+    };
     Ok(match one.opname.as_str() {
         "POP_JUMP_IF_FALSE" | "POP_JUMP_IF_TRUE" | "POP_JUMP_IF_NONE" | "POP_JUMP_IF_NOT_NONE" => {
-            pop(&mut stack, one);
-            vec![(target(), stack.clone()), (after(following, one), stack)]
+            pop(&mut stack, one)?;
+            vec![(target(), stack.clone()), (after()?, stack)]
         }
-        "SEND" => vec![(target(), stack.clone()), (after(following, one), stack)],
+        "SEND" => vec![(target(), stack.clone()), (after()?, stack)],
         "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_BACKWARD_NO_INTERRUPT" => {
             vec![(target(), stack)]
         }
         "FOR_ITER" => {
             stack.push(Kind::Object);
-            vec![(target(), stack.clone()), (after(following, one), stack)]
+            vec![(target(), stack.clone()), (after()?, stack)]
         }
         "RERAISE" => {
-            assert!(
-                stack.last().is_some_and(|top| top.is_an_exception()),
-                "`RERAISE` at {} raises an exception off the top of the stack, and \
-                 found {stack:?}",
-                one.offset
-            );
+            if !stack.last().is_some_and(|top| top.is_an_exception()) {
+                return Err(disagrees(
+                    one,
+                    format_args!("raises an exception off the top of {stack:?}"),
+                ));
+            }
             Vec::new()
         }
         "RETURN_VALUE" | "RETURN_CONST" | "RAISE_VARARGS" => Vec::new(),
-        _ => vec![(after(following, one), falls(dis, one, stack)?)],
+        // how an `except*` begins, and nothing a program writes does: an empty list
+        // over the exception, and then a copy of the exception over that
+        "BUILD_LIST"
+            if one.arg == Some(0)
+                && stack.last() == Some(&Kind::Handling)
+                && next.is_some_and(|next| next.opname == "COPY" && next.arg == Some(2)) =>
+        {
+            stack.push(Kind::Collected);
+            vec![(after()?, stack)]
+        }
+        _ => vec![(after()?, falls(dis, one, stack)?)],
     })
 }
 
 /// the stack an instruction that only falls through leaves
-fn falls(dis: &Bound<'_, PyAny>, one: &Instruction, mut stack: Vec<Kind>) -> PyResult<Vec<Kind>> {
+fn falls(
+    dis: &Bound<'_, PyAny>,
+    one: &Instruction,
+    mut stack: Vec<Kind>,
+) -> Result<Vec<Kind>, Stopped> {
     match one.opname.as_str() {
         "GET_ITER" | "GET_AITER" => {
             // one iterator on 3.13 and 3.14 and two on 3.15, for `GET_ITER`:
             // cpython's walk pops one and pushes what the opcode leaves, and the
             // opcode's own stack effect is what says how many that is
             let effect = effect_of(dis, one)?;
-            pop(&mut stack, one);
+            pop(&mut stack, one)?;
             for _ in 0..=effect {
                 stack.push(Kind::Iterator);
             }
         }
         "END_ASYNC_FOR" => {
-            pop(&mut stack, one);
-            pop(&mut stack, one);
+            pop(&mut stack, one)?;
+            pop(&mut stack, one)?;
         }
         "PUSH_EXC_INFO" => {
-            let top = stack
-                .last_mut()
-                .unwrap_or_else(|| panic!("`PUSH_EXC_INFO` at {} has an empty stack", one.offset));
-            assert_eq!(
-                *top,
-                Kind::Raw,
-                "`PUSH_EXC_INFO` at {} begins a handler, so the raised exception is \
-                 on top",
-                one.offset
-            );
+            let Some(top) = stack.last_mut().filter(|top| **top == Kind::Raw) else {
+                return Err(disagrees(
+                    one,
+                    "begins a handler, and the raised exception is not on top",
+                ));
+            };
             *top = Kind::Saved;
             stack.push(Kind::Handling);
         }
         "POP_EXCEPT" => {
-            assert_eq!(
-                stack.last(),
-                Some(&Kind::Saved),
-                "`POP_EXCEPT` at {} restores what `PUSH_EXC_INFO` saved",
-                one.offset
-            );
-            pop(&mut stack, one);
+            if stack.last() != Some(&Kind::Saved) {
+                return Err(disagrees(
+                    one,
+                    format_args!("restores what a handler saved, off the top of {stack:?}"),
+                ));
+            }
+            pop(&mut stack, one)?;
         }
         "PUSH_NULL" => stack.push(Kind::Null),
         "LOAD_GLOBAL" => {
@@ -254,25 +366,25 @@ fn falls(dis: &Bound<'_, PyAny>, one: &Instruction, mut stack: Vec<Kind>) -> PyR
         }
         "LOAD_ATTR" => {
             if one.arg.unwrap_or(0) & 1 == 1 {
-                pop(&mut stack, one);
+                pop(&mut stack, one)?;
                 stack.push(Kind::Object);
                 stack.push(Kind::Null);
             }
         }
         "SWAP" => {
-            let depth = deep(&stack, one);
+            let depth = deep(&stack, one)?;
             let top = stack.len() - 1;
             stack.swap(top, top + 1 - depth);
         }
         "COPY" => {
-            let depth = deep(&stack, one);
+            let depth = deep(&stack, one)?;
             stack.push(stack[stack.len() - depth]);
         }
         _ => {
             let effect = effect_of(dis, one)?;
             if effect < 0 {
                 for _ in effect..0 {
-                    pop(&mut stack, one);
+                    pop(&mut stack, one)?;
                 }
             } else {
                 for _ in 0..effect {
@@ -296,69 +408,63 @@ fn entered(
     read: &[Instruction],
     index_of: &HashMap<u32, usize>,
     stacks: &HashMap<u32, Vec<Kind>>,
-) -> Option<Vec<Kind>> {
-    let opens = index_of.get(&handler.start).copied().unwrap_or_else(|| {
-        panic!(
-            "an exception table range opens on an instruction, and {} is not one",
+) -> Result<Option<Vec<Kind>>, Stopped> {
+    let wrong = |why: String| {
+        Stopped::Disagrees(Disagrees {
+            offset: handler.target,
+            why,
+        })
+    };
+    let Some(opens) = index_of.get(&handler.start).copied() else {
+        return Err(wrong(format!(
+            "it handles a range that opens at {}, which is not an instruction",
             handler.start
-        )
-    });
+        )));
+    };
     let from = if read[opens].opname == "PUSH_EXC_INFO" {
         read.get(opens + 1).map(|next| next.offset)
     } else {
         Some(handler.start)
     };
-    let start = stacks.get(&from?)?;
+    let Some(start) = from.and_then(|from| stacks.get(&from)) else {
+        return Ok(None);
+    };
     let depth = usize::try_from(handler.depth).expect("a stack depth fits in usize");
-    assert!(
-        depth <= start.len(),
-        "a handler keeps no more of the stack than the range it covers has, and \
-         the one at {} keeps {depth} of {start:?}",
-        handler.target
-    );
+    if depth > start.len() {
+        return Err(wrong(format!(
+            "it keeps {depth} values of a range that has {start:?}"
+        )));
+    }
     let mut entered = start[..depth].to_vec();
     if handler.lasti {
         entered.push(Kind::Lasti);
     }
     entered.push(Kind::Raw);
-    Some(entered)
-}
-
-/// the instruction control falls through to
-fn after(following: Option<u32>, one: &Instruction) -> u32 {
-    following.unwrap_or_else(|| {
-        panic!(
-            "`{}` at {} falls through, so an instruction follows it",
-            one.opname, one.offset
-        )
-    })
+    Ok(Some(entered))
 }
 
 /// take the top slot off, where cpython's walk does
-fn pop(stack: &mut Vec<Kind>, one: &Instruction) {
-    assert!(
-        stack.pop().is_some(),
-        "`{}` at {} takes a value off a stack that has none",
-        one.opname,
-        one.offset
-    );
+fn pop(stack: &mut Vec<Kind>, one: &Instruction) -> Result<(), Stopped> {
+    match stack.pop() {
+        Some(_) => Ok(()),
+        None => Err(disagrees(one, "takes a value off a stack that has none")),
+    }
 }
 
 /// how far down a `SWAP` or a `COPY` reaches, checked against the stack
-fn deep(stack: &[Kind], one: &Instruction) -> usize {
+fn deep(stack: &[Kind], one: &Instruction) -> Result<usize, Stopped> {
     let depth = usize::try_from(one.arg.unwrap_or(0)).expect("an oparg fits in usize");
-    assert!(
-        depth >= 1 && depth <= stack.len(),
-        "`{}` at {} reaches {depth} down a stack of {}",
-        one.opname,
-        one.offset,
-        stack.len()
-    );
-    depth
+    if depth >= 1 && depth <= stack.len() {
+        return Ok(depth);
+    }
+    Err(disagrees(
+        one,
+        format_args!("reaches {depth} down a stack of {}", stack.len()),
+    ))
 }
 
 /// the opcode's net stack effect, the fall back cpython's walk uses
-fn effect_of(dis: &Bound<'_, PyAny>, one: &Instruction) -> PyResult<i32> {
+pub(super) fn effect_of(dis: &Bound<'_, PyAny>, one: &Instruction) -> PyResult<i32> {
     dis.call_method1("stack_effect", (one.opcode, one.arg))?
         .extract()
 }

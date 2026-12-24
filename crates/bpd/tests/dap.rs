@@ -252,6 +252,97 @@ fn an_editor_attaches_to_a_running_program_stops_in_it_and_disconnecting_gives_i
     );
 }
 
+/// a program that is held up on the way through an unwind until bpd has gone
+///
+/// the callback is a tool of the program's own, told that `g` is returning the
+/// `None` it was made to return
+#[cfg(unix)]
+const HELD_UP: &str = r#"import os, sys, time
+mon = sys.monitoring
+mon.use_tool_id(3, "mine")
+said = []
+def returned(code, offset, value):
+    if value is None:
+        said.append("on the way")
+        while mon.get_tool(0) is not None:
+            time.sleep(0.005)
+def g():
+    said.append("g")
+    return 1
+def f():
+    said.append("f")
+    return g()
+mon.register_callback(3, mon.events.PY_RETURN, returned)
+mon.set_local_events(3, g.__code__, mon.events.PY_RETURN)
+print("ready", flush=True)
+while "on the way" not in said:
+    said.clear()
+    f()
+    time.sleep(0.005)
+print("done", said, [mon.get_tool(n) for n in range(6)], flush=True)
+"#;
+
+/// the frames of an unwind are written before the thread is let go, so a session
+/// that ends before it lands has to leave something that still lands it
+#[cfg(unix)]
+#[test]
+fn a_disconnect_while_an_unwind_is_in_flight_still_runs_the_frame_again() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        HELD_UP,
+        &[],
+        |_| {},
+    );
+    let program = directory
+        .path()
+        .canonicalize()
+        .expect("the directory exists")
+        .join("target.py");
+    let mut client = Client::spawned_from(&bpd);
+    client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+    let attached = client.request("attach", &serde_json::json!({ "processId": target.pid() }));
+    assert_eq!(attached["success"], true, "{attached}");
+    client.event("initialized");
+    let set = client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": program },
+            "breakpoints": [ { "line": line_of(HELD_UP, "    return 1") } ],
+        }),
+    );
+    assert_eq!(set["body"]["breakpoints"][0]["verified"], true, "{set}");
+    client.request("configurationDone", &serde_json::json!({}));
+    let stopped = client.event("stopped");
+    let stack = client.request(
+        "stackTrace",
+        &serde_json::json!({ "threadId": stopped["body"]["threadId"] }),
+    );
+    let caller = &stack["body"]["stackFrames"][1];
+    assert_eq!(caller["name"], "f", "{stack}");
+    let restarted = client.request(
+        "restartFrame",
+        &serde_json::json!({ "frameId": caller["id"] }),
+    );
+    assert_eq!(restarted["success"], true, "{restarted}");
+
+    let disconnected = client.request("disconnect", &serde_json::json!({}));
+    assert_eq!(disconnected["success"], true, "{disconnected}");
+    client.event("terminated");
+    client.finish();
+    target.until(
+        "done ['f', 'g', 'on the way', 'f', 'g'] [None, None, None, 'mine', None, None]",
+        PATIENCE,
+    );
+    let status = target.ended();
+    assert!(status.success(), "the program exited with {status}");
+}
+
 /// a basedpython program `by run` started, running before anything attached
 #[cfg(unix)]
 const RUNNING_BY: &str = r#"import os
@@ -2475,25 +2566,27 @@ fn a_frame_below_the_top_is_restarted_by_forcing_the_frames_above_it_out(transpo
     client.finish();
 }
 
-/// the program the restart was offered on everywhere, as it was reported
+/// a stack with a frame that can be restarted and one that cannot
 ///
-/// stopped on the first `print(a)`, `f` can be reset where it stands and
-/// `<module>` cannot: nothing follows its call to `f`, so once `f` has been
-/// forced out of the way the module frame returns as well
-const OFFERED_EVERYWHERE: &str = "def f():
-    a = 2
+/// stopped in `leaf`, it can be reset where it stands. `sorts` cannot: `sorted`
+/// called `leaf`, and a return bpd made of it would be `sorted`'s to go on with
+const OFFERED: &str = "def leaf(n):
+    a = n
     print(a)
-    print(a)
+    return a
 
-f()
+def sorts():
+    sorted([1], key=leaf)
+
+sorts()
 ";
 
 fn a_frame_the_restart_would_refuse_is_sent_as_one_that_cannot_be_restarted(transport: Transport) {
     // DAP reads a frame with no `canRestart` as one that **can** be restarted,
     // and intellij greys its reset frame action out only on an explicit
     // `false` — so a stack that said nothing offered a restart on every frame,
-    // and taking one up on `<module>` was a refusal
-    let fixture = Fixture::new("offered", OFFERED_EVERYWHERE);
+    // and taking one up on `sorts` was a refusal
+    let fixture = Fixture::new("offered", OFFERED);
     let mut client = Client::start(transport);
 
     client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
@@ -2530,13 +2623,14 @@ fn a_frame_the_restart_would_refuse_is_sent_as_one_that_cannot_be_restarted(tran
     assert_eq!(
         offered,
         [
-            ("f", &serde_json::json!(true)),
+            ("leaf", &serde_json::json!(true)),
+            ("sorts", &serde_json::json!(false)),
             ("<module>", &serde_json::json!(false))
         ],
         "the stack was {stack}"
     );
 
-    // and the restart says the same of both
+    // and the restart says the same of the first two
     let refused = client.request(
         "restartFrame",
         &serde_json::json!({ "frameId": frames[1]["id"] }),
@@ -2553,8 +2647,8 @@ fn a_frame_the_restart_would_refuse_is_sent_as_one_that_cannot_be_restarted(tran
     // printing exactly what it would have
     let said = ran_to_the_end(&mut client, &fixture, &thread);
     assert_eq!(
-        said.lines().filter(|line| *line == "2").count(),
-        2,
+        said.lines().filter(|line| *line == "1").count(),
+        1,
         "the program printed {said:?}"
     );
 

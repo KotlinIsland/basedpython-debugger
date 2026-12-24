@@ -1037,7 +1037,7 @@ impl<'py> Stopped<'py> {
         } else {
             Above::Frames(&above)
         };
-        let decided = match decide(&frame, &code, &above, again)? {
+        let decided = match decide(&frame, &code, &above, again, unmovable.is_none())? {
             Ok(decided) => decided,
             Err(reason) => {
                 return Ok(Restart::Refused(Refusal::NotRestartable {
@@ -1058,16 +1058,41 @@ impl<'py> Stopped<'py> {
                 reason: Blocked::NotAtALine { held_in },
             }));
         }
+        // an exit waiting to be raised is raised at the line the thread is held
+        // on, and its handlers are looked up for that line. a frame moved away from
+        // it has a stack those handlers do not fit
+        if conditions::an_exit_is_waiting() {
+            return Ok(Restart::Refused(Refusal::CouldNotAnswer {
+                wanted: WANTED.to_string(),
+                error: capture(
+                    self.python,
+                    &pyo3::exceptions::PyRuntimeError::new_err(
+                        "the program was asked to end while bpd was evaluating \
+                         something here, and what its signal handler raised is \
+                         raised on this line as soon as the thread is let go. a \
+                         frame that was moved first would not be there to raise \
+                         it in",
+                    ),
+                ),
+            }));
+        }
         match decided {
             Decided::Unwind => {
                 let Above::Frames(above) = above else {
                     unreachable!("only a frame with frames above it is unwound to")
                 };
-                self.unwind_to(&frame, above, &function)
+                Ok(match unwinds::begin(&frame, above)? {
+                    Ok(unwinding) => Restart::Unwinding(unwinding),
+                    Err(why) => Restart::Refused(Refusal::NotRestartable {
+                        frame: id,
+                        function,
+                        reason: Blocked::InPlace(why),
+                    }),
+                })
             }
             // **it writes nothing if it refuses**, and it cannot refuse here:
-            // [`inplace::resettable`] is what [`decide`] asked, of the same
-            // frame, with nothing moved in between. answered as a refusal
+            // [`inplace::plan`] asks what [`decide`] asked, of the same frame,
+            // with nothing moved in between. answered as a refusal
             // rather than asserted, because a refusal is the direction to fail
             // in
             Decided::Reset => match inplace::reset(&frame)? {
@@ -1316,53 +1341,6 @@ impl<'py> Stopped<'py> {
         }
     }
 
-    /// force out the frames above `target` so that it can be reset
-    ///
-    /// every question was asked **before** this, by [`decide`]: a chain that
-    /// stopped half way would have destroyed frames for a reset that then did
-    /// not happen
-    fn unwind_to(
-        &mut self,
-        target: &Bound<'py, PyAny>,
-        above: &[Bound<'py, PyAny>],
-        function: &str,
-    ) -> PyResult<Restart<'py>> {
-        // **read before anything is forced out.** a frame's offset is what says
-        // whether it is inside a block, and after the move its offset is the
-        // exit it was moved to
-        let mut discarded = Vec::with_capacity(above.len());
-        for frame in above {
-            let Ok(discarding) = handled::in_flight(frame)? else {
-                unreachable!(
-                    "the unwind was decided after the target was found resettable, \
-                     which reads it through the calibrated layout"
-                )
-            };
-            discarded.push(bpd_core::Discarded {
-                at: describe_where(frame)?,
-                inside_a_block: bytecode::inside_a_block(
-                    &frame.getattr("f_code")?,
-                    frame.getattr("f_lasti")?.extract()?,
-                )?,
-                discarding,
-            });
-        }
-        let unwinding = bpd_core::Unwinding {
-            frame: describe_where(target)?,
-            above: discarded,
-        };
-        // nothing above this point has touched the program. from here it has
-        if let Err(refused) = unwinds::force_out(self.python, &above[0])? {
-            return Ok(Restart::Answered(refused));
-        }
-        Ok(Restart::Unwinding {
-            unwinding,
-            target: target.clone(),
-            above: above.to_vec(),
-            function: function.to_string(),
-        })
-    }
-
     fn executing(
         &mut self,
         id: FrameId,
@@ -1470,7 +1448,10 @@ impl<'py> Stopped<'py> {
         };
         // straight after the move, before anything reads `sys.exception()`
         let discarding = match moved {
-            Ok(()) => handled::named(self.python, &leaving.moved(&frame)?),
+            Ok(()) => {
+                inplace::moved_by_a_jump();
+                handled::named(self.python, &leaving.moved(&frame)?)
+            }
             Err(_) => Vec::new(),
         };
 
@@ -1595,18 +1576,9 @@ pub(crate) enum Restart<'py> {
     /// there is an answer and the thread stays held
     Answered(Restarted),
 
-    /// the frames above the target are being forced out, and the thread is to
-    /// be let go so that they can return
-    Unwinding {
-        /// what to tell the client was arranged
-        unwinding: bpd_core::Unwinding,
-        /// the frame that will be reset once they have gone
-        target: Bound<'py, PyAny>,
-        /// the frames still above it, innermost first
-        above: Vec<Bound<'py, PyAny>>,
-        /// `co_qualname` of what is being reset
-        function: String,
-    },
+    /// every frame above the target has been sent to a return, and the thread is
+    /// to be let go so that they make them — see [`unwinds::begin`]
+    Unwinding(bpd_core::Unwinding),
 
     /// the frame was forced out, and the thread is to be let go to finish it
     Arranged {
@@ -1719,9 +1691,8 @@ enum Above<'a, 'py> {
     Nothing,
     /// these, innermost first, still to be asked about
     Frames(&'a [Bound<'py, PyAny>]),
-    /// asked already, each through [`inplace::leaves`] and in the same order
-    /// [`inplace::unwindable`] asks them, by a walk down the stack that reached
-    /// this frame
+    /// asked already, each through [`inplace::leaves`] and in the same order, by
+    /// a walk down the stack that reached this frame
     Asked(&'a Result<(), bpd_core::Unresettable>),
 }
 
@@ -1770,25 +1741,35 @@ fn decide<'py>(
     code: &Bound<'py, PyAny>,
     above: &Above<'_, 'py>,
     again: Again,
+    at_a_line: bool,
 ) -> PyResult<Result<Decided<'py>, Blocked>> {
     // a frame that is not the one the thread is executing is reached only by
     // forcing out everything above it, and only the reset can do that — so a
     // refusal here is final rather than a fall-through to the rewind
     let unwound = match above {
         Above::Nothing => None,
-        Above::Frames(frames) => Some(match inplace::resettable(frame)? {
-            Err(why) => Err(why),
-            Ok(_) => inplace::unwindable(frame, frames)?,
-        }),
+        Above::Frames(frames) => {
+            let mut left = Ok(());
+            for (index, frame) in frames.iter().enumerate() {
+                left = inplace::leaves(frame, index == 0, at_a_line)?;
+                if left.is_err() {
+                    break;
+                }
+            }
+            Some(match (inplace::resettable(frame, false)?, left) {
+                (Err(why), _) | (Ok(()), Err(why)) => Err(why),
+                (Ok(()), Ok(())) => inplace::counted(frame, false)?.map(|_| ()),
+            })
+        }
         Above::Asked(left) => Some(match left {
             // first, because it is already known and everything below a frame
             // that cannot leave is refused for it: a stack whose fourth frame
-            // has a tail that would run is answered for the sixty under it
+            // was called by native code is answered for the sixty under it
             // without reading another code object
             Err(why) => Err(why.clone()),
-            Ok(()) => match inplace::resettable(frame)? {
+            Ok(()) => match inplace::resettable(frame, false)? {
                 Err(why) => Err(why),
-                Ok(_) => inplace::reached(frame)?,
+                Ok(()) => inplace::counted(frame, false)?.map(|_| ()),
             },
         }),
     };
@@ -1814,8 +1795,12 @@ fn decide<'py>(
     // a mechanism that never re-enters that line does not have to ask them
     let in_place = match again {
         Again::ThroughTheCaller => None,
-        Again::Either | Again::InPlace => match inplace::resettable(frame)? {
-            Ok(_) => return Ok(Ok(Decided::Reset)),
+        Again::Either | Again::InPlace => match inplace::resettable(frame, true)? {
+            Ok(()) if !at_a_line => return Ok(Ok(Decided::Reset)),
+            Ok(()) => match inplace::counted(frame, true)? {
+                Ok(_) => return Ok(Ok(Decided::Reset)),
+                Err(why) => Some(why),
+            },
             Err(why) => Some(why),
         },
     };
@@ -2261,6 +2246,15 @@ pub(crate) fn suspendable(code: &Bound<'_, PyAny>) -> PyResult<Option<Suspendabl
     .map(|(_, kind)| kind))
 }
 
+/// whether the interpreter keeps this code's names in slots of the frame
+///
+/// a module's and a class body's are in a mapping instead, which outlives a frame
+/// that is run again
+pub(crate) fn optimized(code: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let flags: u32 = code.getattr("co_flags")?.extract()?;
+    Ok(flags & CO_OPTIMIZED != 0)
+}
+
 /// which of the names that held nothing before a jump hold `None` after it
 ///
 /// read back out of the frame rather than predicted from the warning cpython
@@ -2419,9 +2413,9 @@ fn walk(python: Python<'_>) -> PyResult<Vec<Bound<'_, PyAny>>> {
 /// it with [`Again::Either`]. the one difference is how it is told about the
 /// frames above: a restart hands it the frames and it asks each one, and this
 /// asks each one **once**, as the walk passes it, and hands the answer down.
-/// [`inplace::unwindable`] asks the same [`inplace::leaves`] of the same frames
-/// in the same order, so the two can only differ in which reason a refusal
-/// names, never in whether there is one
+/// both ask the same [`inplace::leaves`] of the same frames in the same order, so
+/// the two can only differ in which reason a refusal names, never in whether
+/// there is one
 ///
 /// a stack that could not be described because a frame's restart could not be
 /// decided would be a debugger that cannot show where the program is, which is
@@ -2502,14 +2496,14 @@ impl Restartable {
                 };
                 frame
                     .getattr("f_code")
-                    .and_then(|code| decide(frame, &code, &above, Again::Either))
+                    .and_then(|code| decide(frame, &code, &above, Again::Either, true))
                     .ok()
             }
         };
         // a frame below one that cannot leave cannot be reached, so once the
         // walk has met one it stops reading code objects for the rest of it
         if matches!(self.left, Some(Ok(()))) {
-            self.left = inplace::leaves(frame, innermost).ok();
+            self.left = inplace::leaves(frame, innermost, true).ok();
         }
         decided.is_none_or(|decided| decided.is_ok())
     }

@@ -443,8 +443,8 @@ pub enum Restarted {
     ///
     /// **the thread has been let go**, unlike [`Restarted::Reset`]. the reset
     /// itself arrives as [`crate::StopReason::FrameReset`] once the frames above
-    /// have returned — or as [`crate::StopReason::RestartAbandoned`] if the
-    /// frame left before the unwinding reached it
+    /// have returned — or as [`crate::StopReason::RestartAbandoned`]
+    /// if another tool of the program's own raised on the way
     Unwinding(Unwinding),
 
     /// at an exception stop: the exception is let go, and the frame's caller
@@ -1175,7 +1175,11 @@ pub enum Blocked {
         through_the_caller: Unrestartable,
     },
 
-    /// the thread is held in an event cpython moves no frame from
+    /// the thread is held in an event no frame can be sent anywhere from
+    ///
+    /// for a frame run again where it stands, because the interpreter goes on from
+    /// where a frame says it is only after a line, and otherwise finishes what it
+    /// was doing. for a caller that is rewound, because cpython refuses the move
     ///
     /// **the question is about the thread, not the frame.**
     /// `frame_lineno_set_impl` switches on `tstate->what_event` and permits a
@@ -1197,7 +1201,7 @@ pub enum Blocked {
 /// the event a held thread is inside, when it is not a line
 ///
 /// what restart frame can do is decided by this, because it is what cpython
-/// decides a move by. a thread held at a line can be moved; one held anywhere
+/// decides a move by, and what it goes on from afterwards. a thread held at a line can be moved; one held anywhere
 /// else cannot, and one held with an exception in flight can have a frame
 /// retried once the exception reaches its caller
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1213,6 +1217,8 @@ pub enum HeldIn {
     Raise,
     /// a `PY_UNWIND`, with the exception in flight
     Unwind,
+    /// an `EXCEPTION_HANDLED` — what ended a restart is on its way into a handler
+    Handled,
     /// no monitoring event at all — a stop made from a hook the interpreter
     /// calls outside `sys.monitoring`, such as one run after a fork
     NoEvent,
@@ -1229,7 +1235,7 @@ impl HeldIn {
     pub const fn cpython_says(self) -> &'static str {
         match self {
             Self::Start => "can't jump from the 'call' trace event of a new frame",
-            Self::Instruction | Self::Return | Self::Raise | Self::Unwind => {
+            Self::Instruction | Self::Return | Self::Raise | Self::Unwind | Self::Handled => {
                 "can only jump from a 'line' trace event"
             }
             Self::NoEvent => "f_lineno can only be set in a trace function",
@@ -1251,6 +1257,7 @@ impl std::fmt::Display for HeldIn {
             Self::Return => "the `PY_RETURN` event of a frame that is returning",
             Self::Raise => "a `RAISE` event, with the exception in flight",
             Self::Unwind => "a `PY_UNWIND` event, with the exception in flight",
+            Self::Handled => "an `EXCEPTION_HANDLED` event, on the way into a handler",
             Self::NoEvent => "no monitoring event at all",
         })
     }
@@ -1282,8 +1289,10 @@ impl std::fmt::Display for Blocked {
             ),
             Self::NotAtALine { held_in } if held_in.in_flight() => write!(
                 formatter,
-                "the thread is held in {held_in}, and cpython moves no frame from \
-                 there — `{}` — about the thread rather than the frame. running a \
+                "the thread is held in {held_in}, and no frame can be sent anywhere \
+                 from there: the interpreter goes on with what it was doing, \
+                 whatever the frame says. asked to move one, cpython answers \
+                 `{}`, about the thread rather than the frame. running a \
                  frame again where it stands is a move made while the thread is \
                  held, so it cannot be done at this stop. retrying the frame \
                  through its caller is a different operation, made after the \
@@ -1294,11 +1303,12 @@ impl std::fmt::Display for Blocked {
             ),
             Self::NotAtALine { held_in } => write!(
                 formatter,
-                "the thread is held in {held_in}, and cpython moves a frame only \
-                 from a line, a jump, a branch, a resume or a yield — to anything \
-                 else it answers `{}`, and it asks that about the thread rather \
-                 than the frame, so no frame of this stack can be moved from \
-                 here. step to a line and restart from there",
+                "the thread is held in {held_in}, and the interpreter goes on from \
+                 where a frame was sent only when it is let go from a line, a \
+                 jump, a branch, a resume or a yield. asked to move one anywhere \
+                 else, cpython answers `{}`, and it asks that about the thread \
+                 rather than the frame, so no frame of this stack can be sent \
+                 anywhere from here. step to a line and restart from there",
                 held_in.cpython_says()
             ),
         }
@@ -1328,24 +1338,29 @@ pub struct Reset {
     /// reporting a new frame that is not one
     pub frame: Where,
 
-    /// the parameters, which hold exactly what the call bound them to
+    /// the parameters, which hold what the call bound them to unless something
+    /// outside the body wrote one
     ///
     /// they are not re-evaluated and they are not re-derived: the `CALL` moved
-    /// the caller's operands into these slots, so what is in them **is** what the
-    /// program passed. a frame that writes over one of its own parameters is
-    /// refused rather than restarted with bpd's value — see
+    /// the caller's operands into these slots. bpd cannot see a write that came
+    /// through `f_locals`, or one a client made at an earlier stop. a frame that
+    /// writes over one of its own parameters is refused rather than restarted with
+    /// bpd's value — see
     /// [`Unresettable::RebindsAParameter`]
     pub kept: Vec<String>,
 
     /// whether the frame was inside a `with` or a `try` when it was reset
     ///
-    /// **and the cleanup did not run.** sending the frame back to its first line
-    /// is an `f_lineno` jump: cpython pops the operand stack and closes what it
-    /// pops, which is not the same thing as running a block's cleanup. a `with`
-    /// the frame was inside gets no `__exit__` and a `try` gets no `finally`,
-    /// and the body then re-enters that `with` from the top — so the program has
-    /// two `__enter__` against one `__exit__`, and the first context manager is
-    /// still open
+    /// **and the block was not left.** the frame is put back at its first line and
+    /// what was on its stack is let go of, which is not the same thing as running
+    /// a block's cleanup. a `with` the frame was inside gets no `__exit__` and a
+    /// `try` gets no `finally`, and the body then re-enters that `with` from the
+    /// top — so the program has two `__enter__` against one `__exit__`
+    ///
+    /// what letting go does is finalise anything the frame was the last holder of,
+    /// and a `@contextmanager` is a suspended generator: it is closed then, and
+    /// closing one runs its `finally`. so its cleanup can have run after all, by
+    /// that road, where a class with an `__exit__` has had none
     ///
     /// said rather than left to be found, because it is the one thing a reset
     /// does that a call made afresh would never do. running the cleanup first is
@@ -1355,15 +1370,28 @@ pub struct Reset {
 
     /// the locals put back to unbound
     ///
-    /// the whole reason this needs more than a jump. cpython binds every unbound
-    /// local of a frame to `None` as part of a move, so a frame sent to the top
-    /// of its own body starts with names bound that a fresh call would not have
-    /// — and `def f(a):` with a conditional `cond = 1` in it would read `None`
-    /// where a real call raises `UnboundLocalError`
-    ///
-    /// so these are emptied afterwards, and this is which ones. a name here is
-    /// unbound now, which is **not** the same as bound to `None`
+    /// a frame that has just been called has bound its parameters and nothing
+    /// else, and one that is run again has to start the same way: `def f(a):` with
+    /// a conditional `cond = 1` in it raises `UnboundLocalError` where a real call
+    /// does. a name here is unbound now, which is **not** the same as bound to
+    /// `None`
     pub emptied: Vec<String>,
+
+    /// whether the body keeps its names somewhere that running it again does not
+    /// empty
+    ///
+    /// a module's names are its globals and a class body's are the mapping the
+    /// class is made from. neither is the frame's, and other code can be reading
+    /// them, so they are left as they are — and a body that starts over finds
+    /// every name its first pass bound still bound
+    pub names_still_bound: bool,
+
+    /// breakpoints on the line it is at that will not fire for this pass of it
+    ///
+    /// a function is put back at its `def`, and its first line is announced when
+    /// it gets there. a module has nothing before its first line, so it is put back
+    /// at the line itself, which the interpreter does not announce a second time
+    pub unannounced: Vec<u32>,
 
     /// exceptions in flight where the frame was, which sending it back to its
     /// first line threw away — see [`discarding_told`]
@@ -1389,14 +1417,23 @@ impl Reset {
              so nothing else on the caller's line ran a second time"
                 .to_string(),
         ];
+        said.extend(self.changed());
+        said
+    }
+
+    /// what running the frame again changed about it, which is every line of
+    /// [`Self::told`] but the first
+    ///
+    /// apart because a reset that had to unwind first lands as a stop of its own,
+    /// where "no other stop is coming" is not something anybody would think
+    pub fn changed(&self) -> Vec<String> {
+        let mut said = Vec::new();
         if self.inside_a_block {
-            said.push(
-                "it was inside a `with` or a `try`, and **the cleanup did not \
-                 run** — no `__exit__`, no `finally`. the body re-enters that \
-                 block from the top, so a context manager the first pass opened \
-                 is still open and will be entered a second time"
-                    .to_string(),
-            );
+            said.push(format!(
+                "it was inside a `with` or a `try`, and **that block was not \
+                 left** — no `__exit__`, no `finally` — and the body will enter it \
+                 again from the top. {CLOSED_AS_IT_WENT}"
+            ));
         }
         if let Some(discarded) = discarding_told(&self.discarding) {
             said.push(discarded);
@@ -1408,16 +1445,45 @@ impl Reset {
                 named(&self.emptied)
             ));
         }
+        if self.names_still_bound {
+            said.push(
+                "its body binds its names in a namespace rather than in the \
+                 frame, and that was left alone: a name the first pass bound is \
+                 still bound"
+                    .to_string(),
+            );
+        }
+        if !self.unannounced.is_empty() {
+            said.push(format!(
+                "breakpoint(s) {} are on the line it is at and will not fire for \
+                 this pass of it. they are still set",
+                self.unannounced
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        }
         if !self.kept.is_empty() {
             said.push(format!(
-                "{} hold exactly what the call passed, which is read out of the \
-                 frame rather than worked out again",
+                "{} hold what they held, read out of the frame rather than worked \
+                 out again. nothing in the body writes to one, so that is what the \
+                 call passed unless it was set from outside — by the debugger, or \
+                 through `f_locals`",
                 named(&self.kept)
             ));
         }
         said
     }
 }
+
+/// the way a block nothing left can have been cleaned up after all
+///
+/// said wherever "no `__exit__`" is, because on its own that is not true of the
+/// most common context manager there is
+const CLOSED_AS_IT_WENT: &str = "what the frame was the last holder of was let \
+     go of, and that closes a suspended generator: a `@contextmanager` runs its \
+     cleanup then, where a class with an `__exit__` has had none";
 
 /// the qualified names of some discarded frames
 fn functions(frames: &[Discarded]) -> Vec<String> {
@@ -1431,13 +1497,12 @@ fn functions_of(frames: &[&Discarded]) -> Vec<String> {
 
 /// a reset that had to force frames out from above it first
 ///
-/// a frame with live frames above it cannot be reset while they are there:
-/// cpython **crashes** rather than refuses when a frame that is not executing is
-/// moved, measured on 3.13, 3.14 and 3.15. so they go first, innermost outward,
-/// each forced to return the way a one-frame restart forces its own frame out
+/// a frame is run again by the interpreter going on with it, and it does not
+/// while there are frames above it. so they go first, innermost outward, each sent
+/// to a return of its own — which is one instruction, and nothing of the program's
 ///
 /// unlike [`Reset`], **the thread is let go** — the interpreter has to actually
-/// run for those frames to leave — and the reset itself lands as a stop of its
+/// run for those frames to return — and the reset itself lands as a stop of its
 /// own, [`crate::StopReason::FrameReset`]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Unwinding {
@@ -1447,7 +1512,8 @@ pub struct Unwinding {
     /// the frames above it, innermost first, that are being forced out
     ///
     /// they are **gone**, not suspended: each returns, and nothing puts them
-    /// back. anything they were the last holder of is finalised as they go
+    /// back. anything they were the last holder of is finalised at the landing,
+    /// before the stop there is made
     pub above: Vec<Discarded>,
 }
 
@@ -1463,17 +1529,12 @@ pub struct Discarded {
     /// reset, asked about each frame being **discarded** — which was a gap, and
     /// a worse one: that frame is not coming back, so a context manager it had
     /// open is open for the rest of the run with nothing left that could close
-    /// it. forcing a frame out is a jump, and a jump runs no block cleanup
+    /// it — short of being finalised with the frame, as [`Reset::inside_a_block`]
+    /// says
     pub inside_a_block: bool,
 
     /// exceptions in flight in it, which forcing it out throws away — see
     /// [`discarding_told`]
-    ///
-    /// read where the frame is when the answer is made. every frame but the
-    /// innermost is forced out later, at its next line event, and what runs in
-    /// between is the tail of its call line — which
-    /// [`Unresettable::ATailWouldRun`] holds to loads and stores, none of which
-    /// takes an exception off the stack or puts one on
     pub discarding: Vec<PythonError>,
 }
 
@@ -1488,16 +1549,21 @@ impl Unwinding {
             format!(
                 "the thread has been let go so that {} above it can return. wait \
                  for the next stop, which is `frame_reset` at the first line of \
-                 the frame that was asked about — or `restart_abandoned` if that \
-                 frame left before the unwinding reached it",
+                 the frame that was asked about. nothing of the program runs on \
+                 the way there, so the only other end is `restart_abandoned`, \
+                 when another `sys.monitoring` or `sys.settrace` tool raises as \
+                 it is told of what is happening. one that ends the whole thread \
+                 that way leaves no thread to hold, and then neither stop comes",
                 match self.above.len() {
                     1 => "the frame".to_string(),
                     many => format!("the {many} frames"),
                 }
             ),
             format!(
-                "{} gone rather than suspended — each returns, and anything it \
-                 was the last holder of is finalised as it goes",
+                "{} gone rather than suspended, and nothing more of the program \
+                 runs on the way out. what was held there and nowhere else is \
+                 finalised before that stop, where a breakpoint in the finaliser \
+                 is not hit",
                 match self.above.as_slice() {
                     [only] => format!("`{}` is", only.at.function),
                     many => format!("{} are", named(&functions(many))),
@@ -1516,9 +1582,10 @@ impl Unwinding {
             .collect();
         if !blocked.is_empty() {
             said.push(format!(
-                "{} inside a `with` or a `try`, and **the cleanup did not run** — \
-                 no `__exit__`, no `finally`. forcing a frame out is a jump, and \
-                 {} not coming back, so anything it had open stays open",
+                "{} inside a `with` or a `try`, and **that block was not left** — \
+                 no `__exit__`, no `finally` — and {} not coming back, so what it \
+                 had open stays open unless it closes as it is finalised. \
+                 {CLOSED_AS_IT_WENT}",
                 match blocked.as_slice() {
                     [only] => format!("`{}` was", only.at.function),
                     many => format!("{} were", named(&functions_of(many))),
@@ -1552,13 +1619,11 @@ impl Unwinding {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Unresettable {
-    /// the code object makes cells of its own, and the instruction that makes
-    /// them cannot be reached
+    /// the code object makes cells of its own, and bpd does not make them again
     ///
-    /// `MAKE_CELL` sits before `RESUME`, in a `co_lines` range carrying **no
-    /// line at all** — measured as `(0, 2, None)` on 3.13, 3.14 and 3.15.
-    /// `f_lineno` chooses among marks, and a range with no line has none, so a
-    /// frame cannot be sent to offset 0
+    /// `MAKE_CELL` sits before the `RESUME` a frame is put back at, and turns the
+    /// slot it is given into a cell of what that held. a slot that is a cell
+    /// already cannot be put through it a second time
     ///
     /// keeping the cells instead is not the same thing and is not offered: a
     /// fresh call makes **new** cells, and a closure the first pass created is
@@ -1607,15 +1672,40 @@ pub enum Unresettable {
         kind: Suspendable,
     },
 
-    /// a frame above the one asked about cannot be forced out of the way
+    /// a frame above the one asked about has no way to return
     ///
-    /// resetting a frame means the frames above it have to go first, and each
-    /// goes the way a one-frame restart forces its own frame out — moved to a
-    /// point in its code where a return's value is loaded, so the loads and the
-    /// return are all that runs. a frame with no such point cannot be moved out
-    /// of the way, and the chain stops at it
-    AFrameAboveHasNoCleanExit {
-        /// the frame that cannot be forced out
+    /// resetting a frame means the frames above it have to go first, and each goes
+    /// by returning: it is sent to a return instruction of its own code. a
+    /// function that only ever loops or raises has none, and the interpreter has
+    /// no other way to leave a frame that is not an exception
+    ///
+    /// or it has some, and every one of them is where a handler of the function
+    /// would catch what is raised there. the compiler puts a return outside the
+    /// blocks it leaves, so that is bytecode something rewrote
+    AFrameAboveNeverReturns {
+        /// the frame that cannot be made to return
+        function: String,
+    },
+
+    /// a frame above the one asked about returns too far from where it starts
+    ///
+    /// where a frame goes on from when what it called returns is kept in sixteen
+    /// bits, counted from where the frame stands. a function with more than 65535
+    /// code units before the first of its returns is out of reach of that
+    AFrameAboveReturnsTooFarOn {
+        /// the frame that cannot be made to return
+        function: String,
+    },
+
+    /// a frame above the one asked about would return with a value left on its
+    /// stack, on an interpreter that ends the program for that
+    ///
+    /// a debug build of 3.13 only. half the functions there return a constant of
+    /// their own rather than what is on the stack, so the value the frame above
+    /// hands one is still there when it returns. a release build frees it with the
+    /// frame, and a debug build asserts that there is nothing to free
+    AFrameAboveCannotTakeAValue {
+        /// the frame it would happen in
         function: String,
     },
 
@@ -1661,77 +1751,62 @@ pub enum Unresettable {
         function: String,
     },
 
-    /// something would run in a frame between the forced return and bpd getting
-    /// control back
+    /// how deep a frame's stack is could not be established
     ///
-    /// **this is the cost of unwinding rather than a technicality.** when the
-    /// frame above returns, the rest of the line that called it runs, with a
-    /// value the program never computed, before any event reaches bpd. where
-    /// that remainder is loads and stores into the frame's own locals, nothing
-    /// observable happened and the frame is being discarded anyway. where it
-    /// calls something, or writes a global, a cell or an attribute, the program
-    /// has done something it would never have done
+    /// every value on the stack of a frame that is moved is let go of, so it is
+    /// counted two ways first: by the interpreter's own stack pointer, and by
+    /// walking the code to where the frame is. a slot let go of that the
+    /// interpreter still counts, or left behind that it does not, would crash the
+    /// program somewhere unrelated, so a frame the two disagree about is not
+    /// touched
     ///
-    /// so the same allow list that decides a rewind decides this, asked once per
-    /// frame in the chain instead of once
-    ATailWouldRun {
-        /// the frame whose line would carry on running
-        function: String,
-        /// the instruction that is not on the allow list, by `opname`
-        opcode: String,
-    },
-
-    /// the frame asked about returns as soon as the one above it does
-    ///
-    /// nothing follows the call in it, so it returns as soon as the frame above
-    /// it does. `return helper()` and a body that is only `helper()` are the
-    /// shapes
-    ///
-    /// **the moment exists and the move is what is refused.** bpd does get
-    /// control in this frame after the call comes back — an `INSTRUCTION` event
-    /// on the caller, which is what a step out lands on, and it arrives before
-    /// any of the tail runs. what it cannot do there is move the frame:
-    /// `frame_lineno_set_impl` in cpython's `Objects/frameobject.c` switches on
-    /// `tstate->what_event` and permits a jump only from `PY_RESUME`, `JUMP`,
-    /// `BRANCH`, `BRANCH_LEFT`, `BRANCH_RIGHT`, `LINE` and `PY_YIELD`.
-    /// `INSTRUCTION` is named in the refusing arm, and the message it raises is
-    /// `can only jump from a 'line' trace event` — measured on 3.13, 3.14, the
-    /// free-threaded 3.14 and 3.15
-    ///
-    /// a body with nothing after the call has none of the permitted events left
-    /// in it: `POP_TOP` and `RETURN_CONST` are neither a line nor a branch. so
-    /// the refusal is the interpreter's rather than bpd's, and it is stated that
-    /// way — a message about line events alone reads as though rearranging the
-    /// call site would help
-    NoLineFollowsTheCall {
-        /// the line the call is on
-        line: u32,
-    },
-
-    /// a frame in the chain is stopped at an instruction with no line of the
-    /// source
-    ///
-    /// what runs after its call comes back is read out of its line table, and a
-    /// frame at an offset that table does not cover is one nothing can be said
-    /// about. **no producer test, and the reason is that nothing can produce
-    /// it**: cpython emits a line-table entry for every instruction it can stop
-    /// at, so this is the branch that fires if that stops being true
-    FrameHasNoLine {
+    /// no program has been seen to produce it: they agree over the standard
+    /// library's call sites, on every build this supports
+    StackMiscounted {
         /// the frame it is about
         function: String,
-        /// the instruction offset it is stopped at
-        lasti: u32,
+        /// the instruction it is at
+        offset: u32,
+        /// how many values the code says, or `None` when it could not say
+        expected: Option<u32>,
+        /// how many the frame says, or `None` when it did not say
+        found: Option<u32>,
     },
 
-    /// every range of the code object carries no line, so there is no top
+    /// the code object's instructions do not agree with each other
     ///
-    /// `f_lineno` moves a frame to a **mark**, and a code object with no line
-    /// anywhere has none. no compiler this supports emits one, and it is a
-    /// refusal rather than an assertion because the alternative is picking an
-    /// offset nobody read
+    /// what is on a frame's stack is worked out by following its code from the
+    /// start, and two paths to one instruction have to leave the same things
+    /// there. every compiler's do. a program that rewrites its own bytecode can
+    /// make one that does not, and then nothing can be said about the frame
+    CodeDoesNotAddUp {
+        /// the frame it is about
+        function: String,
+        /// the instruction where it stops adding up
+        offset: u32,
+        /// what is wrong there
+        why: Box<str>,
+    },
+
+    /// every `sys.monitoring` tool id is held by something else
+    ///
+    /// a frame that is returned into has a value on its stack that has to come off
+    /// before its first line runs, and bpd listens for that on a tool id of its
+    /// own, claimed for as long as it takes — see `docs/development/jumps.md`.
+    /// there are six ids a program can hold. bpd's own is one, and this is the
+    /// other five being taken
+    ///
+    /// about the frame asked about only when frames have to be forced out above it
+    NoToolIdLeft,
+
+    /// the body has no first line to be put back at
+    ///
+    /// the instruction a body begins with carries no line of the file. an empty
+    /// module is one, and so is code something other than a compiler made
     NoTopToReturnTo,
 
-    /// bpd could not work out where this interpreter keeps a frame's locals
+    /// bpd could not work out where this interpreter keeps a frame's locals, its
+    /// stack or its position
     ///
     /// the fields are found by matching values bpd already knows against a probe
     /// it compiles itself, because their offsets move between versions and
@@ -1748,14 +1823,23 @@ pub enum Unresettable {
     LayoutNotThisFrame,
 }
 
+/// how many values one side of [`Unresettable::StackMiscounted`] counted
+fn values(count: Option<u32>) -> String {
+    match count {
+        None => "is no telling what is".to_string(),
+        Some(1) => "is 1 value".to_string(),
+        Some(count) => format!("are {count} values"),
+    }
+}
+
 impl std::fmt::Display for Unresettable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MakesCells { name, cells } => write!(
                 formatter,
                 "it closes over {cells} name{} of its own, `{name}` among them, and \
-                 the instruction that makes those cells fresh sits before its first \
-                 line, where a jump cannot reach it",
+                 a closure its first pass made would share them with the second: \
+                 a call would have made new ones, and bpd does not",
                 if *cells == 1 { "" } else { "s" }
             ),
             Self::RebindsAParameter { name } => write!(
@@ -1768,11 +1852,24 @@ impl std::fmt::Display for Unresettable {
                 "it is {kind}, and what resetting one does to the object driving \
                  it is not something bpd has measured"
             ),
-            Self::AFrameAboveHasNoCleanExit { function } => write!(
+            Self::AFrameAboveNeverReturns { function } => write!(
                 formatter,
-                "`{function}` is above it and cannot be forced out of the way: \
-                 nowhere in that function produces a value and returns without \
-                 running its code"
+                "`{function}` is above it and has no `return` it can be sent to: \
+                 it only ever loops or raises, and a frame has to return to get \
+                 out of the way"
+            ),
+            Self::AFrameAboveReturnsTooFarOn { function } => write!(
+                formatter,
+                "`{function}` is above it, and every `return` it has is more than \
+                 65535 code units from where it starts, which is as far as the \
+                 interpreter can be told to go on from"
+            ),
+            Self::AFrameAboveCannotTakeAValue { function } => write!(
+                formatter,
+                "`{function}` is above it and returns only constants of its own, so \
+                 it would return with the value the frame above it handed it still \
+                 on its stack. this is a debug build of cpython 3.13, which ends \
+                 the program for that"
             ),
             Self::AFrameAboveIsSuspendable { function, kind } => write!(
                 formatter,
@@ -1794,40 +1891,47 @@ impl std::fmt::Display for Unresettable {
                  interpreter whether native code called it, which is what would \
                  be handed its forced return"
             ),
-            Self::ATailWouldRun { function, opcode } => write!(
+            Self::StackMiscounted {
+                function,
+                offset,
+                expected,
+                found,
+            } => write!(
                 formatter,
-                "the rest of the line `{function}` is stopped on would run before \
-                 bpd could get control back, and it carries `{opcode}`, which is \
-                 not something that provably runs no code of the program"
+                "`{function}` is at offset {offset}, where its code says there {} \
+                 on its stack and the frame says there {}. what is on it would \
+                 have to be let go of, and bpd will not do that to a stack it \
+                 cannot count — please report this",
+                values(*expected),
+                values(*found)
             ),
-            Self::NoLineFollowsTheCall { line } => write!(
+            Self::CodeDoesNotAddUp {
+                function,
+                offset,
+                why,
+            } => write!(
                 formatter,
-                "nothing follows the call on line {line}, so it returns as soon \
-                 as the frame above it does. bpd does reach the frame there, on \
-                 the instruction the call returns to, but cpython permits an \
-                 `f_lineno` move only from a line, a branch, a resume or a \
-                 yield — so there is nowhere in this frame it can be moved from"
+                "what is on the stack of `{function}` cannot be worked out: {why}, \
+                 at offset {offset}. no compiler makes code like that, so something \
+                 rewrote it"
             ),
-            Self::FrameHasNoLine { function, lasti } => write!(
-                formatter,
-                "`{function}` is stopped at offset {lasti}, which its own line \
-                 table does not cover, so what runs when its call comes back \
-                 cannot be read"
+            Self::NoToolIdLeft => formatter.write_str(
+                "the frames above it have to return first, and bpd listens for that \
+                 on a `sys.monitoring` tool id of its own: every id is taken, so \
+                 stop one of the tools that hold them and ask again",
             ),
-            Self::NoTopToReturnTo => write!(
-                formatter,
-                "no range of its code object carries a line at all, so it has no \
-                 first line to be sent back to"
+            Self::NoTopToReturnTo => formatter.write_str(
+                "the instruction its body begins with carries no line, so it has \
+                 no first line to be put back at",
             ),
-            Self::LayoutUnknown => write!(
-                formatter,
+            Self::LayoutUnknown => formatter.write_str(
                 "bpd could not establish where this interpreter keeps a frame's \
-                 locals, and will not write to a field it has not verified"
+                 locals, its stack and its position, and will not write to a \
+                 field it has not verified",
             ),
-            Self::LayoutNotThisFrame => write!(
-                formatter,
+            Self::LayoutNotThisFrame => formatter.write_str(
                 "the frame's own data did not hold the code object the frame says \
-                 it is running"
+                 it is running",
             ),
         }
     }
@@ -2847,6 +2951,7 @@ mod tests {
             HeldIn::Return,
             HeldIn::Raise,
             HeldIn::Unwind,
+            HeldIn::Handled,
             HeldIn::NoEvent,
         ] {
             let said = Blocked::NotAtALine { held_in }.to_string();

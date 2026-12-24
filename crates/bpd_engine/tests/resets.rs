@@ -408,7 +408,7 @@ fn a_frame_two_deep_is_reset_after_the_frames_above_it_are_forced_out() {
 }
 
 #[test]
-fn a_tail_that_would_write_a_global_refuses_the_whole_unwind() {
+fn the_rest_of_the_line_a_discarded_frame_was_called_from_does_not_run() {
     let fixture = Fixture::new("reset_noisy", PROGRAM);
     let mut debuggee = launch(&fixture);
     // held in `deepest`, called from `noisy_middle`, whose line stores the
@@ -423,36 +423,42 @@ fn a_tail_that_would_write_a_global_refuses_the_whole_unwind() {
     }
     let stack = debuggee.the_stack(None).expect("the stack was answered");
     assert_eq!(stack.frames[2].name(), "noisy_outer");
+    let mark = |debuggee: &mut Debuggee, value: &str| {
+        let frame = top(debuggee);
+        let written = debuggee
+            .evaluate(frame, value, bpd_core::Detail::default())
+            .expect("the evaluation was answered");
+        format!("{written:?}")
+    };
+    mark(&mut debuggee, "globals().update(MARK='untouched')");
 
-    let error = debuggee
+    let restarted = debuggee
         .restart_frame(stack.frames[2].id, Again::InPlace)
-        .expect_err("the unwind had to be refused");
-    let said = error.to_string();
-    // **nothing was forced out.** the refusal is decided off the bytecode of
-    // every frame in the chain before the first of them is touched, so a chain
-    // that cannot finish never starts
+        .expect("the restart was answered");
     assert!(
-        said.contains("noisy_middle") && said.contains("STORE_GLOBAL"),
-        "the refusal names the frame whose line would carry on running and the \
-         instruction that would run: {said}"
+        matches!(restarted, Restarted::Unwinding(_)),
+        "{restarted:?}"
     );
+    let stop = landed(&mut debuggee);
+    assert!(matches!(&stop.reason, StopReason::FrameReset(_)));
+
+    // the global is the program's, and what `deepest` returned was bpd's: had the
+    // store run, it would hold a value nothing computed
+    let after = mark(&mut debuggee, "MARK");
+    assert!(after.contains("untouched"), "the store ran: {after}");
     to_exit(&mut debuggee);
 
     let ran = recorded(&fixture);
-    assert_eq!(
-        ran.matches("'noisy outer'").count(),
-        1,
-        "the refused unwind ran nothing again: {ran}"
-    );
+    assert_eq!(ran.matches("'noisy outer'").count(), 2, "{ran}");
+    assert_eq!(ran.matches("'noisy middle'").count(), 2, "{ran}");
 }
 
 #[test]
-fn a_frame_whose_call_is_its_last_statement_says_cpython_will_not_move_it() {
+fn a_frame_whose_call_is_its_last_statement_is_run_again() {
     let fixture = Fixture::new("reset_tail", PROGRAM);
     let mut debuggee = launch(&fixture);
     // held in `deepest`, called from `tail_middle`, whose whole body is that
-    // call — the shape a step out now lands in, and which a reset still cannot
-    // reach
+    // call: there is no line of it after the call for anything to be done at
     let inside = line_of(PROGRAM, "    bottom = 1");
     loop {
         held_at(&mut debuggee, &fixture.path(), inside);
@@ -462,33 +468,30 @@ fn a_frame_whose_call_is_its_last_statement_says_cpython_will_not_move_it() {
         }
     }
     let stack = debuggee.the_stack(None).expect("the stack was answered");
-    let call = line_of(PROGRAM, "nothing follows the call");
-
-    let error = debuggee
-        .restart_frame(stack.frames[1].id, Again::InPlace)
-        .expect_err("the reset had to be refused");
-    let said = error.to_string();
-
-    // the refusal names the line **and** the interpreter rule behind it. bpd
-    // does reach this frame — the `INSTRUCTION` event a step out lands on gets
-    // control here before the tail runs — and it is cpython that will not move
-    // a frame from one, so a message about line events alone would send someone
-    // to rewrite a call site that was never the problem
+    let restarted = debuggee
+        .restart_frame(stack.frames[1].id, Again::Either)
+        .expect("the restart was answered");
     assert!(
-        said.contains(&call.to_string()),
-        "the refusal names the line the call is on: {said}"
+        matches!(restarted, Restarted::Unwinding(_)),
+        "{restarted:?}"
     );
-    assert!(
-        said.contains("f_lineno"),
-        "the refusal names the interpreter rule that forbids the move: {said}"
-    );
+    let stop = landed(&mut debuggee);
+    match &stop.reason {
+        StopReason::FrameReset(reset) => assert_eq!(reset.frame.function, "tail_middle"),
+        other => panic!("expected the reset to land, got {other:?}"),
+    }
     to_exit(&mut debuggee);
 
     let ran = recorded(&fixture);
     assert_eq!(
         ran.matches("'tail outer'").count(),
         1,
-        "the refused reset ran nothing again: {ran}"
+        "the frame below the one reset was not run again: {ran}"
+    );
+    assert_eq!(
+        ran.matches("('deepest', 'T')").count(),
+        2,
+        "`tail_middle` made its call again: {ran}"
     );
 }
 
@@ -545,7 +548,7 @@ fn a_discarded_frame_that_held_a_block_open_says_its_cleanup_did_not_run() {
         unwinding
             .told()
             .iter()
-            .any(|said| said.contains("held_middle") && said.contains("cleanup did not run")),
+            .any(|said| said.contains("held_middle") && said.contains("that block was not left")),
         "the note names the discarded frame whose cleanup was skipped: {:?}",
         unwinding.told()
     );

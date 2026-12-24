@@ -58,7 +58,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::conditions::{self, Asked, Fired, Place, Plan};
-use crate::{attach, events, frames, session, sources, values};
+use crate::{attach, events, frames, session, sources, unwinds, values};
 
 /// whether any catchpoint is armed
 ///
@@ -321,7 +321,10 @@ fn named(event: &str) -> Vec<Arc<Armed>> {
 /// nothing here fails into the program. the audited call goes ahead whatever
 /// bpd does or fails to do, and a failure is said to the client instead
 pub(crate) fn saw(python: Python<'_>, event: &str, arguments: Option<&Bound<'_, PyAny>>) {
-    if is_ours() {
+    // what a restart lets go of runs the program's finalisers, and what they do is
+    // the program's whatever is running them
+    let letting_go = unwinds::letting_go();
+    if is_ours() && !letting_go {
         return;
     }
     let matching = named(event);
@@ -354,6 +357,26 @@ pub(crate) fn saw(python: Python<'_>, event: &str, arguments: Option<&Bound<'_, 
     };
 
     let said = held_as_a_callback_would_be(|| {
+        let half_way = match unwinds::half_way(python) {
+            Ok(half_way) => half_way,
+            Err(error) => return Some(failed(&error, false)),
+        };
+        if letting_go || half_way {
+            return Some(Missed::WhileRestarting {
+                catchpoints: catchpoints.clone(),
+                event: event.to_string(),
+                thread,
+                finalising: letting_go,
+            });
+        }
+        // an unwind that was lost without bpd being told is said before anything
+        // is decided, because the next stop is of a program that is past it
+        let lost = unwinds::before(python, None, || {
+            crate::held::Inside::Unmovable(bpd_core::HeldIn::NoEvent)
+        });
+        if let Err(error) = lost {
+            return Some(failed(&error, true));
+        }
         let reason = match decide(python, event, arguments, &matching) {
             Ok(Some(reason)) => reason,
             Ok(None) => return None,

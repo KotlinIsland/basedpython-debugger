@@ -1,8 +1,7 @@
 //! the exception being handled, across a move that leaves a handler
 //!
-//! every way bpd moves a frame is an assignment to `f_lineno` — a jump, a
-//! reset, a forced return, the caller's move back to a call — and cpython's
-//! move pops the frame's stack down to where it lands. a popped slot cpython
+//! a jump, a forced return and the caller's move back to a call are each an
+//! assignment to `f_lineno`, and cpython's move pops the frame's stack down to where it lands. a popped slot cpython
 //! reads as an exception is written into `tstate->exc_info`, which is right for
 //! the slot a handler's `PUSH_EXC_INFO` saved the previous exception in and
 //! wrong for the exception a handler is **entered** with, before that push has
@@ -10,9 +9,13 @@
 //! event leaves the discarded exception as `sys.exception()` for the rest of
 //! the run. see [`crate::bytecode::stacks`], which tells the two apart
 //!
-//! so every move goes through here, the same way: [`leaving`] reads what the
+//! so each of those moves goes through here, the same way: [`leaving`] reads what the
 //! frame's stack holds before the move, and [`Leaving::moved`] puts back what
 //! cpython got wrong and says which exceptions in flight the move threw away
+//!
+//! a frame run again where it stands is not moved by cpython at all — see
+//! [`crate::inplace`] — so nothing is put right after it. what its stack says was
+//! being handled before it is read by [`standing`], and [`handle`] makes that so
 //!
 //! this is the rule the retry's own put back was the first instance of. it was
 //! called from the retry alone, and a jump, an in-place reset and a rewind from
@@ -46,8 +49,7 @@ pub(crate) struct Leaving {
 /// read what a move of `frame` has to put right, before it is made
 ///
 /// the frame is the one the thread is executing, held at a line event — the
-/// only place cpython moves a frame from — or one an unwind forces out at its
-/// next line event, which [`in_flight`] asks about
+/// only place cpython moves a frame from
 ///
 /// [`interpframe::Unreachable`] only when the frame **has** an exception in
 /// flight and this build's frame layout cannot be read to say which one: a
@@ -66,25 +68,11 @@ pub(crate) fn leaving(
         )
     });
     let mut in_flight = Vec::new();
-    for (index, kind) in stack.iter().enumerate() {
-        if !kind.in_flight() {
-            continue;
-        }
-        let held = match interpframe::stack_object(frame, index)? {
-            Ok(Some(held)) => held,
-            Ok(None) => unreachable!(
-                "slot {index} of the stack at offset {lasti} is where a handler \
-                 put the exception it was entered with, and it holds no object"
-            ),
+    for index in stacks::uncaught(&stack) {
+        match exceptions_in(frame, index, stack[index], lasti)? {
+            Ok(held) => in_flight.extend(held.into_iter().map(|held| (index, held.unbind()))),
             Err(why) => return Ok(Err(why)),
-        };
-        assert!(
-            held.is_instance_of::<pyo3::exceptions::PyBaseException>(),
-            "slot {index} of the stack at offset {lasti} is where a handler put \
-             the exception it was entered with, and it holds a `{}`",
-            held.get_type()
-        );
-        in_flight.push((index, held.unbind()));
+        }
     }
     Ok(Ok(Leaving {
         handled: handled_exception(python).map(Bound::unbind),
@@ -137,7 +125,7 @@ impl Leaving {
     /// each once
     fn thrown<'py>(&self, python: Python<'py>, kept: usize) -> Vec<Bound<'py, PyAny>> {
         let mut thrown: Vec<Bound<'py, PyAny>> = Vec::new();
-        for (index, exception) in self.in_flight.iter().rev() {
+        for (index, exception) in &self.in_flight {
             let exception = exception.bind(python);
             if *index >= kept && !thrown.iter().any(|had| had.is(exception)) {
                 thrown.push(exception.clone());
@@ -161,21 +149,110 @@ pub(crate) fn named(python: Python<'_>, thrown: &[Bound<'_, PyAny>]) -> Vec<Pyth
         .collect()
 }
 
-/// the exceptions in flight in a frame, which a forced return will throw away
+/// the exceptions in a slot a handler keeps one in, or a list of them
 ///
-/// for a frame forced out **later** than it is asked about — every frame of an
-/// unwind but the innermost — where the forced return lands at stack depth
-/// zero, so every in-flight slot is popped. see [`bpd_core::Discarded`] on why
-/// what it holds now is what it holds then
-pub(crate) fn in_flight(
-    frame: &Bound<'_, PyAny>,
-) -> PyResult<Result<Vec<PythonError>, interpframe::Unreachable>> {
-    let python = frame.py();
-    let leaving = match leaving(frame)? {
-        Ok(leaving) => leaving,
+/// none when nothing is in flight there after all: an `except*` whose clauses
+/// matched everything leaves the slot holding `None`, and what it ends with
+/// re-raises nothing
+fn exceptions_in<'py>(
+    frame: &Bound<'py, PyAny>,
+    index: usize,
+    kind: Kind,
+    lasti: u32,
+) -> PyResult<Result<Vec<Bound<'py, PyAny>>, interpframe::Unreachable>> {
+    let held = match interpframe::stack_object(frame, index)? {
+        Ok(Some(held)) => held,
+        Ok(None) => unreachable!(
+            "slot {index} of the stack at offset {lasti} is where a handler keeps \
+             the exception it was entered with, and it holds no object"
+        ),
         Err(why) => return Ok(Err(why)),
     };
-    Ok(Ok(named(python, &leaving.thrown(python, 0))))
+    let held = if kind == Kind::Collected {
+        // the last raised first, as the slots are read
+        let mut raised: Vec<Bound<'py, PyAny>> = held
+            .cast::<pyo3::types::PyList>()
+            .unwrap_or_else(|_| {
+                unreachable!(
+                    "slot {index} of the stack at offset {lasti} is where an \
+                     `except*` keeps a list, and it holds a `{}`",
+                    held.get_type()
+                )
+            })
+            .iter()
+            .collect();
+        raised.reverse();
+        raised
+    } else {
+        vec![held]
+    };
+    let exceptions: Vec<Bound<'py, PyAny>> =
+        held.into_iter().filter(|one| !one.is_none()).collect();
+    for one in &exceptions {
+        assert!(
+            one.is_instance_of::<pyo3::exceptions::PyBaseException>(),
+            "slot {index} of the stack at offset {lasti} is where a handler keeps \
+             what it was entered with, and it holds a `{}`",
+            one.get_type()
+        );
+    }
+    Ok(Ok(exceptions))
+}
+
+/// what a frame's stack says about exceptions, for a restart that empties it
+pub(crate) struct Standing<'py> {
+    /// every exception in flight in it, innermost first and each once
+    pub(crate) in_flight: Vec<Bound<'py, PyAny>>,
+    /// what was being handled before the outermost handler it is inside began,
+    /// or `None` for a frame inside no handler
+    pub(crate) before: Option<Handled>,
+}
+
+/// what `sys.exception()` is to answer: an exception, or that there is none
+pub(crate) struct Handled(Option<Py<PyAny>>);
+
+/// read what a frame's stack says about exceptions, `stack` being what is live
+/// on it
+pub(crate) fn standing<'py>(
+    frame: &Bound<'py, PyAny>,
+    stack: &[Kind],
+) -> PyResult<Result<Standing<'py>, interpframe::Unreachable>> {
+    let lasti: u32 = frame.getattr("f_lasti")?.extract()?;
+    let mut standing = Standing {
+        in_flight: Vec::new(),
+        before: None,
+    };
+    let uncaught = stacks::uncaught(stack);
+    for (index, kind) in stack.iter().enumerate().rev() {
+        if !kind.is_an_exception() && *kind != Kind::Collected {
+            continue;
+        }
+        let held = match exceptions_in(frame, index, *kind, lasti)? {
+            Ok(held) => held,
+            Err(why) => return Ok(Err(why)),
+        };
+        if *kind == Kind::Saved {
+            // the walk is from the top, so the deepest is the last word
+            standing.before = Some(Handled(held.into_iter().next().map(Bound::unbind)));
+        } else if uncaught.contains(&index) {
+            for held in held {
+                if !standing.in_flight.iter().any(|had| had.is(&held)) {
+                    standing.in_flight.push(held);
+                }
+            }
+        }
+    }
+    Ok(Ok(standing))
+}
+
+/// make `handled` what `sys.exception()` answers, and keep what it answered
+///
+/// kept for the reason [`interpframe::Move::make`] keeps what it takes out:
+/// the exception can be the last holder of a whole stack of the program's
+/// objects
+pub(crate) fn handle(python: Python<'_>, handled: &Handled, held: &mut Vec<Py<PyAny>>) {
+    held.extend(handled_exception(python).map(Bound::unbind));
+    put_back_handled(handled.0.as_ref().map(|handled| handled.bind(python)));
 }
 
 /// what `sys.exception()` answers, read without running anything of the program

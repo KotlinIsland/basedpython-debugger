@@ -77,6 +77,8 @@ mod world;
 use bpd_core::StopReason;
 use pyo3::exceptions::PyImportError;
 use pyo3::prelude::*;
+
+use crate::unwinds::Before;
 use pyo3::types::PyModule;
 
 /// the `major.minor` this artifact was compiled against
@@ -510,6 +512,12 @@ fn on_py_start<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    let before = unwinds::before(python, None, || {
+        held::Inside::Unmovable(bpd_core::HeldIn::Start)
+    })?;
+    if before == Before::Settled {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     // a stop made here is the entry stop or a template breakpoint, and cpython
     // moves no frame from a `PY_START` — see `crate::held`
@@ -561,12 +569,13 @@ fn on_py_start<'py>(
 
     // this is one of the three ways a frame is entered, and a step in follows
     // the frame the thread has just entered
-    if steps::armed_here() {
+    if before == Before::Nothing && steps::armed_here() {
         steps::entered_frame(python)?;
     }
     // and it is the way the frame a restart is waiting for comes into being —
     // or the frame of something else its caller's line called instead
-    if restarts::armed_here()
+    if before == Before::Nothing
+        && restarts::armed_here()
         && let Some(reason) = restarts::entered_frame(python)?
     {
         session::stop(python, events::thread_ident(python)?, reason)?;
@@ -588,6 +597,25 @@ fn may_forget_a_code_object(python: Python<'_>) -> Bound<'_, PyAny> {
     }
 }
 
+/// whether a step or a restart that is armed on this thread was on its way here
+///
+/// asked whatever the breakpoints decided, because either has to be taken off when
+/// it arrives: one left armed would go on watching for a frame the thread is already
+/// being held in. not asked at a line the thread has been held at already, because
+/// what is armed then was armed there
+fn arrived_at_the_line(
+    python: Python<'_>,
+    before: Before,
+) -> PyResult<(Option<bpd_core::StepKind>, Option<StopReason>)> {
+    if before != Before::Nothing {
+        return Ok((None, None));
+    }
+    Ok((
+        steps::reached_line(python)?,
+        restarts::reached_line(python)?,
+    ))
+}
+
 /// the `LINE` callback, armed only on the code objects that hold a breakpoint
 ///
 /// the common answer is "this line is not a breakpoint", and answering it costs
@@ -606,6 +634,11 @@ fn on_line<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    // an unwind's landing is made on a tool cpython tells first, and at a line
+    let before = unwinds::before_a_line(python, code, line)?;
+    if before == Before::Settled {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     // this line is being run by a condition or a log message of ours, not by
     // the program. it is not a hit, and it must not be disabled either — the
@@ -631,13 +664,8 @@ fn on_line<'py>(
     }
 
     // a restart takes this line before anything else on it decides anything —
-    // see `restart_took_the_line`. the unwind is asked first because a frame it
-    // forces out here does not run this line at all, and a rewind's destination
-    // cannot be a frame an unwind is still working through
-    if unwind_took_the_line(python)? {
-        return Ok(python.None().into_bound(python));
-    }
-    if restart_took_the_line(python)? {
+    // see `restart_took_the_line`
+    if before == Before::Nothing && restart_took_the_line(python)? {
         return Ok(python.None().into_bound(python));
     }
 
@@ -681,14 +709,7 @@ fn on_line<'py>(
     // order reports a stop whose consequence arrives after it
     session::announce_rebinding(breakpoints::arm_after(python, &acted)?);
 
-    // asked whatever the breakpoints decided, because a step that landed here
-    // has to be taken off either way — one left armed would go on watching for
-    // a frame the thread is already being held in
-    let landed = steps::reached_line(python)?;
-    // the same question for a restart, and asked whatever the breakpoints
-    // decided for the same reason: one left armed would go on watching for a
-    // frame the thread is already being held in
-    let restarted = restarts::reached_line(python)?;
+    let (landed, restarted) = arrived_at_the_line(python, before)?;
 
     if let Some((breakpoint, raised)) = failure {
         let taken_off = left_armed_here(python)?;
@@ -741,7 +762,7 @@ fn on_line<'py>(
         // catch the thread here — otherwise a line that holds a breakpoint
         // whose condition was false would be the one place a thread escapes
         //
-        // a restart or an unwind is **left armed** across it. a parked thread
+        // a restart is **left armed** across it. a parked thread
         // is asked nothing — no step, jump or restart is addressed to one —
         // and it goes on from this line when the world is let go, so what it
         // was carrying out is still true of it. taking it off here would be
@@ -797,6 +818,13 @@ fn on_instruction<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    unwinds::gone_on(python)?;
+    if unwinds::before(python, None, || {
+        held::Inside::Unmovable(bpd_core::HeldIn::Instruction)
+    })? == Before::Settled
+    {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     // the landing of a data breakpoint's write, which is armed the same way: on
     // the writing frame's code, for its next instruction — or everywhere, on a
@@ -825,7 +853,10 @@ fn on_instruction<'py>(
         // same rule, and the same window on a free-threaded build, that a line
         // has
         attributes::Here::Nothing
-            if landed.is_none() && !armed::armed_anywhere() && !watches::wants_exits() =>
+            if landed.is_none()
+                && !armed::armed_anywhere()
+                && !watches::wants_exits()
+                && !unwinds::awaiting_anywhere() =>
         {
             return Ok(events::disable(python));
         }
@@ -924,19 +955,12 @@ fn attribute_used_here(
 /// costs the whole process its `DISABLE` for the rest of the run
 ///
 /// what it answers is the restart it took off, which the stop the thread is
-/// about to be held in carries — see [`bpd_core::TakenOff`]. a thread carries
-/// out one restart or one unwind at a time, never both: each is armed only at
-/// the end of a stop, and the hold that made that stop took the other off
+/// about to be held in carries — see [`bpd_core::TakenOff`]. an unwind is not
+/// among them: nothing of the program runs while one is in flight, so no hold is
+/// made that could take it off — see [`unwinds`]
 pub(crate) fn left_armed_here(python: Python<'_>) -> PyResult<Disarmed> {
     steps::cancel(python)?;
-    let restart = restarts::cancel(python)?;
-    let unwind = unwinds::cancel(python)?;
-    assert!(
-        restart.is_none() || unwind.is_none(),
-        "a thread was carrying out a restart and an unwind at once: {restart:?} \
-         and {unwind:?}"
-    );
-    Ok(Disarmed(restart.or(unwind)))
+    Ok(Disarmed(restarts::cancel(python)?))
 }
 
 /// what [`left_armed_here`] took off a thread, for the stop that holds it
@@ -955,7 +979,7 @@ impl Disarmed {
         Self(None)
     }
 
-    /// the restart or the unwind that was taken off, if one was
+    /// the restart that was taken off, if one was
     pub(crate) fn into_taken_off(self) -> Option<bpd_core::TakenOff> {
         self.0
     }
@@ -975,25 +999,6 @@ fn written_here(python: Python<'_>, frame: watches::Frame) -> PyResult<()> {
         session::stop_taking_off(python, taken_off, thread, reason)?;
     }
     Ok(())
-}
-
-/// whether an unwind took this line, so that nothing else on it decides anything
-///
-/// asked **before** the breakpoints, for the reason a rewind is: a frame forced
-/// out here does not run this line, so a breakpoint that fired would be
-/// reporting the program at a line it never executed
-fn unwind_took_the_line(python: Python<'_>) -> PyResult<bool> {
-    if !unwinds::armed_here() {
-        return Ok(false);
-    }
-    match unwinds::reaching(python)? {
-        unwinds::Reached::NotMine => Ok(false),
-        unwinds::Reached::Forced => Ok(true),
-        unwinds::Reached::Reset(reason) | unwinds::Reached::Abandoned(reason) => {
-            session::stop(python, events::thread_ident(python)?, reason)?;
-            Ok(true)
-        }
-    }
 }
 
 /// whether a restart took this line, so that nothing else on it decides anything
@@ -1196,6 +1201,12 @@ fn on_py_return<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    if unwinds::before(python, None, || {
+        held::Inside::Unmovable(bpd_core::HeldIn::Return)
+    })? == Before::Settled
+    {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     if steps::armed_here() {
         steps::left_frame(python, steps::Finish::Returned)?;
@@ -1244,6 +1255,10 @@ fn on_py_resume<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    // one that was lost is not said here: the frame's own events come next
+    if unwinds::half_way(python)? {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     attributes::entered(python, code)?;
     if steps::armed_here() {
@@ -1271,6 +1286,10 @@ fn on_py_throw<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    // one that was lost is not said here: the frame's own events come next
+    if unwinds::half_way(python)? {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     attributes::entered(python, code)?;
     if steps::armed_here() {
@@ -1317,6 +1336,13 @@ fn on_py_unwind<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    if unwinds::before(python, Some(exception), || held::Inside::InFlight {
+        held_in: bpd_core::HeldIn::Unwind,
+        exception: exception.clone().unbind(),
+    })? == Before::Settled
+    {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     if conditions::evaluating() {
         return Ok(python.None().into_bound(python));
@@ -1338,13 +1364,6 @@ fn on_py_unwind<'py>(
     // leaving the frame it retries
     if restarts::armed_here()
         && let Some(reason) = restarts::left_frame(python, exception)?
-    {
-        session::stop(python, events::thread_ident(python)?, reason)?;
-    }
-    // the same for an unwind, and only about the frame it was unwinding **to**:
-    // the frames above it leaving is the whole point of the operation
-    if unwinds::armed_here()
-        && let Some(reason) = unwinds::left_frame(python)?
     {
         session::stop(python, events::thread_ident(python)?, reason)?;
     }
@@ -1401,6 +1420,13 @@ fn on_raise<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    if unwinds::before(python, Some(exception), || held::Inside::InFlight {
+        held_in: bpd_core::HeldIn::Raise,
+        exception: exception.clone().unbind(),
+    })? == Before::Settled
+    {
+        return Ok(python.None().into_bound(python));
+    }
     let _ours = catches::ours();
     // a restart's caller raising as it re-executes its line is the restart
     // ending, and said as that rather than as an exception stop: the stop is
