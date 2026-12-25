@@ -38,6 +38,10 @@ mod handled;
 mod held;
 mod inplace;
 mod interpframe;
+// a session is opened on every platform, but only a posix one tells the agent
+// of a thread's end in a way `exit` does not also cause
+#[cfg(unix)]
+mod last_thread;
 mod libraries;
 mod linetable;
 mod muted;

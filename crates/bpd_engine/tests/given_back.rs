@@ -198,6 +198,8 @@ while True:
         if fork_too:
             os.waitpid(pid, 0)
             say("forked", "")
+    if asked("end-the-main-thread"):
+        ctypes.CDLL(None).pthread_exit(None)
     if asked("until-the-tool-id-is-free"):
         while sys.monitoring.get_tool(0) is not None:
             time.sleep(0.002)
@@ -208,7 +210,7 @@ while True:
 struct Program {
     // ended before the directory it runs in goes, which is the order fields
     // are dropped in
-    _target: Target,
+    target: Target,
     fixture: Fixture,
 }
 
@@ -234,10 +236,7 @@ impl Program {
                 RECORDS.to_string().into(),
             ],
         );
-        Some(Self {
-            _target: target,
-            fixture,
-        })
+        Some(Self { target, fixture })
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -873,4 +872,20 @@ fn a_session_with_a_forked_child_has_none_of_the_parents_breakpoints() {
     program.said("loaded");
     // the next thing said, so neither a breakpoint resolved nor a stop
     child.answers();
+}
+
+#[test]
+fn an_attached_program_ends_with_its_last_thread_while_the_session_is_open() {
+    // its main thread ends itself, so nothing calls `exit`, and what is left on the process
+    // is the agent's
+    let Some(mut program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    // answered on a second thread of the agent's, so both have to leave
+    session.answers();
+    program.ask("end-the-main-thread");
+    session.read_to_the_end();
+    let status = program.target.ended();
+    assert!(status.success(), "the program exited with {status}");
 }

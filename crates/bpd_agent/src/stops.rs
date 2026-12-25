@@ -7,9 +7,10 @@
 //! request belongs in
 //!
 //! nothing here touches the interpreter. the routing runs on the connection's
-//! reader thread, which has no GIL and must not take one — every answer is
-//! computed on the python thread the question is about, because an expression
-//! evaluated anywhere else would run the program's code on the wrong thread
+//! reader thread, which has no GIL and must not take one while the program has a
+//! thread — see [`crate::attach`]. every answer is computed on the python thread
+//! the question is about, because an expression evaluated anywhere else would run
+//! the program's code on the wrong thread
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};

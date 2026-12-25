@@ -369,6 +369,7 @@ impl Writing {
             &self.wakeup,
             self.connection.as_fd(),
             rustix::event::PollFlags::OUT,
+            None,
         )
     }
 }

@@ -100,6 +100,15 @@ enum Job {
     Watches,
 }
 
+impl Job {
+    fn done(self) {
+        match self {
+            Self::Answer(request) => answer_one(request),
+            Self::Watches => watches_one(),
+        }
+    }
+}
+
 /// what is waiting to be answered, and who is answering it
 ///
 /// **nothing under this lock needs the interpreter**, which is what makes it
@@ -236,10 +245,7 @@ fn answer_requests() {
             }
         };
 
-        match job {
-            Job::Answer(request) => answer_one(request),
-            Job::Watches => watches_one(),
-        }
+        job.done();
 
         answering().in_flight = false;
     }
@@ -362,6 +368,35 @@ pub(crate) fn resume_answering() {
         return;
     }
     start(&mut state);
+}
+
+/// the program is over: do what is still queued, on this thread
+///
+/// called by the connection's reader once no thread of the program's is left —
+/// see [`crate::last_thread`]. the answering thread is joined first, so that
+/// one thread does the rest in order and nothing starts another: only the
+/// reader and the program queue anything. what a data breakpoint's callback
+/// left is part of it, as it is when a program ends on its main thread
+#[cfg(unix)]
+pub(crate) fn finish() {
+    let running = {
+        let mut state = answering();
+        state.stopping = true;
+        state.wake.notify_all();
+        state.running.take()
+    };
+    if let Some(handle) = running {
+        join(handle);
+    }
+    loop {
+        // taken in a statement of its own, so the queue is not held while the
+        // job is done
+        let job = answering().queue.pop_front();
+        let Some(job) = job else {
+            return;
+        };
+        job.done();
+    }
 }
 
 /// end the answering thread with the session it answered

@@ -1272,6 +1272,390 @@ fn a_fork_of_a_fork_is_a_third_session_rather_than_a_process_that_slipped_out() 
     }
 }
 
+/// a program that forks from a thread that is not its main one
+///
+/// nothing in the child returns from `main`, so it ends when its last thread
+/// does. `how` says what else it does first. it holds a file python has
+/// buffered and one C has, and an `atexit` function, because which of those are
+/// carried out is what one kind of ending has and another has not
+const FORKS_FROM_A_THREAD: &str = r#"import _thread
+import atexit
+import ctypes
+import json
+import os
+import pathlib
+import signal
+import sys
+import threading
+import time
+import warnings
+
+HERE = pathlib.Path(__file__).parent
+HOW = (HERE / "how").read_text()
+LONGER = 0.3
+warnings.simplefilter("ignore", DeprecationWarning)
+
+libc = ctypes.CDLL(None)
+libc.fopen.restype = ctypes.c_void_p
+libc.fputs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+done = threading.Event()
+
+
+def longer():
+    time.sleep(LONGER)
+    (HERE / "longer").write_text("a thread of the child's own ran to its end")
+
+
+def the_child():
+    signal.alarm(120)
+    atexit.register((HERE / "atexit").write_text, "finalized")
+    # kept open and never flushed: what becomes of each is the ending's to say
+    global python, c
+    python = open(HERE / "python", "w")
+    python.write("buffered")
+    c = libc.fopen(str(HERE / "c").encode(), b"w")
+    libc.fputs(b"buffered", c)
+    # before the thread that outlives this one is made, so that one that slept
+    # for so long ended at least so long after this
+    (HERE / "left").write_text(repr(time.monotonic()))
+    if HOW == "thread":
+        _thread.start_new_thread(longer, ())
+    if HOW == "daemon":
+        threading.Thread(target=longer, daemon=True).start()
+    if HOW == "native":
+        # a thread that never touches the interpreter
+        libc.pthread_create.argtypes = [ctypes.c_void_p] * 4
+        made = ctypes.c_void_p()
+        asleep = ctypes.cast(libc.usleep, ctypes.c_void_p)
+        assert not libc.pthread_create(
+            ctypes.byref(made), None, asleep, int(LONGER * 1_000_000)
+        )
+    if HOW == "timer":
+        # shorter than the agent's wait between looks. it takes the alarm's place, so
+        # the parent is the watchdog of this one
+        signal.signal(signal.SIGALRM, lambda *_: None)
+        signal.setitimer(signal.ITIMER_REAL, 0.005, 0.005)
+    if HOW == "raises":
+        sys.exit(3)
+
+
+def forks():
+    pid = os.fork()
+    if pid == 0:
+        the_child()
+        return
+    if HOW == "timer":
+
+        def watchdog():
+            time.sleep(60)
+            os.kill(pid, signal.SIGKILL)
+
+        _thread.start_new_thread(watchdog, ())
+    _, status = os.waitpid(pid, 0)
+    over = time.monotonic()
+    record = {
+        name: (HERE / name).read_text() if (HERE / name).exists() else None
+        for name in ("atexit", "python", "c", "longer")
+    }
+    record["status"] = status
+    if HOW in ("thread", "daemon", "native"):
+        left = float((HERE / "left").read_text())
+        record["outlived"] = over - left >= LONGER
+    (HERE / "record").write_text(json.dumps(record, sort_keys=True))
+    done.set()
+
+
+_thread.start_new_thread(forks, ())
+assert done.wait(90), "the child never ended"
+"#;
+
+/// what a run of [`FORKS_FROM_A_THREAD`] recorded of its child's ending
+fn how_it_ended(fixture: &Fixture) -> serde_json::Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(fixture.directory().join("record"))
+            .expect("the parent wrote how its child ended"),
+    )
+    .expect("the parent wrote json")
+}
+
+/// run the parent until its forked child has joined, and the child is held
+fn a_child_held_where_it_forked(
+    debuggee: &mut Debuggee,
+    parent: SessionId,
+    seen: &mut Children,
+) -> SessionId {
+    match ask(
+        debuggee,
+        parent,
+        Request::Run {
+            deadline: Some(Duration::from_millis(200)),
+        },
+        seen,
+    ) {
+        Response::Ran(Running::StillRunning { .. }) => {}
+        other => panic!("the parent waits on its child: {other:?}"),
+    }
+    until_sessions(debuggee, parent, 2, seen);
+    let child = the_new_one(debuggee, &[parent]);
+    is_held_where_it_forked(debuggee, child, seen);
+    child
+}
+
+fn is_held_where_it_forked(debuggee: &mut Debuggee, at: SessionId, seen: &mut Children) {
+    match ask(
+        debuggee,
+        at,
+        Request::Wait {
+            deadline: Some(LONG_ENOUGH),
+        },
+        seen,
+    ) {
+        Response::Ran(Running::Stopped { stop, .. })
+            if matches!(stop.reason, StopReason::Forked { .. }) => {}
+        other => panic!("a debugged child is held where it forked: {other:?}"),
+    }
+}
+
+/// wait for a session that is running to end, without resuming it
+fn ends(debuggee: &mut Debuggee, at: SessionId, seen: &mut Children) -> Running {
+    match ask(
+        debuggee,
+        at,
+        Request::Wait {
+            deadline: Some(LONG_ENOUGH),
+        },
+        seen,
+    ) {
+        Response::Ran(ran) => ran,
+        other => panic!("a wait was answered with {other:?}"),
+    }
+}
+
+#[test]
+fn the_child_of_a_thread_ends_as_it_would_have() {
+    assert!(FORKS_FROM_A_THREAD.contains(WATCHDOG));
+    for how in ["returns", "raises", "thread", "daemon", "native", "timer"] {
+        let bare = Fixture::new("forker", FORKS_FROM_A_THREAD);
+        std::fs::write(bare.directory().join("how"), how).expect("the bare run was told how");
+        let ran_bare = bare.run(interpreter(), Form::Script, &[]);
+        assert!(
+            ran_bare.success,
+            "{how}: the baseline failed on its own: {}",
+            ran_bare.stderr
+        );
+        let without = how_it_ended(&bare);
+        // the ending this is about: nothing finalized the interpreter, and
+        // whatever the thread ended in is not the process's status
+        assert_eq!(without["status"], 0, "{how}: {without}");
+        assert_eq!(
+            without["atexit"],
+            serde_json::Value::Null,
+            "{how}: {without}"
+        );
+        assert_eq!(without["python"], "", "{how}: {without}");
+        if ["thread", "daemon", "native"].contains(&how) {
+            assert_eq!(without["outlived"], true, "{how}: {without}");
+        }
+
+        let fixture = Fixture::new("forker", FORKS_FROM_A_THREAD);
+        std::fs::write(fixture.directory().join("how"), how).expect("the run was told how");
+        let mut debuggee = launch(&fixture);
+        let parent = the_only_session(&debuggee);
+        assert!(
+            debuggee
+                .debug_children(true)
+                .expect("the debuggee took the setting")
+        );
+        let mut seen = Children::default();
+        let child = a_child_held_where_it_forked(&mut debuggee, parent, &mut seen);
+
+        match run_in(&mut debuggee, child, &mut seen) {
+            Running::Ended { .. } => {}
+            other => panic!(
+                "{how}: the child's last thread has ended, and only the agent's \
+                 can be keeping its process: {other:?}"
+            ),
+        }
+        match ends(&mut debuggee, parent, &mut seen) {
+            Running::Exited { status, .. } => assert!(status.success(), "{how}: {status}"),
+            other => panic!("{how}: the parent did not end: {other:?}"),
+        }
+        assert_eq!(
+            how_it_ended(&fixture),
+            without,
+            "{how}: the child ended otherwise than it does without bpd"
+        );
+    }
+}
+
+/// a child of a thread whose first thread ends while another goes on
+///
+/// the thread that goes on then forks in its turn, and its child ends the same
+/// way, so both are processes the agent has to leave
+const GOES_ON_WITHOUT_ITS_FIRST_THREAD: &str = r#"import _thread
+import os
+import pathlib
+import signal
+import threading
+import time
+import warnings
+
+HERE = pathlib.Path(__file__).parent
+warnings.simplefilter("ignore", DeprecationWarning)
+done = threading.Event()
+
+
+def rest():
+    while not (HERE / "go").exists():
+        time.sleep(0.002)
+    below = os.fork()
+    if below == 0:
+        signal.alarm(120)
+        return
+    _, status = os.waitpid(below, 0)
+    (HERE / "grandchild").write_text(str(status))
+
+
+def forks():
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(120)
+        _thread.start_new_thread(rest, ())
+        return
+    _, status = os.waitpid(pid, 0)
+    (HERE / "child").write_text(str(status))
+    done.set()
+
+
+_thread.start_new_thread(forks, ())
+assert done.wait(90), "the child never ended"
+"#;
+
+#[test]
+fn a_child_whose_first_thread_has_ended_is_still_debugged_until_its_last_one_has() {
+    assert!(GOES_ON_WITHOUT_ITS_FIRST_THREAD.contains(WATCHDOG));
+    let fixture = Fixture::new("forker", GOES_ON_WITHOUT_ITS_FIRST_THREAD);
+    let mut debuggee = launch(&fixture);
+    let parent = the_only_session(&debuggee);
+    assert!(
+        debuggee
+            .debug_children(true)
+            .expect("the debuggee took the setting")
+    );
+    let mut seen = Children::default();
+    let child = a_child_held_where_it_forked(&mut debuggee, parent, &mut seen);
+    match ask(
+        &mut debuggee,
+        child,
+        Request::Run {
+            deadline: Some(Duration::from_millis(200)),
+        },
+        &mut seen,
+    ) {
+        Response::Ran(Running::StillRunning { .. }) => {}
+        other => panic!("a thread of the child's waits for the test: {other:?}"),
+    }
+
+    // asked until the first thread has gone
+    let until = Instant::now() + LONG_ENOUGH;
+    loop {
+        let census = match ask(
+            &mut debuggee,
+            child,
+            Request::Threads {
+                settle: Duration::ZERO,
+            },
+            &mut seen,
+        ) {
+            Response::Threads(census) => census,
+            other => panic!("a census was answered with {other:?}"),
+        };
+        if census.threads.len() == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the thread that forked never ended: {census:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    std::fs::write(fixture.directory().join("go"), "x").expect("the child was told to go");
+    until_sessions(&mut debuggee, child, 3, &mut seen);
+    let grandchild = the_new_one(&debuggee, &[parent, child]);
+    is_held_where_it_forked(&mut debuggee, grandchild, &mut seen);
+    // nothing of the child is held, so this is answered on a second thread of the
+    // agent's. the fork took the one before it off, and this one is still there when the
+    // child's last thread ends, so it has to leave the process as well
+    match ask(
+        &mut debuggee,
+        child,
+        Request::Threads {
+            settle: Duration::ZERO,
+        },
+        &mut seen,
+    ) {
+        Response::Threads(_) => {}
+        other => panic!("a census was answered with {other:?}"),
+    }
+
+    let over = run_in(&mut debuggee, grandchild, &mut seen);
+    assert!(matches!(over, Running::Ended { .. }), "{over:?}");
+    let over = ends(&mut debuggee, child, &mut seen);
+    assert!(matches!(over, Running::Ended { .. }), "{over:?}");
+    let over = ends(&mut debuggee, parent, &mut seen);
+    assert!(
+        matches!(&over, Running::Exited { status, .. } if status.success()),
+        "{over:?}"
+    );
+    for generation in ["child", "grandchild"] {
+        assert_eq!(
+            std::fs::read_to_string(fixture.directory().join(generation))
+                .expect("each generation is waited for by the one above it"),
+            "0",
+            "{generation}"
+        );
+    }
+}
+
+/// a launched program whose main thread ends by itself
+///
+/// macos only, because of how the program does it. on linux `pthread_exit`
+/// unwinds the thread's stack, and under bpd that stack holds the agent's own
+/// entry point, which is rust
+#[cfg(target_os = "macos")]
+const ENDS_ITS_MAIN_THREAD: &str = r#"import _thread
+import ctypes
+import pathlib
+import signal
+import time
+
+HERE = pathlib.Path(__file__).parent
+signal.alarm(120)
+
+
+def later():
+    time.sleep(0.3)
+    (HERE / "later").write_text("ran to its end")
+
+
+_thread.start_new_thread(later, ())
+ctypes.CDLL(None).pthread_exit(None)
+"#;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_that_ends_its_main_thread_ends_with_its_last_one() {
+    let fixture = Fixture::new("ender", ENDS_ITS_MAIN_THREAD);
+    let mut debuggee = launch(&fixture);
+    let mut seen = Children::default();
+    match run(&mut debuggee, &mut seen) {
+        Running::Exited { status, .. } => assert!(status.success(), "{status}"),
+        other => panic!("the program's last thread has ended: {other:?}"),
+    }
+    assert!(fixture.directory().join("later").exists());
+}
+
 /// a single-threaded program that forks when the test says so, and records the
 /// warnings its own fork raised
 ///

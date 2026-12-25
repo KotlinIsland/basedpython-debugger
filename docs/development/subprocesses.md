@@ -844,6 +844,43 @@ inherited too, and on DAP because the `startDebugging` configuration is written
 out of the parent's — so the child's session carries the same settings, this one
 among them
 
+### a child forked from a thread
+
+a fork keeps only the thread that called it. when that is the main thread, the child
+ends as any program does: it runs off the end of `main`, and the interpreter is
+finalized. when it is another thread there is no `main` under it to return to, and the
+child ends **when its last thread does**. measured on 3.13, 3.14, 3.15 and a
+free-threaded 3.14: the status is 0 whatever the thread ended in, `sys.exit(3)`
+included, no `atexit` function runs, nothing python had buffered is written, and what
+C's stdio had buffered is. a thread the child started itself, a daemon one included,
+runs to its own end first
+
+the agent's threads are threads of that process too, so with child debugging on they
+were the last ones, and the child never ended: its parent waited in `waitpid` for ever.
+so the agent leaves. once the thread the session was opened on has ended, the thread
+that reads the connection looks every 10ms at how many threads the kernel has on the
+process, and when all of them are the agent's it finishes what was queued, says what the
+end of a program says, and returns. that is the last thread ending, so the process ends
+the way it would have, up to 10ms later, and the session is reported as over like any
+other child's. bpd never calls `exit` for it, because that would be a guess at what the
+ending does
+
+the kernel is asked because the last thread can be one that never touched python.
+nothing is looked at while that thread is alive, so a program that ends by returning
+from `main` pays nothing for this
+
+it is a rule about processes rather than about forks: a program `bpd launch` started whose
+main thread ends itself with `pthread_exit` goes on until its last thread ends, and on
+macos so it does under bpd. **on linux it is not known to**: `pthread_exit` unwinds the
+thread's stack there, and a launched program's main thread has the agent's entry point on
+its stack, which is rust and is not made to be unwound that way. a program `bpd attach`
+arrived in has no frame of the agent's under it. where the threads cannot be counted — a
+linux with no `/proc` — the process says so on its own stderr, prefixed `bpd:`, and does
+not end by itself
+
+with child debugging off there is nothing to do: a child that was let go of has no
+thread of the agent's in it
+
 ### a fork that bpd's own evaluation makes
 
 an expression evaluated at a stop can fork, and the child comes back out of it

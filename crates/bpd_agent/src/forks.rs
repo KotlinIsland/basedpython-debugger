@@ -283,6 +283,10 @@ fn forked() {
 #[pyfunction]
 fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
     let _ours = crate::catches::ours();
+    // whether or not there is a session to give up: none of the agent's threads
+    // came through the fork, and a count that said one had could end this
+    // process while the program is running
+    crate::own_thread::abandon();
     // the forks this thread was inside are the parent's, and so is a give-back
     // that was under way: their other halves run there
     STOOD_DOWN.set(0);

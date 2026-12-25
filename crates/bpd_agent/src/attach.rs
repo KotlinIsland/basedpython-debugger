@@ -14,10 +14,13 @@
 //! opposite of what the model promises
 //!
 //! so a rust thread owns the reading end and routes each request to the thread
-//! it is addressed to. it never touches the interpreter: everything that needs
-//! the GIL is answered on a python thread that bpd is already holding, because
-//! evaluating an expression anywhere else would run the program's code on the
-//! wrong thread and quietly report another thread's `threading.current_thread()`
+//! it is addressed to. while the program has a thread it never touches the
+//! interpreter: everything that needs the GIL is answered on a python thread that
+//! bpd is already holding, because evaluating an expression anywhere else would run
+//! the program's code on the wrong thread and quietly report another thread's
+//! `threading.current_thread()`. once no thread of the program's is left it does what
+//! is still queued itself, and nothing can be waiting on it then — see
+//! `crate::unheld::finish`
 //!
 //! ## it is not on the process while it forks
 //!
@@ -39,6 +42,9 @@
 //! either. the thread that writes the trace stream — [`crate::stream`] — is
 //! stood down and put back by the same handlers, and waits the same way:
 //! [`awaited`] is the one wait both make
+//!
+//! it goes and comes back the same way once more, when the thread the session was
+//! opened on ends — see [`crate::last_thread`]
 
 use std::io;
 use std::net::TcpStream;
@@ -314,6 +320,11 @@ pub(crate) fn hang_up_detached() {
 /// there is one description of what a session's transport is, rather than one
 /// that is correct and one that has to be kept in step with it
 fn connect(endpoint: &str, token: &[u8; TOKEN_LEN]) -> io::Result<()> {
+    // this thread is one of the program's, and while it lives the program is not over.
+    // see [`crate::last_thread`]
+    #[cfg(unix)]
+    crate::last_thread::watch_this_thread()?;
+
     let mut stream = Socket::from(TcpStream::connect(endpoint)?);
     // every message on this connection is a request or the answer to one, and
     // the next is not written until the last has arrived. nagle holds a small
@@ -421,9 +432,9 @@ fn start_reading(reader: &mut Reader) -> io::Result<()> {
 /// frame. a thread this session is holding at a breakpoint stays held across
 /// the fork and is resumed by the request that was waiting
 ///
-/// called only through [`crate::forks`], which decides once per fork whether
-/// there is a session to stand down for, and calls the other half exactly when
-/// it called this one
+/// called through [`crate::forks`], which decides once per fork whether there is a
+/// session to stand down for and calls the other half exactly when it called this one,
+/// and by [`crate::last_thread`], which calls the two one after the other
 #[cfg(unix)]
 pub(crate) fn stand_down() {
     let mut reader = reader();
@@ -442,9 +453,8 @@ pub(crate) fn stand_down() {
         if let Err(error) = waker.write_all(&[0]) {
             fatal(&format!(
                 "the reader of the control connection could not be told to \
-                 stand down for a fork: {error}. it cannot be joined, and a \
-                 fork with it still on the process would change what the \
-                 program records"
+                 stand down: {error}. it cannot be joined, and a fork with it \
+                 still on the process would change what the program records"
             ));
         }
     }
@@ -492,9 +502,9 @@ pub(crate) fn resume_reading() {
     if let Err(error) = start_reading(&mut reader) {
         fatal(&format!(
             "the reader of the control connection could not be started again \
-             after a fork: {error}. the session is over — nothing can answer a \
-             stop or deliver a resume — and the program is not being left to \
-             run undebugged"
+             after it stood down: {error}. the session is over — nothing can \
+             answer a stop or deliver a resume — and the program is not being \
+             left to run undebugged"
         ));
     }
 }
@@ -850,6 +860,9 @@ pub(crate) enum Next {
     Ready,
     /// the process is about to fork, and this thread must not be on it
     StandDown,
+    /// nothing happened for as long as it was asked to wait, or a signal cut that
+    /// wait short
+    Quiet,
 }
 
 /// wait until `watched` is ready for `wanted`, or until the thread is to go
@@ -860,22 +873,37 @@ pub(crate) enum Next {
 /// down owning part of a frame, and a length-prefixed stream cannot be resumed
 /// from the middle — and for the stream's writer it is what keeps a fork from
 /// waiting on an engine that is not reading
+///
+/// `every` is how long to wait before saying [`Next::Quiet`], and `None` waits without
+/// a limit
 #[cfg(unix)]
-pub(crate) fn awaited(wakeup: &UnixStream, watched: BorrowedFd<'_>, wanted: PollFlags) -> Next {
+pub(crate) fn awaited(
+    wakeup: &UnixStream,
+    watched: BorrowedFd<'_>,
+    wanted: PollFlags,
+    every: Option<std::time::Duration>,
+) -> Next {
     use std::os::fd::AsFd as _;
 
-    use rustix::event::{PollFd, poll};
+    use rustix::event::{PollFd, Timespec, poll};
 
+    let every = every
+        .map(|every| Timespec::try_from(every).expect("the agent waits for fractions of a second"));
     loop {
         let mut polled = [
             PollFd::from_borrowed_fd(wakeup.as_fd(), PollFlags::IN),
             PollFd::from_borrowed_fd(watched, wanted),
         ];
-        match poll(&mut polled, None) {
+        match poll(&mut polled, every.as_ref()) {
+            Ok(0) => return Next::Quiet,
             Ok(_) => {}
             // a signal the *program* installed a handler for arrives on
             // whichever thread the operating system picks, and this thread
-            // is as eligible as any. it is not a failure of the connection
+            // is as eligible as any. it is not a failure of the connection.
+            // a wait with a limit is cut short by it rather than started over:
+            // a program's own timer shorter than the limit would otherwise
+            // keep the limit from ever being reached
+            Err(rustix::io::Errno::INTR) if every.is_some() => return Next::Quiet,
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => lost(&format!("the control connection failed: {error}")),
         }
@@ -932,7 +960,12 @@ impl Reading {
     fn awaited(&self) -> Next {
         use std::os::fd::AsFd as _;
 
-        awaited(&self.wakeup, self.stream.as_fd(), PollFlags::IN)
+        awaited(
+            &self.wakeup,
+            self.stream.as_fd(),
+            PollFlags::IN,
+            crate::last_thread::look_every(),
+        )
     }
 
     /// take back every byte that was written to wake a reader
@@ -951,8 +984,17 @@ fn read_requests(mut reading: Reading) -> Reading {
     let mut buffer = Vec::new();
     loop {
         #[cfg(unix)]
-        if matches!(reading.awaited(), Next::StandDown) {
-            return reading;
+        match reading.awaited() {
+            Next::Ready => {}
+            Next::StandDown => return reading,
+            Next::Quiet => {
+                if crate::last_thread::program_is_over() {
+                    crate::last_thread::finish();
+                    // the last thread of the process, so returning ends it
+                    return reading;
+                }
+                continue;
+            }
         }
 
         match message::read::<_, FromEngine>(&mut reading.stream, &mut buffer) {
