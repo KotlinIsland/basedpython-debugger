@@ -1382,6 +1382,49 @@ impl<'py> Stopped<'py> {
         Ok(Ok(frame))
     }
 
+    /// the refusal of a move to where the call made what this frame is the body of, or
+    /// that bpd cannot tell from one
+    ///
+    /// cpython takes one, and it is not a place the frame can go on from — see
+    /// [`Refusal::MakesItAgain`]. only at a line: from anything else it refuses every
+    /// move, and says so itself
+    fn makes_it_again(
+        &self,
+        id: FrameId,
+        frame: &Bound<'_, PyAny>,
+        line: u32,
+        asked: u32,
+    ) -> PyResult<Option<Refusal>> {
+        if !matches!(self.held, held::Inside::Line) {
+            return Ok(None);
+        }
+        let code = frame.getattr("f_code")?;
+        let lasti = frame.getattr("f_lasti")?.extract()?;
+        let lands = bytecode::lands_where_it_was_made(&code, lasti, line)?;
+        if lands == bytecode::Lands::Elsewhere {
+            return Ok(None);
+        }
+        let Some(kind) = suspendable(&code)? else {
+            unreachable!("code that makes a generator is flagged as the kind it makes")
+        };
+        let function = code.getattr("co_qualname")?.extract()?;
+        Ok(Some(if lands == bytecode::Lands::WhereItWasMade {
+            Refusal::MakesItAgain {
+                frame: id,
+                function,
+                line: asked,
+                kind,
+            }
+        } else {
+            Refusal::MayMakeItAgain {
+                frame: id,
+                function,
+                line: asked,
+                kind,
+            }
+        }))
+    }
+
     /// move the executing frame, and report what that did to it
     fn jump(&mut self, id: FrameId, wanted: Wanted, what: &'static str) -> PyResult<FromAgent> {
         let frame = match self.executing(id, what)? {
@@ -1403,6 +1446,10 @@ impl<'py> Stopped<'py> {
                 });
             }
         };
+
+        if let Some(reason) = self.makes_it_again(id, &frame, line, asked)? {
+            return Ok(FromAgent::Refused { reason });
+        }
 
         // where the frame is now, as a client was told it — the same reading
         // the stack gave, rather than the interpreter's line beside a `.by` one
@@ -1448,7 +1495,10 @@ impl<'py> Stopped<'py> {
         };
         // straight after the move, before anything reads `sys.exception()`
         let discarding = match moved {
-            Ok(()) => handled::named(self.python, &leaving.moved(&frame)?),
+            Ok(()) => {
+                in_its_body(&frame)?;
+                handled::named(self.python, &leaving.moved(&frame)?)
+            }
             Err(_) => Vec::new(),
         };
 
@@ -2272,6 +2322,21 @@ fn bound_to_none(frame: &Bound<'_, PyAny>, unbound: &[(Scope, String)]) -> PyRes
         }
     }
     Ok(bound)
+}
+
+/// check that a frame that was moved is in its body
+///
+/// a move to before it is refused ahead of time, by working out cpython's choice. a frame
+/// that is there all the same is one the interpreter can crash on
+fn in_its_body(frame: &Bound<'_, PyAny>) -> PyResult<()> {
+    let landed: u32 = frame.getattr("f_lasti")?.extract()?;
+    let made = bytecode::made_at(&frame.getattr("f_code")?)?;
+    assert!(
+        made.is_none_or(|made| landed > made),
+        "the walk of the frame's stack said a move would not go to where the call made the \
+         generator, and it went to {landed}, with the generator made at {made:?}"
+    );
+    Ok(())
 }
 
 /// the breakpoints on the lines a restart passes over, which will not fire

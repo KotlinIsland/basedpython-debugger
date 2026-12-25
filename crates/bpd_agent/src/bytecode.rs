@@ -2359,6 +2359,81 @@ pub(crate) fn goes_on_from(code: &Bound<'_, PyAny>, lasti: u32) -> PyResult<Opti
     })
 }
 
+/// the instruction that makes the generator this code is the body of, when it is one's
+///
+/// the same for a coroutine, an async generator and a generator expression. the call
+/// runs `RETURN_GENERATOR` and what is before it, once, and what comes after runs in
+/// the frame it made. it is not found by the `RESUME` after it, because a generator
+/// expression on 3.15 has one before it as well
+pub(crate) fn made_at(code: &Bound<'_, PyAny>) -> PyResult<Option<u32>> {
+    Ok(read(code)?
+        .instructions
+        .iter()
+        .find(|one| one.opname == "RETURN_GENERATOR")
+        .map(|one| one.offset))
+}
+
+/// where a move to a line would leave the frame of a generator
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lands {
+    /// in its body, or nowhere, which cpython says itself
+    Elsewhere,
+    /// where the call made it
+    WhereItWasMade,
+    /// the line begins before the body, and the code needs more slots than cpython's
+    /// move tells apart, so which of its beginnings is taken was not worked out
+    NotWorkedOut,
+}
+
+/// whether a move to a line would go to where the call made the generator this code is
+/// the body of, for a frame held at `lasti`
+///
+/// a line can begin in the body as well, and which beginning a move takes is decided by
+/// what is on the frame's stack: a generator expression on 3.15 has the line of its first
+/// `for` before `RETURN_GENERATOR` and in the body, and a move to it goes to the body. so
+/// this is cpython's own choice, worked out, and [`Lands::NotWorkedOut`] where it is not
+pub(crate) fn lands_where_it_was_made(
+    code: &Bound<'_, PyAny>,
+    lasti: u32,
+    line: u32,
+) -> PyResult<Lands> {
+    let Some(made) = made_at(code)? else {
+        return Ok(Lands::Elsewhere);
+    };
+    let first: u32 = code.getattr("co_firstlineno")?.extract()?;
+    if line < first {
+        return Ok(Lands::Elsewhere);
+    }
+    let spans = spans(code)?;
+    // a line that has no code is the next one that has
+    let meant = spans
+        .iter()
+        .map(|span| span.line)
+        .filter(|begun| *begun >= line)
+        .min();
+    // where cpython has the line begin: not again after code that has no line
+    let mut before = None;
+    let beginnings: Vec<u32> = spans
+        .iter()
+        .filter(|span| before.replace(span.line) != Some(span.line))
+        .filter(|span| Some(span.line) == meant)
+        .map(|span| span.start)
+        .collect();
+    if !beginnings.iter().any(|begins| *begins <= made) {
+        return Ok(Lands::Elsewhere);
+    }
+    // more slots than cpython's move tells apart, so which beginning it takes is not worked
+    // out, and one of them is where the generator was made
+    let deepest: usize = code.getattr("co_stacksize")?.extract()?;
+    if deepest > stacks::TOLD_APART {
+        return Ok(Lands::NotWorkedOut);
+    }
+    Ok(match stacks::lands_at(code, lasti, &beginnings)? {
+        Some(begins) if begins <= made => Lands::WhereItWasMade,
+        _ => Lands::Elsewhere,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

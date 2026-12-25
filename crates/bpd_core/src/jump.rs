@@ -24,8 +24,8 @@
 //! to. the same fact is why [`Jump::Moved::unannounced`] exists: a breakpoint on
 //! the destination line does not fire as the program goes on from there, and a
 //! client that was not told would watch a program run past a breakpoint it can
-//! see is set. a function written on one line is the exception: a jump to that line
-//! goes to where the frame starts, which is before the line. and the program can come
+//! see is set. a function written on one line, and not a generator or a coroutine, is
+//! the exception: a jump to that line goes to where the frame starts, which is before the line. and the program can come
 //! back to the line within the statement it moved to, when that is split over source
 //! lines or is a `with`: it is announced then, and a breakpoint on it fires
 //!
@@ -541,8 +541,8 @@ pub enum Jump {
         /// before the statement is over, when it is split over source lines or is a
         /// `with`
         ///
-        /// a function written on one line is the exception: a jump to that line
-        /// goes to where the frame starts, with the line still ahead of it, so a
+        /// a function written on one line, and not a generator or a coroutine, is
+        /// the exception: a jump to that line goes to where the frame starts, with the line still ahead of it, so a
         /// breakpoint there does fire and is not named here
         unannounced: Vec<u32>,
         /// exceptions in flight where the frame was, which the move threw away

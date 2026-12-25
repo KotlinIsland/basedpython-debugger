@@ -16,8 +16,8 @@ use std::path::Path;
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Binding, Detail, Evaluated, FrameId, Jump, Jumped, Refusal, Running, SourceBreakpoint,
-    StepKind, Stop, StopReason,
+    Binding, Blocked, Detail, Evaluated, FrameId, Jump, Jumped, Refusal, Running, SourceBreakpoint,
+    StepKind, Stop, StopReason, Suspendable, Unrestartable,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -823,4 +823,291 @@ fn a_breakpoint_on_a_split_statement_a_jump_goes_to_fires_when_the_program_comes
         .set_breakpoints(Vec::new())
         .expect("the breakpoint set was cleared");
     debuggee.resume_all().expect("the thread was resumed");
+}
+
+/// what is held in a body that a call only made, one of each kind
+///
+/// each is a program that fails unless the values come out as the program makes them.
+/// it is held on the line marked `held`, and asked to go to the one marked `made`,
+/// which is where the call made what the frame is the body of
+const MADE_BY_A_CALL: [(&str, &str, &str, Suspendable); 6] = [
+    (
+        "generator",
+        "it",
+        "def it(): yield 10; yield 20  # held, made
+assert list(it()) == [10, 20]
+",
+        Suspendable::Generator,
+    ),
+    (
+        "generator_with_a_cell",
+        "it",
+        "def it(n):  # made
+    yield (lambda: n)()
+    yield 20  # held
+assert list(it(10)) == [10, 20]
+",
+        Suspendable::Generator,
+    ),
+    (
+        "coroutine",
+        "it",
+        "import asyncio
+async def it(): return 5  # held, made
+assert asyncio.run(it()) == 5
+",
+        Suspendable::Coroutine,
+    ),
+    (
+        "async_generator",
+        "it",
+        "import asyncio
+async def it():  # made
+    yield 10
+    yield 20  # held
+async def every():
+    return [value async for value in it()]
+assert asyncio.run(every()) == [10, 20]
+",
+        Suspendable::AsyncGenerator,
+    ),
+    (
+        "generator_expression",
+        "<genexpr>",
+        "it = (  # made
+    value * 2  # held
+    for value in (1, 2)
+)
+assert list(it) == [2, 4]
+",
+        Suspendable::Generator,
+    ),
+    // the line is come back to with the tuple half built, and is refused from there too
+    (
+        "a_line_the_body_is_on_as_well",
+        "it",
+        "def it(a): yield (a,  # made
+    a + 1)  # held
+assert list(it(1)) == [(1, 2)]
+",
+        Suspendable::Generator,
+    ),
+];
+
+/// run on to the next stop in a frame of `function`
+///
+/// a breakpoint on a line with a `def` on it stops the module there as well
+fn held_in(debuggee: &mut Debuggee, function: &str) -> FrameId {
+    loop {
+        match debuggee
+            .run(&mut bpd_test::reporting::Unreported)
+            .expect("the debuggee was resumed")
+        {
+            Running::Stopped { .. } => {}
+            other => panic!("expected a stop in `{function}`, got {other:?}"),
+        }
+        let stack = debuggee.the_stack(Some(1)).expect("the stack was answered");
+        if stack.frames[0].name() == function {
+            return stack.frames[0].id;
+        }
+    }
+}
+
+#[test]
+fn a_jump_to_where_the_call_made_a_generator_is_refused_and_the_generator_goes_on() {
+    // cpython takes every one of these moves. the frame then makes a second generator
+    // out of itself, and the program gets that for a result, or nothing, or a crash
+    for (name, function, program, made) in MADE_BY_A_CALL {
+        let fixture = Fixture::new(&format!("made_by_a_call_{name}"), program);
+        let mut debuggee = launch(&fixture);
+        let to = line_of(program, "made");
+        debuggee
+            .set_breakpoints(vec![SourceBreakpoint::at(
+                1,
+                fixture.path(),
+                line_of(program, "# held"),
+            )])
+            .expect("the breakpoint request was answered");
+        let frame = held_in(&mut debuggee, function);
+        debuggee
+            .set_breakpoints(Vec::new())
+            .expect("the breakpoint set was cleared");
+
+        let refused = match debuggee.set_next_statement(frame, to) {
+            Err(refused) => refused,
+            Ok(jumped) => panic!("{name}: the frame was moved: {jumped:?}"),
+        };
+        assert!(
+            matches!(
+                &refused,
+                bpd_engine::Error::Session(bpd_core::Error::Refused {
+                    reason: Refusal::MakesItAgain { line, kind, .. }
+                }) if *line == to && *kind == made
+            ),
+            "{name}: {refused:?}"
+        );
+
+        // and it goes on from where it was: the program checks its own values
+        to_exit(&mut debuggee);
+    }
+}
+
+#[test]
+fn a_caller_whose_line_makes_a_generator_is_not_rewound_to_it() {
+    // the rewind and the retry move a caller by the same assignment, to where its line
+    // begins. this one's begins where the generator is made, and what runs again is
+    // read off the bytecode, so the instruction that makes it is what refuses it
+    let program = "def leaf(n):
+    x = n
+    return x  # held
+def it(): got = leaf(2); yield (
+    got)
+assert list(it()) == [2]
+";
+    let fixture = Fixture::new("made_by_the_callers_line", program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), line_of(program, "# held"));
+    let frame = top(&mut debuggee);
+    let refused = debuggee
+        .restart_frame(frame, bpd_core::Again::ThroughTheCaller)
+        .expect_err("the caller cannot be moved to where its generator is made");
+    assert!(
+        matches!(
+            &refused,
+            bpd_engine::Error::Session(bpd_core::Error::Refused {
+                reason: Refusal::NotRestartable {
+                    reason: Blocked::ThroughTheCaller(
+                        Unrestartable::SomethingElseOnTheLine { opcode, .. }
+                    ),
+                    ..
+                }
+            }) if opcode == "RETURN_GENERATOR"
+        ),
+        "{refused:?}"
+    );
+    to_exit(&mut debuggee);
+}
+
+#[test]
+fn a_generator_held_at_an_exception_is_refused_a_move_in_cpythons_own_words() {
+    // cpython refuses every move from there, so what bpd would say of the line would
+    // be a reason that is not the one that stands in the way
+    let program = "def it():  # made
+    raise ValueError(1)
+    yield 1
+try: list(it())
+except ValueError: pass
+";
+    let fixture = Fixture::new("made_and_raising", program);
+    let mut debuggee = launch(&fixture);
+    debuggee
+        .set_exception_breakpoints(true, false)
+        .expect("the exception breakpoints were set");
+    let frame = held_in(&mut debuggee, "it");
+    let jumped = debuggee
+        .set_next_statement(frame, line_of(program, "# made"))
+        .expect("the request was answered");
+    assert!(
+        matches!(&jumped.outcome, Jump::Refused { error, .. }
+            if error.message.contains("can only jump from a 'line' trace event")),
+        "{jumped:?}"
+    );
+    debuggee
+        .set_exception_breakpoints(false, false)
+        .expect("the exception breakpoints were cleared");
+    to_exit(&mut debuggee);
+}
+
+#[test]
+fn a_jump_to_the_first_for_of_a_generator_expression_goes_to_the_body() {
+    // on 3.15 that line also begins before the instruction that makes the generator
+    let program = "it = (
+    (v, w)
+    for v in (1, 2, 3)  # to
+    for w in (7, 8)  # held
+)
+assert list(it) == [(2, 7), (2, 8), (3, 7), (3, 8)]
+";
+    let fixture = Fixture::new("the_first_for", program);
+    let mut debuggee = launch(&fixture);
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(
+            1,
+            fixture.path(),
+            line_of(program, "# held"),
+        )])
+        .expect("the breakpoint request was answered");
+    let frame = held_in(&mut debuggee, "<genexpr>");
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    let jumped = debuggee
+        .set_next_statement(frame, line_of(program, "# to"))
+        .expect("the request was answered");
+    assert!(matches!(&jumped.outcome, Jump::Moved { .. }), "{jumped:?}");
+    to_exit(&mut debuggee);
+}
+
+#[test]
+fn a_goto_bpd_cannot_work_out_is_refused_as_one_it_did_not() {
+    // more arguments than cpython's own walk of the stack has room for, and it has lost
+    // count. from the first of these it goes to where the generator was made. from the
+    // second it does on 3.15, and goes to the body on 3.13 and 3.14
+    let names = ["n"; 22].join(", ");
+    for (name, program) in [
+        (
+            "before_the_body",
+            format!(
+                "def big(*every): return True
+it = (n  # to
+    if big({names})  # held
+    else 0
+    for n in (1, 2))
+assert list(it) == [1, 2]
+"
+            ),
+        ),
+        (
+            "in_the_body",
+            format!(
+                "def big(*every): return True
+it = ((n, m)  # to
+    if big({names})
+    else 0
+    for n in (1, 2)  # held
+    for m in (3, 4))
+assert list(it) == [(1, 3), (1, 4), (2, 3), (2, 4)]
+"
+            ),
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("too_deep_to_say_{name}"), &program);
+        let mut debuggee = launch(&fixture);
+        debuggee
+            .set_breakpoints(vec![SourceBreakpoint::at(
+                1,
+                fixture.path(),
+                line_of(&program, "# held"),
+            )])
+            .expect("the breakpoint request was answered");
+        let frame = held_in(&mut debuggee, "<genexpr>");
+        debuggee
+            .set_breakpoints(Vec::new())
+            .expect("the breakpoint set was cleared");
+        let to = line_of(&program, "# to");
+        let refused = match debuggee.set_next_statement(frame, to) {
+            Err(refused) => refused,
+            Ok(jumped) => panic!("{name}: the frame was moved: {jumped:?}"),
+        };
+        assert!(
+            matches!(
+                &refused,
+                bpd_engine::Error::Session(bpd_core::Error::Refused {
+                    reason: Refusal::MayMakeItAgain { line, .. }
+                }) if *line == to
+            ),
+            "{name}: {refused:?}"
+        );
+        to_exit(&mut debuggee);
+    }
 }

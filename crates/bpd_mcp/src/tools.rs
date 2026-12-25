@@ -1376,6 +1376,11 @@ pub fn tools() -> Vec<Tool> {
                 of a `with` does not call `__exit__` and jumping out of a `try` \
                 does not run its `finally`. cpython does not, and bpd does not \
                 pretend to.\n\n\
+                in a generator, a coroutine or an async generator, a move that \
+                would land where the call made it is refused too: the line it \
+                begins on, which is its `def`, or its first decorator when it has \
+                one. cpython takes that move, and the frame makes a second \
+                generator out of itself.\n\n\
                 a line cpython will not move to is refused with cpython's own \
                 reason — `can't jump into the body of a for loop`, `can only jump \
                 from a 'line' trace event` — and the frame does not move."
@@ -1387,9 +1392,9 @@ pub fn tools() -> Vec<Tool> {
                     "frame": integer(FRAME),
                     "line": integer("the line of that frame's file to move to. it \
                                      has to be a line of the code object the \
-                                     frame is running, and cpython decides \
-                                     whether it can be reached from where the \
-                                     frame is"),
+                                     frame is running, and whether it can be \
+                                     reached from where the frame is is answered \
+                                     when the move is made"),
                 }),
                 &["line"],
             ),

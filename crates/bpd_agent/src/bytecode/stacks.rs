@@ -180,6 +180,81 @@ pub(crate) fn asked(
     })
 }
 
+/// how many slots of a stack cpython's move tells apart: three bits each, in 64
+pub(crate) const TOLD_APART: usize = 21;
+
+/// a stack as cpython's move compares one: three bits a slot, the deepest highest
+///
+/// the numbers are cpython's own `Kind`
+fn number(stack: &[Kind]) -> u64 {
+    assert!(
+        stack.len() <= TOLD_APART,
+        "a line's beginning is worked out only in code whose stack cpython's move can hold"
+    );
+    stack.iter().fold(0, |number, kind| {
+        (number << 3)
+            | match kind {
+                Kind::Iterator => 1,
+                Kind::Raw | Kind::Saved | Kind::Handling => 2,
+                Kind::Object | Kind::Collected => 3,
+                Kind::Null => 4,
+                Kind::Lasti => 5,
+            }
+    })
+}
+
+/// `compatible_stack` in `Objects/frameobject.c`
+fn compatible(mut from: u64, mut to: u64) -> bool {
+    while from > to {
+        from >>= 3;
+    }
+    while from != 0 {
+        let fits = match to & 7 {
+            0 => false,
+            3 => from & 7 != 4,
+            4 => true,
+            kind => from & 7 == kind,
+        };
+        if !fits {
+            return false;
+        }
+        from >>= 3;
+        to >>= 3;
+    }
+    to == 0
+}
+
+/// which of a line's beginnings cpython's move takes a frame held at `lasti` to
+///
+/// the compatible one with the greatest stack, and the first of those that tie. `None`
+/// when it takes it to none of them, and says why itself
+///
+/// # panics
+///
+/// for code that needs a stack of more than [`TOLD_APART`], where cpython's own walk loses
+/// count
+pub(crate) fn lands_at(
+    code: &Bound<'_, PyAny>,
+    lasti: u32,
+    beginnings: &[u32],
+) -> PyResult<Option<u32>> {
+    let Some(from) = at(code, lasti)? else {
+        return Ok(None);
+    };
+    let from = number(&from);
+    let mut best: Option<(u64, u32)> = None;
+    for begins in beginnings {
+        let Some(to) = at(code, *begins)? else {
+            continue;
+        };
+        let to = number(&to);
+        if compatible(from, to) && best.is_none_or(|(had, _)| to > had) {
+            best = Some((to, *begins));
+        }
+    }
+    Ok(best.map(|(_, begins)| begins))
+}
+
 /// read something off the walk of a code object, made once for as long as it
 /// lives
 fn walked<T>(code: &Bound<'_, PyAny>, reading: impl FnOnce(&Walked) -> T) -> PyResult<T> {

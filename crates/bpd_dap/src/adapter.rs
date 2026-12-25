@@ -4015,9 +4015,9 @@ impl Adapter {
     /// happens to be running
     ///
     /// offering a target is not a claim that the move will happen. whether a
-    /// line can be reached from where the frame is is cpython's answer, given
-    /// when the move is made — and the label says so rather than implying the
-    /// list has been checked
+    /// line can be reached from where the frame is is answered when the move is
+    /// made, by cpython or by bpd where cpython would take a move it should not —
+    /// and the label says so rather than implying the list has been checked
     fn goto_targets(&mut self, message: &Incoming) -> Answered {
         let file = message.arguments["source"]["path"].as_str().ok_or(
             "a `gotoTargets` request has no `source.path`, and a line means \
@@ -4045,8 +4045,8 @@ impl Adapter {
                 "id": id,
                 "label": format!(
                     "line {line} of `{}`, which stop {} is executing — whether \
-                     the frame can be moved there is cpython's answer, given \
-                     when the move is made",
+                     the frame can be moved there is answered when the move is \
+                     made",
                     frame.name(),
                     stop.stop,
                 ),

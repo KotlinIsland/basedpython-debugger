@@ -5,7 +5,7 @@
 //! guess what was meant
 
 use crate::frame::{FrameId, Scope};
-use crate::jump::Blocked;
+use crate::jump::{Blocked, Suspendable};
 
 /// a request the agent will not answer, and why
 ///
@@ -87,6 +87,45 @@ pub enum Refusal {
         executing: FrameId,
         /// what was asked for
         wanted: String,
+    },
+
+    /// the move would go to where the call made the generator, before its body
+    ///
+    /// cpython does **not** refuse this one either. the first instructions of a
+    /// generator, a coroutine, an async generator and a generator expression make the
+    /// object, and they carry the line it begins on: the `def`, or the first decorator
+    /// when it has one. a frame moved back to them makes a second object out of itself,
+    /// and what was running the first is handed that — measured on 3.13, 3.14, 3.14t and
+    /// 3.15, where the program got nothing, got the object for its result, or crashed. a
+    /// function that is none of these begins at its body, and can be moved to the line it
+    /// begins on
+    MakesItAgain {
+        /// what was asked about
+        frame: FrameId,
+        /// `co_qualname` of what it is running
+        function: String,
+        /// the line that was asked for
+        line: u32,
+        /// what the call made
+        kind: Suspendable,
+    },
+
+    /// the line begins before the body, and bpd did not work out whether the move would
+    /// go there
+    ///
+    /// which of a line's beginnings cpython takes is worked out from the frame's stack.
+    /// it tells 21 slots apart and loses count after that, and bpd does not follow it
+    /// there: for code that needs more, a move that may be the one
+    /// [`Self::MakesItAgain`] is for is refused as one that was not worked out
+    MayMakeItAgain {
+        /// what was asked about
+        frame: FrameId,
+        /// `co_qualname` of what it is running
+        function: String,
+        /// the line that was asked for
+        line: u32,
+        /// what the call made
+        kind: Suspendable,
     },
 
     /// the calls of a line were asked of a frame its thread is not executing
@@ -370,6 +409,36 @@ impl std::fmt::Display for Refusal {
                  frame return runs its `finally` and `except` blocks, which is a \
                  different operation. ask about {executing}"
             ),
+            Self::MakesItAgain {
+                frame,
+                function,
+                line,
+                kind,
+            } => write!(
+                formatter,
+                "`{function}` is {kind}, and line {line} begins where the call made \
+                 it, before its body, so {frame} cannot be moved there. cpython can \
+                 take the move to there: the frame then makes a second one out of \
+                 itself, whatever is running the first is handed that instead of a \
+                 value, and the interpreter can crash. nothing was moved. move to a \
+                 line of the body that comes after it — a body that is all on line \
+                 {line} has none, and has to be called again"
+            ),
+            Self::MayMakeItAgain {
+                frame,
+                function,
+                line,
+                kind,
+            } => write!(
+                formatter,
+                "`{function}` is {kind}, and line {line} begins where the call made \
+                 it, whether or not it begins in the body as well. the code needs \
+                 more than 21 stack slots, which is more than cpython's move tells \
+                 apart, so bpd did not work out whether {frame} would land there, \
+                 land in the body or be refused. landing there makes a second one \
+                 out of the frame, and the interpreter can crash, so nothing was \
+                 moved"
+            ),
             Self::NotTheSteppedFrame { frame, executing } => write!(
                 formatter,
                 "{frame} is not the frame that thread is executing — {executing} \
@@ -602,11 +671,41 @@ mod tests {
                 ],
             ),
             (
+                Refusal::MakesItAgain {
+                    frame,
+                    function: "counter".to_string(),
+                    line: 4,
+                    kind: Suspendable::Coroutine,
+                },
+                vec![
+                    "frame 2 of stop 1",
+                    "`counter` is a coroutine",
+                    "line 4",
+                    // why bpd refuses what cpython accepts
+                    "cpython can take the move to there",
+                    "nothing was moved",
+                ],
+            ),
+            (
+                Refusal::MayMakeItAgain {
+                    frame,
+                    function: "counter".to_string(),
+                    line: 4,
+                    kind: Suspendable::Coroutine,
+                },
+                vec![
+                    "frame 2 of stop 1",
+                    "line 4",
+                    "did not work out",
+                    "nothing was moved",
+                ],
+            ),
+            (
                 Refusal::NotRestartable {
                     frame,
                     function: "counter".to_string(),
                     reason: Blocked::ThroughTheCaller(crate::Unrestartable::Suspendable {
-                        kind: crate::jump::Suspendable::Generator,
+                        kind: Suspendable::Generator,
                     }),
                 },
                 vec![

@@ -162,6 +162,45 @@ a django template frame cannot be moved either. it is synthesised over the
 `Node.render_annotated` frame that renders it and the interpreter has no frame
 for it, so there is no instruction pointer to move
 
+## where a generator is made
+
+the first instructions of a generator are not its body. the call runs them once, they
+make the generator, and the body begins after them. the same is true of a coroutine, an
+async generator and a generator expression
+
+they carry the line the function begins on: its `def`, or its first decorator when it has
+one. a move lands on the first instruction of a line, so a move to that line lands on what
+makes the generator rather than on the body, and cpython does **not** refuse it. the frame
+makes a second generator out of itself, and whatever was running the first is handed that.
+measured on 3.13, 3.14, 3.14t and 3.15: `list` of the generator was empty, `asyncio.run`
+returned a coroutine, and some of the programs ended in a segmentation fault
+
+so a move that would land there is refused, as `Refusal::MakesItAgain`, before anything
+moves. `a_jump_to_where_the_call_made_a_generator_is_refused_and_the_generator_goes_on`
+holds each of the kinds to it. the `def` line of a decorated one has no code, so a move to
+it goes to the first line of the body, and is made
+
+a line can begin in both places, and cpython picks between its beginnings by what is on the
+frame's stack. in `def it(a): yield (a,` with the rest of the tuple on the next line, the
+first line is come back to with the tuple half built, the move goes to where the generator
+was made, and it is refused. a generator expression on 3.15 has the line of its first `for`
+in both places, the move goes to the body, and it is made —
+`a_jump_to_the_first_for_of_a_generator_expression_goes_to_the_body`. bpd works out the same
+choice from the same walk of the stack, and checks where the frame is once it has moved.
+cpython tells 21 values apart and loses count after that. bpd does not follow it there, so
+in code that needs more, a move to a line that begins before the body is refused as one it
+did not work out, `Refusal::MayMakeItAgain`, although cpython may have gone to the body or
+refused it — `a_goto_bpd_cannot_work_out_is_refused_as_one_it_did_not`
+
+a function that is none of these begins at its body, and
+[can be moved to its `def`](#a-function-on-one-line)
+
+a restart that moves the **caller** makes the same assignment. it reads every instruction
+that would run again and permits only the ones it knows, and the one that makes a
+generator is not among them, so a caller whose call is on the line of its own `def` is
+refused — `a_caller_whose_line_makes_a_generator_is_not_rewound_to_it`. from a stop that
+is not a line cpython refuses every move, and its own words are what comes back
+
 ## the two mechanisms, and which one is tried first
 
 a restart can be done two ways and they have almost nothing in common.
@@ -496,7 +535,8 @@ again, which instruments that `RESUME`, and a breakpoint on the line is hit.
 `a_breakpoint_on_a_function_of_one_line_is_hit_when_it_is_run_again` holds both kinds
 of reset to it
 
-a jump to that line goes to the same place, and a breakpoint on it
+a jump to that line, in a function that is not a
+[generator](#where-a-generator-is-made), goes to the same place, and a breakpoint on it
 [keeps the start instrumented](breakpoints.md#a-line-the-frame-starts-on). so the
 line is still ahead of the frame, and the answer does not say that its breakpoints
 will not fire —
@@ -1322,8 +1362,9 @@ line number means nothing without its file, and cpython would take the same
 number against whatever file the frame happens to be running
 
 offering a target is not a claim that the move will happen — whether a line can
-be reached from where the frame is is cpython's answer, given when the move is
-made, and the target's label says so
+be reached from where the frame is is answered when the move is made, by cpython or by
+[bpd where cpython would take a move it should not](#where-a-generator-is-made), and
+the target's label says so
 
 **`goto`** is answered and then followed by a `stopped` event with reason
 `goto`, because the thread was never resumed and the client has to re-read the
