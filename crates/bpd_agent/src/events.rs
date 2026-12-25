@@ -12,6 +12,7 @@
 //! native state, and may call a python object that was resolved before any of
 //! this started. it may not look one up
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -539,6 +540,11 @@ pub(crate) fn disarm(python: Python<'_>) -> PyResult<()> {
 /// how many threads are inside one of the agent's monitoring callbacks
 static INSIDE: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// how many of them this thread is inside, for a forked child to keep
+    static INSIDE_HERE: Cell<usize> = const { Cell::new(0) };
+}
+
 /// a thread inside one of the agent's monitoring callbacks
 ///
 /// what a detach waits out before it frees the tool id. a callback calls into
@@ -559,6 +565,7 @@ impl Inside {
     /// callback must return without doing anything
     pub(crate) fn enter() -> Option<Self> {
         INSIDE.fetch_add(1, Ordering::SeqCst);
+        INSIDE_HERE.set(INSIDE_HERE.get() + 1);
         let inside = Self(());
         if detaching() {
             return None;
@@ -570,10 +577,26 @@ impl Inside {
     pub(crate) fn count() -> usize {
         INSIDE.load(Ordering::SeqCst)
     }
+
+    /// whether the calling thread is inside one
+    #[cfg(unix)]
+    pub(crate) fn here() -> bool {
+        INSIDE_HERE.get() > 0
+    }
+
+    /// count only this thread, in a process that was just forked
+    ///
+    /// the others stayed in the parent. one held at a stop there was counted in the child
+    /// for ever, so a session of the child's could never be given back
+    #[cfg(unix)]
+    pub(crate) fn abandon() {
+        INSIDE.store(INSIDE_HERE.get(), Ordering::SeqCst);
+    }
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
+        INSIDE_HERE.set(INSIDE_HERE.get() - 1);
         INSIDE.fetch_sub(1, Ordering::SeqCst);
     }
 }

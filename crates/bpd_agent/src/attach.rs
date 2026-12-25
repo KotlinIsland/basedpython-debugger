@@ -265,10 +265,20 @@ pub(crate) fn in_session() -> bool {
 /// the end of the stream follows everything already written, so the engine
 /// reads the detach's answer and then the end. the reader sees the end too and
 /// returns, because the session is marked finished first; it is joined here,
-/// so a second attach starts with no reader of the old connection left
+/// so a second attach starts with no reader of the old connection left. the
+/// agent's two other threads end with it, for the same reason and one more: a
+/// fork stands them down only while there is a session, so one left behind
+/// would be counted by every `os.fork()` of a program bpd has given back
+///
+/// it waits for the thread that answers a running program, which can be waiting
+/// for the GIL, so **it is not called holding it**
+#[cfg(unix)]
 pub(crate) fn hang_up_detached() {
     mark_finished();
     DETACHED.store(true, Ordering::SeqCst);
+    // the answers first, because one can start the stream
+    crate::unheld::hang_up();
+    crate::stream::hang_up();
     if let Some(stream) = writer().take() {
         // the reader is woken by this whatever it returns: a connection that
         // is already closed has nothing left to say either way
@@ -278,23 +288,24 @@ pub(crate) fn hang_up_detached() {
             tell(&format!("closing the control connection failed: {error}"));
         }
     }
-    let running = reader().running.take();
-    if let Some(running) = running {
-        // a reader that panicked has nothing to hand back, and the connection
-        // it held is closed above
-        if running.join().is_err() {
-            tell("the control connection's reader ended by panicking");
-        }
-    }
+    // one hold of the lock for all of it, as a stand-down is, so a fork's
+    // `after_in_parent` handler finds the reader's state before this or after
+    // it and never part way
     let mut reader = reader();
-    reader.idle = None;
-    #[cfg(unix)]
-    {
-        reader.waker = None;
-        for descriptor in &DESCRIPTORS {
-            descriptor.store(-1, Ordering::SeqCst);
-        }
+    let ended = reader.running.take().map(OwnThread::join);
+    // the numbers before anything they name is closed: a child forked after that would
+    // close by number a descriptor the program had been given since
+    for descriptor in &DESCRIPTORS {
+        descriptor.store(-1, Ordering::SeqCst);
     }
+    // a reader that panicked has nothing to hand back, and the connection it held is
+    // closed above
+    if matches!(ended, Some(Err(_))) {
+        tell("the control connection's reader ended by panicking");
+    }
+    drop(ended);
+    reader.idle = None;
+    reader.waker = None;
 }
 
 /// open a control connection of this process's own, and start reading it
@@ -348,6 +359,13 @@ fn connect(endpoint: &str, token: &[u8; TOKEN_LEN]) -> io::Result<()> {
         #[cfg(unix)]
         wakeup,
     });
+    // a session can open while another thread is inside `os.fork()`, and that
+    // fork's `after_in_parent` handler starts the reader, as it does for one it
+    // stood down
+    #[cfg(unix)]
+    if reader.forking > 0 {
+        return Ok(());
+    }
     start_reading(&mut reader)
 }
 
@@ -402,16 +420,12 @@ fn start_reading(reader: &mut Reader) -> io::Result<()> {
 /// length-prefixed stream cannot desynchronise: no reader ever holds half a
 /// frame. a thread this session is holding at a breakpoint stays held across
 /// the fork and is resumed by the request that was waiting
+///
+/// called only through [`crate::forks`], which decides once per fork whether
+/// there is a session to stand down for, and calls the other half exactly when
+/// it called this one
 #[cfg(unix)]
 pub(crate) fn stand_down() {
-    // a forked child gave the session up and never started a reader, so there
-    // is nothing here to take off the process. going on would count a fork the
-    // matching `after_in_parent` handler will not count back, because that half
-    // returns here too
-    if detached() {
-        return;
-    }
-
     let mut reader = reader();
     reader.forking += 1;
     let Some(handle) = reader.running.take() else {
@@ -457,10 +471,6 @@ pub(crate) fn stand_down() {
 /// up and there is nothing for it to read
 #[cfg(unix)]
 pub(crate) fn resume_reading() {
-    if detached() {
-        return;
-    }
-
     let mut reader = reader();
     assert!(
         reader.forking > 0,
@@ -470,6 +480,12 @@ pub(crate) fn resume_reading() {
     if reader.forking > 0 {
         // another fork is still in flight, and the thread it is waiting to be
         // rid of is this one
+        return;
+    }
+    if reader.idle.is_none() {
+        // the session this fork began in was given back while it was under
+        // way, and there is no connection to read. one that is being opened
+        // now is read from the moment it is there — see `connect`
         return;
     }
 
@@ -604,14 +620,16 @@ pub(crate) fn hang_up_at_exit() -> io::Result<()> {
 
 /// whether this process has given up the session it inherited
 pub(crate) fn detached() -> bool {
-    DETACHED.load(Ordering::Relaxed)
+    // whoever sees the session over sees everything stored before that, which is how an
+    // attach knows a give-back has been claimed
+    DETACHED.load(Ordering::Acquire)
 }
 
 /// give up the session this process was forked holding
 ///
-/// `true` when this call was the one that gave it up, and `false` when it had
-/// already been given up — which is a child of a child, inheriting a connection
-/// its parent had already let go of
+/// `true` when this call was the one that gave it up, and `false` when there was none
+/// to give up — a child of a child, inheriting a connection its parent had already let
+/// go of, or a child of a program that was given back
 ///
 /// the descriptors are closed rather than left open, and that is not tidiness.
 /// a socket is closed when the **last** descriptor referring to it is, so a
@@ -647,10 +665,9 @@ pub(crate) fn detached() -> bool {
 /// of a number this process has recycled would close a file the program opened
 #[cfg(unix)]
 pub(crate) fn detach() -> bool {
-    if DETACHED.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-
+    let gave_up = !DETACHED.swap(true, Ordering::SeqCst);
+    // whether or not this call gave it up: a session that is ending in the parent is
+    // marked over before its connection is closed. each number is taken once
     close_by_number(&DESCRIPTORS);
 
     // and now the cells those values live in, so that this process can use the
@@ -660,13 +677,17 @@ pub(crate) fn detach() -> bool {
     // way, and its watch goes off: a child that inherited its parent's watch
     // would forward its own ui's records onto a session that asked about the
     // parent's
+    //
+    // whether or not there was a session to give up. one that ended in the parent while
+    // this fork was under way left the fork counted in them, and a lock held by the
+    // thread that was ending it: a child attached to after that was never answered
     WRITER.abandon();
     READER.abandon();
     stops::abandon();
     crate::stream::abandon();
     crate::unheld::abandon();
     crate::conditions::abandon();
-    true
+    gave_up
 }
 
 /// close descriptors a forked child inherited, by number, and forget them
@@ -799,15 +820,24 @@ pub(crate) fn send(message: &FromAgent) {
         return;
     }
     let Some(stream) = writer.as_mut() else {
-        unreachable!("nothing sends on the control connection before `attach` installed it");
+        // a program bpd attached to is without a connection between one
+        // session and the next, and this thread looked just before the last
+        // one's was taken down
+        assert!(
+            adopted(),
+            "nothing sends on the control connection before `attach` installed it"
+        );
+        return;
     };
     if let Err(error) = message::write(stream, message) {
-        drop(writer);
         #[cfg(unix)]
         if adopted() {
+            // before the writing end is let go of, so that the session claimed
+            // is the one this connection is of
             crate::running::engine_gone();
             return;
         }
+        drop(writer);
         lost(&format!("the control connection failed: {error}"));
     }
 }

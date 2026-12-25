@@ -41,6 +41,10 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 
+# a test that stops reading a connection needs one that holds little unread
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+
 [[bench]]
 name = "catchpoints"
 harness = false

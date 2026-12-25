@@ -427,6 +427,15 @@ fn verify(python: Python<'_>) -> PyResult<()> {
     )))
 }
 
+/// whether the debugger tool id is bpd's now
+#[cfg(unix)]
+fn holds_the_tool_id(python: Python<'_>) -> PyResult<bool> {
+    let holder: Option<String> = monitoring(python)?
+        .call_method1("get_tool", (DEBUGGER_TOOL_ID,))?
+        .extract()?;
+    Ok(holder.as_deref() == Some(TOOL_NAME))
+}
+
 /// claim the debugger tool id, or report who already holds it
 fn claim(python: Python<'_>) -> PyResult<()> {
     let holder: Option<String> = monitoring(python)?

@@ -85,7 +85,6 @@
 //! first two ignore `PYTHONPATH` and the third does not import `site` — and a
 //! child of one runs exactly as it would have
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bpd_core::StopReason;
@@ -128,7 +127,9 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 /// debugging is turned off is what was there, rather than a value reconstructed
 /// by taking a suffix off a string. `None` therefore means "there was none",
 /// and whether there is anything to put back at all is [`OPEN`]'s to say
-static RESTORE: Mutex<Option<String>> = Mutex::new(None);
+///
+/// read in a forked child, which may wait for no lock
+static RESTORE: Replaceable<Option<String>> = Replaceable::new();
 
 /// whether the interpreter has started running this process's program
 ///
@@ -206,12 +207,6 @@ fn channel() -> &'static Channel {
     })
 }
 
-fn restoring() -> std::sync::MutexGuard<'static, Option<String>> {
-    RESTORE.lock().expect(
-        "nothing panics holding the saved `PYTHONPATH`: every path through it is a read or a write",
-    )
-}
-
 /// put the channel into this program's environment, or take it back out
 ///
 /// the two halves are exact inverses, and that is the whole of what makes
@@ -223,7 +218,7 @@ fn restoring() -> std::sync::MutexGuard<'static, Option<String>> {
 /// nothing, so a front end that sets it at every stop does not append the
 /// directory twice
 pub(crate) fn announce(python: Python<'_>, on: bool) -> PyResult<()> {
-    if OPEN.swap(on, Ordering::SeqCst) == on {
+    if OPEN.load(Ordering::SeqCst) == on {
         return Ok(());
     }
     let channel = channel();
@@ -236,7 +231,10 @@ pub(crate) fn announce(python: Python<'_>, on: bool) -> PyResult<()> {
         let inherited: Option<String> = environ
             .call_method1("get", ("PYTHONPATH", python.None()))?
             .extract()?;
-        (*restoring()).clone_from(&inherited);
+        RESTORE.replace(inherited.clone());
+        // open from before the first change, and until after the last one is undone: a
+        // child forked in between has what there is to take out
+        OPEN.store(true, Ordering::SeqCst);
 
         // first, so that a `sitecustomize` of the program's own further along
         // the path is one bpd's hook runs rather than one that runs instead of
@@ -253,9 +251,9 @@ pub(crate) fn announce(python: Python<'_>, on: bool) -> PyResult<()> {
         return Ok(());
     }
 
-    match restoring().take() {
-        Some(inherited) => environ.set_item("PYTHONPATH", inherited)?,
-        None => {
+    match RESTORE.get() {
+        Some(Some(inherited)) => environ.set_item("PYTHONPATH", inherited)?,
+        _ => {
             environ.call_method1("pop", ("PYTHONPATH", python.None()))?;
         }
     }
@@ -268,6 +266,7 @@ pub(crate) fn announce(python: Python<'_>, on: bool) -> PyResult<()> {
     if path.contains(&channel.site)? {
         path.call_method1("remove", (&channel.site,))?;
     }
+    OPEN.store(false, Ordering::SeqCst);
     Ok(())
 }
 

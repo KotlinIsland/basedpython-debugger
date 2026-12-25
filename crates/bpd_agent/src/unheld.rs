@@ -175,6 +175,12 @@ fn queue(job: Job) {
 }
 
 fn push(state: &mut Answering, job: Job) {
+    // a program being given back is asked nothing more. looked at under the lock, so a
+    // job is either here for `hang_up` to clear or is never queued
+    #[cfg(unix)]
+    if crate::running::detaching() {
+        return;
+    }
     state.queue.push_back(job);
     state.wake.notify_one();
     if state.running.is_some() {
@@ -299,10 +305,6 @@ fn watches_one() {
 /// what it is waiting on — see the module note
 #[cfg(unix)]
 pub(crate) fn stand_down(python: Python<'_>) {
-    if attach::detached() {
-        return;
-    }
-
     let (handle, in_flight) = {
         let mut state = answering();
         state.forking += 1;
@@ -350,10 +352,6 @@ fn join(handle: OwnThread<()>) {
 /// thread because it forked
 #[cfg(unix)]
 pub(crate) fn resume_answering() {
-    if attach::detached() {
-        return;
-    }
-
     let mut state = answering();
     assert!(
         state.forking > 0,
@@ -364,6 +362,31 @@ pub(crate) fn resume_answering() {
         return;
     }
     start(&mut state);
+}
+
+/// end the answering thread with the session it answered
+///
+/// for a program bpd gives back, which goes on running. an answer that is in
+/// flight is finished first, and needs the interpreter, so **this is not called
+/// holding the GIL**. what is still queued was asked by a client that has gone
+#[cfg(unix)]
+pub(crate) fn hang_up() {
+    let running = {
+        let mut state = answering();
+        state.queue.clear();
+        state.stopping = true;
+        state.wake.notify_all();
+        state.running.take()
+    };
+    if let Some(handle) = running {
+        join(handle);
+        return;
+    }
+    // a fork that is under way can have taken the thread to join it, with an answer
+    // still in flight
+    while answering().in_flight {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// give up the queue this process was forked holding

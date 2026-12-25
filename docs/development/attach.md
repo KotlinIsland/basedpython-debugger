@@ -338,9 +338,25 @@ giving back, in this order:
     left held rather than freed under it. an expression being evaluated at a stop
     is such a callback, whichever front end asked, and nothing can end it from
     outside: measured, a `disconnect` with 4 s of one left was answered in 4 s,
-    and with 29 s left in 12 s, saying the tool id is still held
-4. every code object's events come off, the callbacks are unregistered, and the
+    and with 29 s left in 12 s, saying the tool id is still held.
+    a pause that is still being armed is waited for with them: it is armed on a thread
+    of the agent's own, and one that got the GIL after the tool id was freed ended the
+    program for it — measured on 3.14.
+    the interpreter can run the script of the next attach in the middle of one of them.
+    that attach is refused rather than kept waiting there, because the callback cannot
+    finish until it returns: measured on 3.14, waiting there ran the 10 s out, and
+    nothing could attach to the program again
+4. the settings are put back **once more**. what bpd was already answering is finished
+    during the wait, and it can have been a breakpoint being set: a held thread
+    answers what it was asked before it reads that it was let go. measured on 3.14, a
+    breakpoint set that way stopped the program in the next session, which had set none
+5. every code object's events come off, the callbacks are unregistered, and the
     tool id is freed
+6. what the session itself opened goes, and only then is the give back over: the
+    thread that answers a running program, the one that writes the trace stream, the
+    connection and the thread that reads it. left behind, either of the first two was
+    counted by the program's next `os.fork()`, which recorded a `DeprecationWarning`
+    it had not recorded before bpd arrived — measured on 3.14
 
 what stays is what cpython cannot take back: `bpd_agent` in `sys.modules`,
 because an extension cannot be unloaded, and the audit hook and fork handlers
@@ -355,6 +371,14 @@ debugged. the session is over at that point and has not yet let go: a detach
 has answered, or a client has hung up, and the tool id is not free. measured on
 3.14t and 3.15t on linux in CI, where an attach right after an MCP client hung
 up was refused as a second debugger
+what an attach waits for is the whole of the give back, down to the last of
+those, rather than the session having ended. the two are microseconds apart and
+the difference is a hang: an attach let in between them had its own connection
+taken down by the end of the last one's, and waited for ever for its first
+answer. measured on 3.14, in one run of 82 attaches that each arrived during a
+detach: one hung. an engine that is still there and not reading holds the give back up,
+because a frame half written cannot be abandoned, and an attach that has waited
+15 s for one is refused saying so
 
 one bpd at a time. an attach to a program a bpd session already holds is
 refused by the agent, as is one to a program whose tool id something else holds,
@@ -539,6 +563,15 @@ with the thread held — the test that found the tool id freed under a callback 
 and attaches to a `by run` program, where a `.by` breakpoint binds and stops on
 its line in the `.by`.
 on a run whose agent is for 3.13 each of them proves the refusal instead
+
+`crates/bpd_engine/tests/given_back.rs` speaks the protocol to the agent itself,
+for the orders bpd's own engine never makes: an attach that arrives while the
+last session's connection is still being taken down, a session that ends inside
+an `os.fork()` and one that opens inside one, a program that forks after it was
+given back, a breakpoint a held thread was still to set when it was, a pause asked for
+as it was, an attach that arrives in a condition the give back is waiting for, the child
+of a fork the session ended inside, children forked while a thread was held and once the
+give back had begun, and a child of a program with breakpoints set
 
 ## what is not built
 

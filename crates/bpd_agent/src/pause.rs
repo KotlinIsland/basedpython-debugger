@@ -36,7 +36,7 @@
 //! else for as long as some thread of the program holds the GIL in a C call,
 //! and a resume that could not be delivered is the debugger hanging
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bpd_protocol::message::FromAgent;
 use pyo3::prelude::*;
@@ -48,6 +48,48 @@ use crate::{attach, events, session, threads};
 /// read on the line event path, so it is an atomic: the common case is that
 /// nothing asked for a pause and the answer costs a load
 static PAUSING: AtomicBool = AtomicBool::new(false);
+
+/// how many pauses were asked for and have not finished being armed
+static ARMING: AtomicUsize = AtomicUsize::new(0);
+
+/// a pause between being asked for and being armed
+///
+/// a give-back waits for it before it frees the tool id, and the settings it then puts back
+/// cancel the pause. counted the way [`events::Inside`] is, for the same reason, and apart
+/// from it because this one begins on the connection's reader and ends on another thread.
+/// measured on 3.14: one that was still waiting for the GIL when the program was given back
+/// ended the program, with `tool 0 is not in use`
+struct Arming;
+
+impl Arming {
+    /// `None` when the session is over, or being given back
+    fn begin() -> Option<Self> {
+        ARMING.fetch_add(1, Ordering::SeqCst);
+        let arming = Self;
+        if session::is_over() {
+            return None;
+        }
+        Some(arming)
+    }
+}
+
+impl Drop for Arming {
+    fn drop(&mut self) {
+        ARMING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// how many pauses have not finished being armed
+#[cfg(unix)]
+pub(crate) fn arming() -> usize {
+    ARMING.load(Ordering::SeqCst)
+}
+
+/// forget the pauses of the process this one was forked from
+#[cfg(unix)]
+pub(crate) fn abandon() {
+    ARMING.store(0, Ordering::SeqCst);
+}
 
 /// whether a thread reaching a line should be held
 pub(crate) fn pausing() -> bool {
@@ -67,11 +109,17 @@ pub(crate) fn claim() -> bool {
 /// called from the connection's reader, which has no interpreter and must not
 /// wait for one
 pub(crate) fn request() {
+    let Some(arming) = Arming::begin() else {
+        return;
+    };
     // the reader thread outlives this, so a pause that cannot be spawned is a
     // request the debugger would wait on for ever
     let spawned = std::thread::Builder::new()
         .name("bpd-pause".to_string())
-        .spawn(arm);
+        .spawn(move || {
+            let _arming = arming;
+            arm();
+        });
     if let Err(error) = spawned {
         attach::fatal(&format!(
             "a pause needs a thread of the agent's own to arm it, and one could \
@@ -88,6 +136,11 @@ fn arm() {
     // nothing left to hold. saying nothing is right — the engine is about to
     // see the connection close
     let armed = Python::try_attach(|python| -> PyResult<()> {
+        // given back while this waited for the interpreter, and the give-back can have
+        // stopped waiting for it
+        if session::is_over() {
+            return Ok(());
+        }
         // said before the instrumentation goes on, so the acknowledgement
         // cannot arrive behind the stop it is describing. it is also what the
         // answer means: the threads that were running when the pause was asked

@@ -613,6 +613,21 @@ fork in flight is through. so a fork that starts while another is still going
 still finds the thread gone, instead of finding it just restarted by the other
 one's `after_in_parent`
 
+whether there is a session to stand down for is asked once per fork, in
+`before`, and `after_in_parent` does what `before` decided. a program bpd
+attached to can be given back between the two, and can be attached to between
+them. asking twice left a fork counted that was over, and the next session was
+never answered; or put back what had not been taken off, which raised into the
+program. both measured on 3.14
+
+the child of such a fork replaces what it inherited whether or not there was a session
+left to give up. one that did not was attached to and never answered, because the fork
+was still counted in it — measured on 3.14. what its parent's session had set is put back
+when a session of the child's own begins, so none of the parent's breakpoints are in it. and
+a child forked once its parent has begun to be given back gets no session of its own,
+whatever child debugging was set to, and none of the variables that have what it starts look
+for one
+
 #### if it cannot be started again
 
 then the session is over — nothing can answer a stop or deliver a resume — and

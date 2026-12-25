@@ -28,7 +28,9 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use crate::{attach, events, session, stops};
+use crate::cells::ForkCell;
+use crate::own_thread::OwnThread;
+use crate::{attach, events, own_thread, session, stops};
 
 /// whether this process's session is being given back
 ///
@@ -36,6 +38,57 @@ use crate::{attach, events, session, stops};
 /// stop when the detach began is let through rather than held by a session
 /// that is about to stop answering
 static DETACHING: AtomicBool = AtomicBool::new(false);
+
+/// whether a give-back has begun and has not finished
+///
+/// apart from [`DETACHING`], which stays set once the give-back is over: a
+/// callback the interpreter had already chosen to call can begin after it, and
+/// has to be told that the tool id is gone. and apart from
+/// [`attach::in_session`], which goes false as the connection's teardown
+/// **starts**, so that nothing more is said on it
+static GIVING_BACK: AtomicBool = AtomicBool::new(false);
+
+/// the thread carrying out the last give-back, until somebody has waited for it to go
+///
+/// cpython counts the threads of the process at `os.fork()`, so the next session waits for
+/// this one to be off it, and not only to have finished its work
+static GIVER: ForkCell<Option<OwnThread<()>>> = ForkCell::new(nobody);
+
+const fn nobody() -> Option<OwnThread<()>> {
+    None
+}
+
+fn giver() -> std::sync::MutexGuard<'static, Option<OwnThread<()>>> {
+    GIVER
+        .get()
+        .lock()
+        .expect("the thread of a give-back is only put in and taken out under its lock")
+}
+
+/// claim the give-back of this session, or `false` when it is claimed already
+///
+/// claimed by whoever decides on it and not by the thread that carries it out.
+/// that thread can be started and not run for as long as the machine is busy,
+/// and one that claimed the session it found when it did run could be claiming
+/// the next one. every caller is something the teardown waits for — the
+/// connection's reader, which it joins, and a writer holding the connection's
+/// lock, which it takes — so no claim is made after the session it is for
+fn claims_the_give_back() -> bool {
+    if DETACHING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    GIVING_BACK.store(true, Ordering::SeqCst);
+    true
+}
+
+/// forget a give-back this process was forked in the middle of
+///
+/// the thread carrying it out is the parent's, and the child has no session
+/// for an attach to wait for the end of
+pub(crate) fn abandon() {
+    GIVING_BACK.store(false, Ordering::SeqCst);
+    GIVER.abandon();
+}
 
 /// whether the session is being given back, so a stop must not hold
 pub(crate) fn detaching() -> bool {
@@ -50,20 +103,32 @@ pub(crate) fn detaching() -> bool {
 /// what was done and is raised the same way
 pub(crate) fn arrive(python: Python<'_>, path: &str) -> PyResult<()> {
     crate::verify(python)?;
-    if !python.detach(given_back_by_the_last) {
-        return Err(PyRuntimeError::new_err(format!(
-            "the program is still being given back by the session before this \
-             one, {}s after that session's debugger went. a thread is still \
-             inside one of bpd's callbacks, which is a condition or a log \
-             message that has not finished; try again once it has",
-            GIVEN_BACK_WITHIN.as_secs()
-        )));
-    }
-    if attach::in_session() {
-        return Err(PyRuntimeError::new_err(
-            "the program is already being debugged by bpd. end that session, \
-             or detach it, before attaching again",
-        ));
+    match python.detach(the_last_session) {
+        Last::Gone => {}
+        Last::StillDebugging => {
+            return Err(PyRuntimeError::new_err(
+                "the program is already being debugged by bpd. end that session, \
+                 or detach it, before attaching again",
+            ));
+        }
+        Last::WaitsForThisThread => {
+            return Err(PyRuntimeError::new_err(
+                "the program is still being given back by the session before this \
+                 one, and that waits for a condition, a log message or an \
+                 evaluation of bpd's that the program's main thread is in the \
+                 middle of. try again once it has finished",
+            ));
+        }
+        Last::StillGoing => {
+            return Err(PyRuntimeError::new_err(format!(
+                "the program is still being given back by the session before this \
+                 one, after {}s of waiting for it. either a callback or an answer \
+                 of bpd's in the program has not finished, or that session's \
+                 debugger is still there and is not reading what it was sent; try \
+                 again once it has finished or gone",
+                GIVEN_BACK_WITHIN.as_secs()
+            )));
+        }
     }
 
     // read and deleted before anything else, so the token is on disk for as
@@ -107,7 +172,10 @@ pub(crate) fn arrive(python: Python<'_>, path: &str) -> PyResult<()> {
         // session that never began is not one the engine going away gives
         // back a second time: closing it marks it finished, so its reader
         // returns rather than freeing a tool id that is free already
-        attach::hang_up_detached();
+        //
+        // with the GIL given back, because it waits for the agent's threads
+        // and one of them can be waiting for the GIL
+        python.detach(attach::hang_up_detached);
         return Err(error);
     }
     Ok(())
@@ -127,6 +195,9 @@ fn open(python: Python<'_>, handoff: &Handoff) -> PyResult<()> {
     attach::attach(&handoff.endpoint, &handoff.token)
         .map_err(|error| PyRuntimeError::new_err(format!("could not connect to bpd: {error}")))?;
     crate::arm(python)?;
+    // a child forked from a debugged program has the settings of its parent's session in
+    // the memory it inherited, and this session has made none of them
+    reset(python)?;
     crate::spawns::install(python)?;
     crate::forks::install(python)?;
     crate::code::take_census(python)?;
@@ -172,14 +243,17 @@ fn loaded_map(python: Python<'_>) -> PyResult<LoadedMap> {
 /// called from the connection's reader, which must not take the GIL — see
 /// [`crate::pause`] for why
 pub(crate) fn request_detach() {
-    let spawned = std::thread::Builder::new()
-        .name("bpd-detach".to_string())
-        .spawn(|| detach(true));
-    if let Err(error) = spawned {
-        attach::fatal(&format!(
+    if !claims_the_give_back() {
+        return;
+    }
+    match own_thread::spawn("bpd-detach", || detach(true)) {
+        // the teardown waits for whoever is here, so it is kept before the give-back can be
+        // over
+        Ok(thread) => *giver() = Some(thread),
+        Err(error) => attach::fatal(&format!(
             "a detach needs a thread of the agent's own, and one could not be \
              started: {error}"
-        ));
+        )),
     }
 }
 
@@ -189,53 +263,73 @@ pub(crate) fn request_detach() {
 /// because bpd went away. it is given back exactly as a detach gives it back,
 /// with nobody left to tell
 pub(crate) fn engine_gone() {
-    let spawned = std::thread::Builder::new()
-        .name("bpd-detach".to_string())
-        .spawn(|| detach(false));
-    if let Err(error) = spawned {
-        attach::fatal(&format!(
+    if !claims_the_give_back() {
+        return;
+    }
+    match own_thread::spawn("bpd-detach", || detach(false)) {
+        // the teardown waits for whoever is here, so it is kept before the give-back can be
+        // over
+        Ok(thread) => *giver() = Some(thread),
+        Err(error) => attach::fatal(&format!(
             "the debugger went away, and giving the program back needs a thread \
              of the agent's own, which could not be started: {error}"
-        ));
+        )),
     }
 }
 
 /// put every setting back to a fresh session's, let every held thread go, and
 /// hand `sys.monitoring` back
 ///
-/// in that order. the settings first, so that nothing new can stop: with no
+/// in that order, and the settings twice. first, so that nothing new can stop: with no
 /// breakpoint, no exception breakpoint, no catchpoint, no data breakpoint, no
 /// recording and no watch, the only
 /// thing that holds a thread is one already on its way into a stop, and
 /// [`DETACHING`] lets that one through. then the held threads, which are the
 /// engine's to have resumed first and are resumed here for the one that raced
-/// it. then, once no thread is inside a callback — see [`events::Inside`] —
-/// the tool id
+/// it. then, once no answer is under way and no thread is inside a callback — see
+/// [`events::Inside`] — the settings again, because either can have been a breakpoint
+/// being set: a held thread answers what it was asked before it reads that it was let
+/// go, and one set that way stopped the next session, which had set none. then the tool
+/// id, and last everything the session itself opened
 fn detach(answering: bool) {
-    if DETACHING.swap(true, Ordering::SeqCst) {
-        return;
-    }
     let given_back = Python::try_attach(|python| {
-        let reset = reset(python);
+        let settings = reset(python);
         stops::resume_all();
-        // with the GIL given back, because a thread let go needs it to leave
-        let left = python.detach(callbacks_left);
-        // given back whatever the reset said: a tool id left held by a session
+        // with the GIL given back, because a thread let go needs it to leave, and an
+        // answer that is under way needs it to finish
+        let left = python.detach(|| {
+            crate::unheld::hang_up();
+            callbacks_left()
+        });
+        // given back whatever a reset said: a tool id left held by a session
         // nobody is answering is worse than one whose settings were not all
         // put back, and both are said. a tool id freed under a thread still in
         // a callback is worse than either, so that one is not done at all
-        let freed = match left {
-            Ok(()) => give_back(python),
-            Err(inside) => Err(PyRuntimeError::new_err(format!(
-                "{inside} thread(s) were still inside bpd's callbacks after \
-                 {}s, and freeing `sys.monitoring`'s tool id under one would \
-                 raise into the program, so it is still held by bpd: no \
+        let (settings, freed) = match left {
+            Ok(()) => {
+                // what a data breakpoint's callback left to be told is this session's, and
+                // the job that would have told it was cleared or never queued. no thread
+                // is inside a callback now and none can enter one, so nothing can leave
+                // more
+                {
+                    let _bpds = crate::watches::bpds_own();
+                    crate::watches::deliver(python);
+                }
+                (reset(python), give_back(python))
+            }
+            Err(inside) => (
+                settings,
+                Err(PyRuntimeError::new_err(format!(
+                    "{inside} thread(s) were still inside bpd's callbacks, or waiting to \
+                 arm a pause, after {}s, and freeing `sys.monitoring`'s tool id under \
+                 one would raise into the program, so it is still held by bpd: no \
                  breakpoint, step or pause is armed, and a new attach to this \
                  program is refused until it is restarted",
-                LEAVE_WITHIN.as_secs()
-            ))),
+                    LEAVE_WITHIN.as_secs()
+                ))),
+            ),
         };
-        [reset.err(), freed.err()]
+        [settings.err(), freed.err()]
             .into_iter()
             .flatten()
             .map(|error| error.to_string())
@@ -255,6 +349,9 @@ fn detach(answering: bool) {
         ));
     }
     attach::hang_up_detached();
+    // after everything else: an attach that is waiting opens the next session
+    // the moment it sees this, in the same statics
+    GIVING_BACK.store(false, Ordering::SeqCst);
 }
 
 /// how long an attach waits for the session before it to finish being given
@@ -263,7 +360,19 @@ fn detach(answering: bool) {
 const GIVEN_BACK_WITHIN: std::time::Duration =
     LEAVE_WITHIN.saturating_add(std::time::Duration::from_secs(5));
 
-/// wait for a give-back that has begun to finish, and say whether it did
+/// what an attach finds of the session before it
+enum Last {
+    /// nothing: there was none, or it has been given back
+    Gone,
+    /// it is open, and nobody is giving it back
+    StillDebugging,
+    /// it is being given back, and that waits for this thread to leave a callback
+    WaitsForThisThread,
+    /// it was still being given back when the wait for it ran out
+    StillGoing,
+}
+
+/// what is left of the session before this one, once a give-back that has begun is over
 ///
 /// a give-back runs on a thread of the agent's own, and until it is done the
 /// session is the last one's: it has said it detached, or its debugger has
@@ -271,15 +380,48 @@ const GIVEN_BACK_WITHIN: std::time::Duration =
 /// the next session rather than a second one, and refusing it as a program
 /// still being debugged says something that is not so. measured on 3.14t and
 /// 3.15t in ci: an attach right after an mcp client hung up was refused that way
-fn given_back_by_the_last() -> bool {
+///
+/// what it waits for is the **whole** of the give-back, and not for the session
+/// to stop being one. the connection's teardown empties the statics the next
+/// session is about to fill, and an attach let in while it was still at it had
+/// its own connection shut, or its reader's wakeup closed — which that reader
+/// took for a fork's stand-down, and left. measured on 3.14, in one run of 82
+/// attaches that each arrived during a detach: one waited for ever for its first
+/// answer
+///
+/// the session is looked at **first**, and the give-back after it. one is claimed before
+/// its session ends, so a give-back that is not under way once the session is seen to be
+/// over is one that has finished. the other way round, the whole of one could begin
+/// between the two looks
+fn the_last_session() -> Last {
     let deadline = std::time::Instant::now() + GIVEN_BACK_WITHIN;
-    while detaching() && attach::in_session() {
+    loop {
+        if attach::in_session() {
+            if !detaching() {
+                return Last::StillDebugging;
+            }
+        } else if !GIVING_BACK.load(Ordering::SeqCst) {
+            break;
+        }
+        // the interpreter can run the attach script in the middle of a condition. the
+        // give-back waits for this thread to leave it, and keeps the tool id when it does
+        // not, after which nothing can attach
+        if events::Inside::here() {
+            return Last::WaitsForThisThread;
+        }
         if std::time::Instant::now() >= deadline {
-            return false;
+            return Last::StillGoing;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    true
+    // taken in a statement of its own, so the lock is not held for the wait
+    let giver = giver().take();
+    if let Some(giver) = giver
+        && giver.join().is_err()
+    {
+        attach::tell("the thread that gave the program back ended by panicking");
+    }
+    Last::Gone
 }
 
 /// how long a detach waits for the threads inside a callback to leave it
@@ -288,12 +430,14 @@ fn given_back_by_the_last() -> bool {
 /// way out, or a condition or a log message of the user's being evaluated
 const LEAVE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// wait for every thread inside one of the agent's callbacks to leave it, or
-/// say how many have not
+/// wait for every thread inside one of the agent's callbacks to leave it and for every
+/// pause to have been armed, or say how many have not
 fn callbacks_left() -> Result<(), usize> {
     let deadline = std::time::Instant::now() + LEAVE_WITHIN;
     loop {
-        let inside = events::Inside::count();
+        // a pause that is being armed reaches `sys.monitoring` too, from a thread of the
+        // agent's own that can have been waiting for the GIL all along
+        let inside = events::Inside::count() + crate::pause::arming();
         if inside == 0 {
             return Ok(());
         }

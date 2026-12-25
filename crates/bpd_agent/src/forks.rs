@@ -116,10 +116,10 @@
 //!
 //! the three handlers compose in one direction only, and it is the one cpython
 //! decides: a fork runs every `before` handler, then either the child's
-//! handlers or the parent's, never both. so the child never starts a reader —
-//! it has given the session up by then, and both halves check that before they
-//! touch anything
+//! handlers or the parent's, never both. so the child never starts a reader, and
+//! what `before` stood down is put back by the parent's half alone
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bpd_core::StopReason;
@@ -156,6 +156,19 @@ pub(crate) fn debug_children(on: bool) {
 /// whether the fork handlers are registered, which they are for the rest of
 /// the process once they are
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// how many forks this thread is inside that [`going_to_fork`] stood the
+    /// agent down for
+    ///
+    /// whether there is a session is asked **once** per fork, there. one can
+    /// end between a fork's two handlers, and another can begin, and asking
+    /// again in [`forked`] put back what was never taken off or left a fork
+    /// counted that was over. both halves run on the forking thread, so what
+    /// was decided is kept on it. a count, because a `before` handler of the
+    /// program's can fork too
+    static STOOD_DOWN: Cell<usize> = const { Cell::new(0) };
+}
 
 /// arrange for a fork to change nothing the program can see, and for a forked
 /// child to stop being a debuggee
@@ -217,6 +230,13 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
 #[pyfunction]
 fn going_to_fork(python: Python<'_>) {
     let _ours = crate::catches::ours();
+    // a session that is over is not stood down for. the threads that are ending it can
+    // still be on the process, and a forked child that gave its session up must take no
+    // lock to find that out
+    if attach::detached() {
+        return;
+    }
+    STOOD_DOWN.set(STOOD_DOWN.get() + 1);
     attach::stand_down();
     stream::stand_down();
     unheld::stand_down(python);
@@ -230,6 +250,12 @@ fn going_to_fork(python: Python<'_>) {
 #[pyfunction]
 fn forked() {
     let _ours = crate::catches::ours();
+    let Some(others) = STOOD_DOWN.get().checked_sub(1) else {
+        // the fork began with no session, or before these handlers were on the
+        // process: nothing was stood down for it
+        return;
+    };
+    STOOD_DOWN.set(others);
     attach::resume_reading();
     stream::resume_writing();
     unheld::resume_answering();
@@ -257,6 +283,12 @@ fn forked() {
 #[pyfunction]
 fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
     let _ours = crate::catches::ours();
+    // the forks this thread was inside are the parent's, and so is a give-back
+    // that was under way: their other halves run there
+    STOOD_DOWN.set(0);
+    crate::running::abandon();
+    crate::pause::abandon();
+    events::Inside::abandon();
     // before the session is asked about, because an unwind outlives one
     crate::unwinds::abandon(python)?;
     if !attach::detach() {
@@ -265,6 +297,20 @@ fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
     // the parent's places are named by the parent's session. the child's, if
     // it gets one, was given none — see `crate::watches::abandon`
     crate::watches::abandon();
+    // a session that is being given back gives its children none. the setting is put back
+    // by the thread that does it, which may not have run yet, and a session of the child's
+    // would inherit that it is being given back: it would hold nothing and answer nothing
+    if crate::running::detaching() {
+        // the tool id can have been freed already, and there is nothing to take off then
+        if crate::holds_the_tool_id(python)? {
+            events::disarm(python)?;
+        }
+        // both halves of it, as the parent's give-back does: with the environment left as
+        // it was, what this child starts would look for the session that is ending
+        crate::children::announce(python, false)?;
+        debug_children(false);
+        return Ok(());
+    }
     if !debugging_children() {
         return events::disarm(python);
     }

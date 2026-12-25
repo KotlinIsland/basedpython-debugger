@@ -497,10 +497,6 @@ fn stop(writer: &mut Writer, handle: OwnThread<Writing>) {
 /// here needs the interpreter
 #[cfg(unix)]
 pub(crate) fn stand_down() {
-    if attach::detached() {
-        return;
-    }
-
     let mut writer = writer();
     writer.forking += 1;
     let Some(handle) = writer.running.take() else {
@@ -518,10 +514,6 @@ pub(crate) fn stand_down() {
 /// `wanted` is what says so
 #[cfg(unix)]
 pub(crate) fn resume_writing() {
-    if attach::detached() {
-        return;
-    }
-
     let mut writer = writer();
     assert!(
         writer.forking > 0,
@@ -539,6 +531,39 @@ pub(crate) fn resume_writing() {
              uncounted, and the program is not being left to run undebugged"
         ));
     }
+}
+
+/// end the stream with the session that watched it
+///
+/// for a program bpd gives back, which goes on running: the writer is stopped,
+/// its handle on the connection is closed, and what is still queued is
+/// dropped, because the client it was for has gone and the next one asked for
+/// none of it. the writer finishes the frame it is inside first, which waits
+/// for an engine that is still there and not reading
+#[cfg(unix)]
+pub(crate) fn hang_up() {
+    WATCHING.store(false, Ordering::SeqCst);
+
+    {
+        let mut writer = writer();
+        writer.wanted = false;
+        if let Some(handle) = writer.running.take() {
+            stop(&mut writer, handle);
+        }
+        // the numbers first: a child forked between the two would otherwise close by
+        // number a descriptor the program had been given since
+        for descriptor in &DESCRIPTORS {
+            descriptor.store(-1, Ordering::SeqCst);
+        }
+        writer.idle = None;
+        writer.waker = None;
+    }
+
+    let mut outbound = outbound();
+    outbound.queue.clear();
+    outbound.dropped = 0;
+    outbound.delivered = outbound.pushed;
+    outbound.drained.notify_all();
 }
 
 /// give up the stream this process was forked holding

@@ -1057,3 +1057,53 @@ fn on_linux_an_interpreter_whose_executable_was_deleted_is_attached_to() {
     go(directory.path());
     assert!(target.ended().success());
 }
+
+/// a program whose main thread ends itself, and whose process then ends with
+/// its other thread
+#[cfg(unix)]
+const ENDS_WITH_ITS_LAST_THREAD: &str = r#"import _thread, ctypes, os, time
+
+def later():
+    while not os.access("go", os.F_OK):
+        time.sleep(0.005)
+    time.sleep(0.3)
+    print("done", flush=True)
+
+_thread.start_new_thread(later, ())
+print("ready", flush=True)
+while not os.access("go", os.F_OK):
+    time.sleep(0.005)
+ctypes.CDLL(None).pthread_exit(None)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_program_given_back_still_ends_with_its_last_thread() {
+    let bpd = bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = Target::start(
+        &interpreter.executable,
+        directory.path(),
+        ENDS_WITH_ITS_LAST_THREAD,
+        &[],
+        |_| {},
+    );
+    // `bpd attach` asks for the threads of a running program, so the agent has
+    // answered on a thread of its own by the time it detaches
+    let output = attach(&bpd, target.pid());
+    let (stdout, stderr) = said(&output);
+    assert!(
+        output.status.success(),
+        "the attach failed:\n{stdout}{stderr}"
+    );
+
+    go(directory.path());
+    target.until("done", Duration::from_mins(1));
+    // a thread of the agent's left behind keeps the process, and this gives up
+    // after a minute
+    let status = target.ended();
+    assert!(status.success(), "the program exited with {status}");
+}
