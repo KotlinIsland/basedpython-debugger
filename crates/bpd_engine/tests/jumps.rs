@@ -773,3 +773,54 @@ fn a_jump_out_of_an_except_that_caught_its_exception_throws_nothing_away() {
         "{said}"
     );
 }
+
+/// a statement split over source lines, whose `CALL` is on the line it begins on
+const SPLIT: &str = r"def split(n):
+    got = max(  # begins here
+        n,
+        1)
+    after = got  # after it
+    return after
+
+
+split(5)
+";
+
+#[test]
+fn a_breakpoint_on_a_split_statement_a_jump_goes_to_fires_when_the_program_comes_back_to_it() {
+    // the answer is about the instruction the frame lands on. the line is announced
+    // again within the statement, and the answer must not have denied that
+    let fixture = Fixture::new("split_statement", SPLIT);
+    let mut debuggee = launch(&fixture);
+    let begins = line_of(SPLIT, "# begins here");
+    let after = SourceBreakpoint::at(2, fixture.path(), line_of(SPLIT, "# after it"));
+    stopped_by(&mut debuggee, std::slice::from_ref(&after));
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), begins), after])
+        .expect("the breakpoint request was answered");
+
+    let frame = top(&mut debuggee);
+    let jumped = debuggee
+        .set_next_statement(frame, begins)
+        .expect("the frame was asked to move");
+    let (_, _, unannounced) = moved(&jumped);
+    assert_eq!(unannounced, &vec![1], "it is not announced as it begins");
+
+    debuggee.resume_all().expect("the thread was resumed");
+    let Running::Stopped { stop, .. } = debuggee
+        .wait(&mut bpd_test::reporting::Unreported)
+        .expect("the debuggee was waited on")
+    else {
+        panic!("expected the program to come back to the line")
+    };
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "got {:?}",
+        stop.reason
+    );
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    debuggee.resume_all().expect("the thread was resumed");
+}

@@ -340,6 +340,7 @@ nothing was added to `parity.rs` because no capability was
 | `a_stop_no_frame_can_be_moved_from_offers_no_restart_and_refuses_every_one`                | the entry stop and a step out's landing                         |
 | `the_interpreter_leaves_the_discarded_exception_handled_after_a_jump_out_of_a_with`        | the cpython behaviour the put back answers                      |
 | `a_retry_a_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`                  | `taken_off` on the stop, and the exception goes on              |
+| `a_breakpoint_on_the_line_a_retry_goes_back_to_is_passed_over_when_the_call_is_split`      | named in `unannounced`, and the retry lands                     |
 | `a_retry_on_a_thread_a_stopped_world_parks_is_carried_out_when_the_world_goes`             | parking leaves the retry armed                                  |
 | `a_retry_a_data_breakpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`             | a write in the `finally`: `taken_off` on its stop               |
 | `a_retry_a_catchpoint_holds_on_the_way_is_taken_off_and_the_stop_says_so`                  | an `open` in the `finally`: `taken_off` on the catch            |

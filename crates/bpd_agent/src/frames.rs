@@ -38,7 +38,7 @@
 //! moment that has already gone. where a running thread is, stated as the
 //! sample it is, is [`crate::threads`]
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bpd_core::{
     Again, Blocked, ContextLayer, Detail, Entry, Evaluated, Frame, FrameId, FrameKind, Holding,
@@ -1205,6 +1205,9 @@ impl<'py> Stopped<'py> {
         };
         let exit_line = taken.line;
         let discarding = handled::named(self.python, &leaving.moved(frame)?);
+        // against the lines the interpreter has, which is what the breakpoint table is
+        // keyed by
+        let passing = passed_over(code, &taken.passes, &caller_code, call.line);
 
         Ok(Restart::Arranged {
             restarting: Restarting {
@@ -1216,17 +1219,12 @@ impl<'py> Stopped<'py> {
                 caller: describe_where(&caller)?,
                 disturbed: call.disturbed,
                 bound_to_none: bound_to_none(frame, &unbound)?,
-                // **both** lines that will not fire, not only the rewind's
-                // destination. the exit of the forced-out frame really
-                // executes — its loads and its return run — and no `LINE` event
-                // is delivered for it either, because it is a jump's
-                // destination. a breakpoint there is one the program ran past
-                //
-                // against the lines the interpreter has, which is what the
-                // breakpoint table is keyed by
-                unannounced: passed_over(code, exit_line, &caller_code, call.line),
+                // the lines from the forced exit to its return, and the caller's
+                // call line — see [`passed_over`]
+                unannounced: passing.iter().map(|plan| plan.id).collect(),
                 mode: world::mode(),
             },
+            passing,
             caller,
             call_line: call.line,
             from: call.from,
@@ -1276,6 +1274,7 @@ impl<'py> Stopped<'py> {
 
         let caller_code = caller.getattr("f_code")?;
         let file: String = filename(&caller_code)?;
+        let passing = passed_over(code, &[], &caller_code, line.line);
         Ok(Restart::Retrying {
             retrying: Retrying {
                 frame: describe_where(frame)?,
@@ -1290,9 +1289,10 @@ impl<'py> Stopped<'py> {
                 // for the pass it lands in. the handler's line does not run at
                 // all, so a breakpoint there is not passed over: the handler
                 // never runs
-                unannounced: crate::breakpoints::bound_at(caller_code.as_ptr() as usize, line.line),
+                unannounced: passing.iter().map(|plan| plan.id).collect(),
                 mode: world::mode(),
             },
+            passing,
             frame: frame.clone(),
             caller,
             exception: exception.clone(),
@@ -1577,6 +1577,8 @@ pub(crate) enum Restart<'py> {
     Arranged {
         /// what to tell the client was arranged
         restarting: Restarting,
+        /// the breakpoints it names as passed over
+        passing: Vec<Arc<conditions::Plan>>,
         /// the frame the rewind will be made in
         caller: Bound<'py, PyAny>,
         /// the line of it to rewind to, in the interpreter's own numbering
@@ -1597,6 +1599,8 @@ pub(crate) enum Restart<'py> {
     Retrying {
         /// what to tell the client was arranged
         retrying: Retrying,
+        /// the breakpoints it names as passed over
+        passing: Vec<Arc<conditions::Plan>>,
         /// the frame being retried, whose leaving is the exception's arrival
         frame: Bound<'py, PyAny>,
         /// the frame the rewind will be made in
@@ -2270,27 +2274,27 @@ fn bound_to_none(frame: &Bound<'_, PyAny>, unbound: &[(Scope, String)]) -> PyRes
     Ok(bound)
 }
 
-/// the breakpoints on the two lines a restart moves to, which will not fire
+/// the breakpoints on the lines a restart passes over, which will not fire
 ///
-/// **both** lines, not only the rewind's destination. the exit of the forced-out
-/// frame really executes — its loads and its return run — and no `LINE` event is
-/// delivered for it either, because it is a jump's destination. one list rather
-/// than two: they are breakpoint ids, and what a client does with them is look
-/// them up
+/// the lines of the forced exit and the caller's line. an exit really executes — its
+/// loads and its return run — and the interpreter does not announce the instruction a
+/// jump lands on. it can announce the line again on the way, to the return or to the
+/// call, and then `restarts::rewinding` passes over what is on it. one list rather
+/// than two: what a client does with one is look it up
 fn passed_over(
     code: &Bound<'_, PyAny>,
-    exit_line: u32,
+    exit_lines: &[u32],
     caller_code: &Bound<'_, PyAny>,
     call_line: u32,
-) -> Vec<u32> {
-    let mut lines = crate::breakpoints::bound_at(code.as_ptr() as usize, exit_line);
-    lines.extend(crate::breakpoints::bound_at(
-        caller_code.as_ptr() as usize,
-        call_line,
-    ));
-    lines.sort_unstable();
-    lines.dedup();
-    lines
+) -> Vec<Arc<conditions::Plan>> {
+    let on = |code: &Bound<'_, PyAny>, line| {
+        crate::breakpoints::hit(code.as_ptr() as usize, line).unwrap_or_default()
+    };
+    let mut passing: Vec<_> = exit_lines.iter().flat_map(|line| on(code, *line)).collect();
+    passing.extend(on(caller_code, call_line));
+    passing.sort_unstable_by_key(|plan| plan.id);
+    passing.dedup_by_key(|plan| plan.id);
+    passing
 }
 
 /// bind this frame's unbound locals, so that cpython does not warn about it

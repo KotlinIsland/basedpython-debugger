@@ -401,6 +401,7 @@ fn restarting(
         }
         frames::Restart::Arranged {
             restarting,
+            passing,
             caller,
             call_line,
             from,
@@ -421,6 +422,7 @@ fn restarting(
                 function,
                 &code,
                 &calls,
+                passing,
             )?;
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {
@@ -430,6 +432,7 @@ fn restarting(
         }
         frames::Restart::Retrying {
             retrying,
+            passing,
             frame,
             caller,
             exception,
@@ -452,6 +455,7 @@ fn restarting(
                 &code,
                 leaving_now,
                 &calls,
+                passing,
             )?;
             stops::leave(ticket.stop);
             attach::send(&FromAgent::Restarting {

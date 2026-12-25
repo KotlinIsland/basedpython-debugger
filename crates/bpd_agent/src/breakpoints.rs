@@ -105,6 +105,17 @@ pub(crate) fn hit(address: usize, line: u32) -> Option<Vec<Arc<Plan>>> {
     read().armed.get(&address)?.lines.get(&line).cloned()
 }
 
+/// [`hit`], leaving out the breakpoints a restart said it goes by without
+pub(crate) fn hit_apart_from(
+    address: usize,
+    line: u32,
+    passed: &[Arc<Plan>],
+) -> Option<Vec<Arc<Plan>>> {
+    let mut plans = hit(address, line)?;
+    plans.retain(|plan| !passed.iter().any(|named| named.asks_the_same(plan)));
+    (!plans.is_empty()).then_some(plans)
+}
+
 /// the breakpoints bound to this line of this code object, by the client's id
 ///
 /// the same lookup [`hit`] makes and none of the deciding: nothing is evaluated

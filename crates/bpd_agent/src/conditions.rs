@@ -159,6 +159,9 @@ impl<'py> Place<'py> {
 pub(crate) struct Plan {
     /// the client's id for the breakpoint
     pub(crate) id: u32,
+    /// the breakpoint this was compiled from, and `None` for a catchpoint or a data
+    /// breakpoint
+    request: Option<SourceBreakpoint>,
     condition: Option<Condition>,
     hits: Option<HitCondition>,
     log: Option<Template>,
@@ -251,7 +254,7 @@ impl Plan {
     /// the event path, and never inside a monitoring callback that is running
     /// while the program is
     pub(crate) fn compile(python: Python<'_>, request: &SourceBreakpoint) -> Result<Self, Unbound> {
-        Self::of(
+        let plan = Self::of(
             python,
             Asked {
                 whose: &format!("breakpoint {}", request.id),
@@ -262,7 +265,28 @@ impl Plan {
                 suspend: request.suspend,
             },
         )
-        .map_err(Invalid::unbound)
+        .map_err(Invalid::unbound)?;
+        Ok(Self {
+            request: Some(request.clone()),
+            ..plan
+        })
+    }
+
+    /// whether two of these are the same breakpoint, sent again
+    ///
+    /// not by id: a client that sends its set again can number the same breakpoint anew, and
+    /// give its old number to another. `after` is such a number too, and the suspend policy
+    /// is changed in place
+    pub(crate) fn asks_the_same(&self, other: &Self) -> bool {
+        let (Some(mine), Some(theirs)) = (&self.request, &other.request) else {
+            return false;
+        };
+        SourceBreakpoint {
+            id: theirs.id,
+            after: theirs.after,
+            suspend: theirs.suspend,
+            ..mine.clone()
+        } == *theirs
     }
 
     /// compile the expressions of anything that fires as a breakpoint does
@@ -278,6 +302,7 @@ impl Plan {
 
         Ok(Self {
             id: asked.id,
+            request: None,
             condition,
             hits: asked.hits,
             log,
@@ -303,6 +328,7 @@ impl Plan {
             .map_err(Invalid::unbound)?;
         Ok(Self {
             id: request.id,
+            request: None,
             condition,
             hits: request.hits,
             log: None,

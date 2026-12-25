@@ -309,11 +309,15 @@ same function throughout, and requires the step to land where it said
 the same rule applies to `PY_START` while a step in is in flight, for the same
 reason: a code object the interpreter has been told never to report again is one
 a step in would never be offered, and a step in that was never offered the frame
-it entered behaves exactly like a step over. **that guard cannot be made to fail
-on a gil-enabled build**, because the window between arming a step and reaching
-the call is a handful of bytecodes and no other thread runs in it. it is written
-down here rather than left looking like coverage — see
-[testing](testing.md#what-is-not-covered-yet)
+it entered behaves exactly like a step over.
+`a_step_in_enters_a_function_another_thread_called_while_it_was_on_its_way` waits for
+the other thread in the arguments of the call that is stepped into
+
+and to the `PY_START` of any code object a step is waiting for a line of, whichever
+kind of step it is, because the line a frame starts on is reported only while its start
+is instrumented — see [breakpoints](breakpoints.md#a-line-the-frame-starts-on). only
+that code object, so a step over a long call does not pay for the start of every
+function the call runs
 
 ## a breakpoint wins over a step
 

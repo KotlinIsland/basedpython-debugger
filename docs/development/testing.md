@@ -546,14 +546,12 @@ frame the exception passes through, that an exception escaping a thread's target
 is caught by `threading` itself, and that clearing a code object's local events
 undoes its disables — the cheaper instrument a step deliberately does not use
 
-**one guard here cannot be made to fail on a gil-enabled build**, and is written
-down rather than left looking like coverage. `PY_START` is not disabled while a
-step in is in flight, because a code object the interpreter has been told never
-to report again is one the step would never be offered — and a step in that was
-never offered the frame it entered behaves exactly like a step over. the window
-is a handful of bytecodes on the stepping thread, and no other thread runs in it
-while the GIL exists. on a free-threaded build it is a real window, which is why
-the guard is there
+`PY_START` is not disabled while a step in is in flight, because a code object the
+interpreter has been told never to report again is one the step would never be
+offered — and a step in that was never offered the frame it entered behaves exactly
+like a step over. the window is a handful of bytecodes on the stepping thread, so the
+test that holds it, `a_step_in_enters_a_function_another_thread_called_while_it_was_on_its_way`,
+has the program wait for the other thread inside it
 
 the thread model does, and it is covered by `crates/bpd_engine/tests/threads.rs`.
 that file is the first place multi-threaded fixtures are the point rather than

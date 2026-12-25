@@ -1366,8 +1366,9 @@ pub fn tools() -> Vec<Tool> {
                   delivered for the line a jump moves to**. a debugger that \
                   waited to be told would report the line after it\n\
                 - `unannounced` names breakpoints on the destination line that \
-                  will **not** fire for this pass, for the same reason. they are \
-                  still set, and fire the next time the line runs\n\
+                  will **not** fire as the program goes on from there, for the \
+                  same reason. they are still set, and fire when it next comes \
+                  to the line\n\
                 - `bound_to_none` names locals that held nothing and hold `None` \
                   now. cpython binds every unbound local of the frame as part of \
                   a jump — it is a change to the program the debugger caused\n\n\

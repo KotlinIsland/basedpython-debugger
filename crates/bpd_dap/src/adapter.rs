@@ -4097,7 +4097,7 @@ impl Adapter {
     /// which of bpd's own events this client reads
     ///
     /// bpd narrates what it noticed on the console — the locals a jump bound to
-    /// `None`, the breakpoints a destination line will not fire for this pass —
+    /// `None`, the breakpoints a destination line will not fire as it begins —
     /// because for most clients that is the only channel those facts have. The
     /// same facts also go out as data on `bpd/moved`, and a client that reads
     /// them there and *also* shows the narration shows everything twice.
@@ -4292,7 +4292,7 @@ impl Adapter {
     ///
     /// the two facts that have nowhere to go in that event go to the console.
     /// neither is decoration: a breakpoint on the destination line does not fire
-    /// for this pass, and a local that held nothing holds `None` now — a client
+    /// as the program goes on, and a local that held nothing holds `None` now — a client
     /// that was not told would watch its own breakpoint be passed over
     fn moved(&mut self, stop: u64, jumped: &bpd_core::Jumped, reason: &str) -> Answered {
         let Some(thread) = self
@@ -4318,9 +4318,12 @@ impl Adapter {
                 if narrate && !unannounced.is_empty() {
                     self.say(&format!(
                         "stop {stop}: breakpoint(s) {unannounced:?} are on line \
-                         {} and will not fire for this pass — no line event is \
-                         delivered for the line a jump moves to. they are still \
-                         set, and fire the next time that line runs\n",
+                         {} and will not fire as the program goes on from there — \
+                         no line event is delivered for the instruction a jump \
+                         lands on. they are still set, and fire when the program \
+                         next comes to that line, which can be before the \
+                         statement is over when it is split over lines or is a \
+                         `with`\n",
                         jumped.at.line
                     ))?;
                 }

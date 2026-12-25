@@ -349,9 +349,11 @@ pub fn jumped(jump: &Jumped) -> serde_json::Value {
             if !unannounced.is_empty() {
                 notes.push(format!(
                     "breakpoint(s) {unannounced:?} are bound to line {} and will \
-                     **not** fire for this pass: no line event is delivered for \
-                     the line a jump moves to. they are still set, and fire the \
-                     next time that line runs",
+                     **not** fire as the program goes on from there: no line \
+                     event is delivered for the instruction a jump lands on. they \
+                     are still set, and fire when the program next comes to that \
+                     line, which can be before the statement is over when it is \
+                     split over lines or is a `with`",
                     jump.at.line
                 ));
             }

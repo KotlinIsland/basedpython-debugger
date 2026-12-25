@@ -1306,7 +1306,23 @@ pub(crate) fn exit_tails(
             continue;
         };
         match walk_to_a_return(read, offset, namespaces) {
-            Walk::Reaches => tails.push(Exit { offset, line }),
+            Walk::Reaches => {
+                let returns = read
+                    .iter()
+                    .find(|one| one.offset >= offset && RETURNING.contains(&one.opname.as_str()))
+                    .expect("the walk from this offset has just reached a return")
+                    .offset;
+                let passes = spans
+                    .iter()
+                    .filter(|span| span.end > offset && span.start <= returns)
+                    .map(|span| span.line)
+                    .collect();
+                tails.push(Exit {
+                    offset,
+                    line,
+                    passes,
+                });
+            }
             Walk::ThroughANamespace {
                 access,
                 through,
@@ -1357,6 +1373,11 @@ pub(crate) struct Exit {
     pub(crate) offset: u32,
     /// the line that offset belongs to, which is what a client is told
     pub(crate) line: u32,
+    /// every line from there to the return, `line` first
+    ///
+    /// more than one when the return is split over source lines: the value is loaded
+    /// on its own line and the `RETURN_VALUE` comes back to the line of the `return`
+    pub(crate) passes: Vec<u32>,
 }
 
 /// every offset that runs nothing before returning and sits at stack depth zero

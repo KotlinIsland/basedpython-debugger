@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Binding, Detail, Evaluated, Resolved, Running, SourceBreakpoint, StepKind, Stop, StopReason,
+    Again, Binding, Detail, Evaluated, Jump, Resolved, Restarted, Running, SourceBreakpoint,
+    StepKind, Stop, StopReason,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -1232,5 +1233,143 @@ fn a_pause_holds_the_first_thread_that_reaches_a_line() {
     );
 
     tell(&fixture, "stop");
+    to_exit(&mut driven);
+}
+
+/// another thread calls the function a step is about to go into the line of
+///
+/// what runs between a step being armed and the frame reaching its first line is one
+/// instruction, the `RESUME` it stands at. a tool with a higher id than bpd's is told
+/// of that start first, so its callback is where the other thread's calls are put,
+/// and the step has to survive them. two calls: the first is the one bpd could answer
+/// with `DISABLE`, and the second is the one the interpreter then specialises
+const CALLED_ELSEWHERE: &str = r#"import sys
+import threading
+
+MON = sys.monitoring
+TOOL = 4
+asked = threading.Event()
+answered = threading.Event()
+starts = []
+
+
+def f(n): return n + 1  # one line
+
+
+def elsewhere():
+    asked.wait()
+    f(10)
+    f(20)
+    answered.set()
+
+
+def started(code, offset):
+    if threading.current_thread() is other:
+        return MON.DISABLE
+    starts.append(offset)
+    if len(starts) == 2:
+        asked.set()
+        answered.wait()
+
+
+other = threading.Thread(target=elsewhere)
+MON.use_tool_id(TOOL, "another tool")
+MON.register_callback(TOOL, MON.events.PY_START, started)
+MON.set_local_events(TOOL, f.__code__, MON.events.PY_START)
+other.start()
+got = f(1)  # the call
+asked.set()
+other.join()
+assert (got, len(starts)) == (2, 2), (got, starts)
+"#;
+
+#[test]
+fn a_step_lands_on_the_line_a_function_starts_on_whatever_another_thread_calls() {
+    // a free-threaded build does not lose the line this way, so there this holds the
+    // answer without being able to fail for the reason it was written
+    for reset in [true, false] {
+        let fixture = Fixture::new(&format!("called_elsewhere_{reset}"), CALLED_ELSEWHERE);
+        let one_line = line_of(CALLED_ELSEWHERE, "# one line");
+        let mut driven = launch(&fixture);
+        held_at(
+            &mut driven,
+            &fixture.path(),
+            line_of(CALLED_ELSEWHERE, "# the call"),
+        );
+        let stop = stepped(&mut driven, StepKind::In);
+        landed_on(&driven, &stop, one_line);
+
+        let frame = driven
+            .the_stack(Some(1))
+            .expect("the stack was answered")
+            .frames[0]
+            .id;
+        if reset {
+            let restarted = driven
+                .debuggee
+                .restart_frame(frame, Again::InPlace)
+                .expect("the restart was answered");
+            assert!(matches!(restarted, Restarted::Reset(_)), "{restarted:?}");
+        } else {
+            let jumped = driven
+                .debuggee
+                .set_next_statement(frame, one_line)
+                .expect("the frame was asked to move");
+            assert!(matches!(jumped.outcome, Jump::Moved { .. }), "{jumped:?}");
+        }
+
+        // the frame stands at its start with the line still ahead of it
+        let stop = stepped(&mut driven, StepKind::Over);
+        landed_on(&driven, &stop, one_line);
+        assert_eq!(function(&mut driven), "f", "after a reset: {reset}");
+        to_exit(&mut driven);
+    }
+}
+
+/// another thread calls the function a step in is on its way into, before it gets there
+///
+/// the locks are native, so nothing between the step being armed and the call is a
+/// frame the step could go into instead. `f` has not been called before, so the other
+/// thread's call is the one a debugger with no use for it would have forgotten
+const CALLED_FIRST_ELSEWHERE: &str = r"import _thread
+
+asked, answered = _thread.allocate_lock(), _thread.allocate_lock()
+asked.acquire()
+answered.acquire()
+
+
+def f(n):
+    got = n + 1  # the body
+    return got
+
+
+def elsewhere():
+    asked.acquire()
+    f(10)
+    f(20)
+    answered.release()
+
+
+_thread.start_new_thread(elsewhere, ())
+got = f(asked.release() or answered.acquire())  # the call
+assert got == 2, got
+";
+
+#[test]
+fn a_step_in_enters_a_function_another_thread_called_while_it_was_on_its_way() {
+    let fixture = Fixture::new("called_first_elsewhere", CALLED_FIRST_ELSEWHERE);
+    let mut driven = launch(&fixture);
+    held_at(
+        &mut driven,
+        &fixture.path(),
+        line_of(CALLED_FIRST_ELSEWHERE, "# the call"),
+    );
+    let stop = stepped(&mut driven, StepKind::In);
+    landed_on(
+        &driven,
+        &stop,
+        line_of(CALLED_FIRST_ELSEWHERE, "# the body"),
+    );
+    assert_eq!(function(&mut driven), "f");
     to_exit(&mut driven);
 }

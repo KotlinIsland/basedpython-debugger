@@ -44,12 +44,19 @@ likely way to get this feature wrong, and
 what fails if it is ever "simplified" into waiting
 
 the same fact has a second consequence, and it is reported rather than left to be
-discovered: **a breakpoint on the line a jump moves to does not fire for the pass
-the jump lands in**. it is not offered the destination's own execution of that
-line. the breakpoint is still set and fires the next time the line runs, and the
+discovered: **a breakpoint on the line a jump moves to does not fire as the program
+goes on from there**. it is not offered the instruction the jump lands on. the
+breakpoint is still set and fires when the program next comes to the line, and the
 answer names it — `unannounced` in MCP, an `output` event in DAP.
 `a_breakpoint_on_the_line_a_jump_moves_to_is_named_as_one_that_will_not_fire`
 pins both halves
+
+a program can come back to the line before the statement is over. a call split over
+source lines does when its arguments are on other lines, since its `CALL` is on the one
+it begins on, and so does a `with` whose body is on other lines, whose `__exit__` is
+called on its own line. a split condition does not, and neither does a call with only its
+closing parenthesis on another line. where it does, the breakpoint fires then —
+`a_breakpoint_on_a_split_statement_a_jump_goes_to_fires_when_the_program_comes_back_to_it`
 
 ## what a jump does to the frame besides moving it
 
@@ -490,9 +497,9 @@ again, which instruments that `RESUME`, and a breakpoint on the line is hit.
 of reset to it
 
 a jump to that line goes to the same place, and a breakpoint on it
-[keeps the start instrumented](breakpoints.md#a-line-the-frame-starts-on). so it is
-the one destination of a jump whose line is still announced, and the answer does not
-say that its breakpoints will not fire —
+[keeps the start instrumented](breakpoints.md#a-line-the-frame-starts-on). so the
+line is still ahead of the frame, and the answer does not say that its breakpoints
+will not fire —
 `a_jump_to_the_line_a_function_starts_on_is_told_of_the_line`
 
 #### a module's first line
@@ -501,10 +508,11 @@ a function is put back at its `RESUME`, which carries the line of the `def`, and
 first line is announced when it gets there. a module's `RESUME` carries line 0,
 which is not a line of the file, so a module is put back at its first line itself
 
-the interpreter does not announce that line again, which is the same fact
+the interpreter does not announce that line as the module goes on from it, which is
+the same fact
 [a jump](#where-the-program-is-afterwards-is-derived-never-waited-for) meets and is
-answered the same way: `Reset::unannounced` names the breakpoints on it that this
-pass goes by without, and both front ends say so
+answered the same way: `Reset::unannounced` names the breakpoints on it that will not
+fire then, and both front ends say so
 
 #### the other tools of a program
 
@@ -1250,6 +1258,22 @@ nothing else can be armed on it while one is in flight, and the line the rewind 
 made on does not run at all — a breakpoint there is not passed over, it is a
 breakpoint on a line the program did not execute
 
+the line the caller is rewound **to** does run, and a breakpoint on it is passed over
+until the call is made. the interpreter does not announce the instruction a move lands
+on, but it can announce that line again on the way: when it is the line the caller
+starts on, since the caller is then sent to its `RESUME` with the line still ahead of
+it, and when the call is split over source lines, since the `CALL` comes back to the
+line it began on. the lines of the forced exit are the same case, where a `return (` is
+split and the `RETURN_VALUE` comes back to it. a stop on any of them would take the
+restart off, and the answer has already named the breakpoint in `unannounced`, so it is
+passed over and is not counted as a hit. a breakpoint on another line of a split call is
+on a line the program reaches: it fires, and the stop says what it took off.
+`a_breakpoint_on_the_line_a_rewind_goes_to_is_passed_over_however_it_is_announced`
+and `a_breakpoint_on_a_split_return_does_not_take_the_restart_off_on_the_way_out` hold
+it for a rewind, and
+`a_breakpoint_on_the_line_a_retry_goes_back_to_is_passed_over_when_the_call_is_split`
+for a [retry](restarts.md)
+
 - a **step** cannot be armed while a jump is being made: the thread is either
     held, and can be moved, or stepping, and is not held. a step asked for after
     a move is armed from where the frame is **now**, so it executes the
@@ -1259,8 +1283,8 @@ breakpoint on a line the program did not execute
     not executed. that is what was asked for
 - a **breakpoint on a line the jump goes back over** fires normally when the line
     runs again
-- a **breakpoint on the destination** is the one exception, described above: it
-    is passed over exactly once, and the answer says so
+- a **breakpoint on the destination** is the one exception, described above: the
+    instruction the frame lands on is not announced, and the answer says so
 
 ## what cpython refuses, in its own words
 

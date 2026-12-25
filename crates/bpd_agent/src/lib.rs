@@ -593,15 +593,18 @@ fn on_py_start<'py>(
 ///
 /// and cpython reports the line a frame starts on only while its start is
 /// instrumented, so the start of code whose first line is wanted is kept for as
-/// long as the line is — see [`breakpoints::local`]. asked last, after whatever
-/// this start had to arm has been armed
+/// long as the line is, whether a breakpoint wants it — see
+/// [`breakpoints::local`] — or a step or a restart on any thread does. asked last,
+/// after whatever this start had to arm has been armed
 fn may_forget_a_code_object<'py>(
     python: Python<'py>,
     code: &Bound<'py, PyAny>,
 ) -> Bound<'py, PyAny> {
+    let address = code.as_ptr() as usize;
     if armed::entering_anywhere()
+        || armed::wants_a_line_of(address)
         || session::every_line_wanted()
-        || breakpoints::local(code.as_ptr() as usize).py_start
+        || breakpoints::local(address).py_start
         || unwinds::awaiting_anywhere()
     {
         python.None().into_bound(python)
@@ -677,12 +680,14 @@ fn on_line<'py>(
     }
 
     // a restart takes this line before anything else on it decides anything —
-    // see `restart_took_the_line`
-    if before == Before::Nothing && restart_took_the_line(python)? {
-        return Ok(python.None().into_bound(python));
-    }
-
-    let plans = breakpoints::hit(code.as_ptr() as usize, line);
+    // see `restart_on_the_line`
+    let plans = match restart_on_the_line(python, before)? {
+        OnTheLine::TookIt => return Ok(python.None().into_bound(python)),
+        OnTheLine::PassesItsBreakpoints(named) => {
+            breakpoints::hit_apart_from(code.as_ptr() as usize, line, &named)
+        }
+        OnTheLine::Nothing => breakpoints::hit(code.as_ptr() as usize, line),
+    };
     if plans.is_none() && !armed::armed_anywhere() && !session::every_line_wanted() {
         // nothing wants this line now, and nothing in the process could want it
         // again before something arms it. `DISABLE` is process wide, so a line
@@ -1015,20 +1020,39 @@ fn written_here(python: Python<'_>, frame: watches::Frame) -> PyResult<()> {
     Ok(())
 }
 
-/// whether a restart took this line, so that nothing else on it decides anything
+/// what a restart being made on this thread does with the line it is at
+#[derive(Debug)]
+enum OnTheLine {
+    /// nothing: it is decided as any other line is
+    Nothing,
+    /// the line runs, and these breakpoints on it are passed over
+    PassesItsBreakpoints(Vec<std::sync::Arc<conditions::Plan>>),
+    /// it is the restart's, and nothing else on it decides anything
+    TookIt,
+}
+
+/// what a restart being made on this thread does with this line
 ///
 /// asked **before** the breakpoints, and that ordering is the point. a rewind
 /// happens at the line event and the line then does not run at all, so a
 /// breakpoint that fired there would be reporting the program at a line it never
 /// executed. an abandoned restart holds the thread where it is, which is also
 /// the end of this line. either way there is nothing left for it to decide
-fn restart_took_the_line(python: Python<'_>) -> PyResult<bool> {
+///
+/// the lines of the forced exit and the one the caller is rewound to do run, and
+/// the client was told which breakpoints on them will not fire. one bound since then is
+/// not one of those
+fn restart_on_the_line(python: Python<'_>, before: Before) -> PyResult<OnTheLine> {
+    if before != Before::Nothing {
+        return Ok(OnTheLine::Nothing);
+    }
     match restarts::rewinding(python)? {
-        restarts::Rewind::NotMine => Ok(false),
-        restarts::Rewind::Rewound => Ok(true),
+        restarts::Rewind::NotMine => Ok(OnTheLine::Nothing),
+        restarts::Rewind::PassedOver(named) => Ok(OnTheLine::PassesItsBreakpoints(named)),
+        restarts::Rewind::Rewound => Ok(OnTheLine::TookIt),
         restarts::Rewind::Abandoned(reason) => {
             session::stop(python, events::thread_ident(python)?, reason)?;
-            Ok(true)
+            Ok(OnTheLine::TookIt)
         }
     }
 }

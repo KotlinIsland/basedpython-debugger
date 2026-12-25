@@ -22,10 +22,12 @@
 //! so [`Jumped::at`] is read **off the frame** after the assignment, and a
 //! debugger that waited to be told would report the line after the one it moved
 //! to. the same fact is why [`Jump::Moved::unannounced`] exists: a breakpoint on
-//! the destination line does not fire for the pass the jump lands in, and a
+//! the destination line does not fire as the program goes on from there, and a
 //! client that was not told would watch a program run past a breakpoint it can
 //! see is set. a function written on one line is the exception: a jump to that line
-//! goes to where the frame starts, which is before the line
+//! goes to where the frame starts, which is before the line. and the program can come
+//! back to the line within the statement it moved to, when that is split over source
+//! lines or is a `with`: it is announced then, and a breakpoint on it fires
 //!
 //! ## what a jump does to the frame besides moving it
 //!
@@ -148,15 +150,16 @@ pub struct Restarting {
     /// threw away — see [`discarding_told`]
     pub discarding: Vec<PythonError>,
 
-    /// breakpoints this restart passes over, on either of the two lines it
-    /// moves to
+    /// breakpoints this restart passes over, on the lines it moves to
     ///
-    /// no `LINE` event is delivered for the line a jump moves to, and a restart
-    /// makes **two** jumps. so it is both the [`Restarting::exit_line`], whose
-    /// tail of loads and a return really does execute, and the caller's call
-    /// line the rewind lands on. a breakpoint on either was passed over by a
-    /// line the program ran, and it is still set and fires the next time that
-    /// line runs
+    /// no `LINE` event is delivered for the instruction a jump lands on, and a
+    /// restart makes **two** jumps. so it is both the lines from the
+    /// [`Restarting::exit_line`] to the return, which really do execute, and the
+    /// caller's call line the rewind lands on. either can be announced again on the
+    /// way, when it is split over source lines or is the line the caller starts on,
+    /// and it is passed over then too: a stop there would take the restart off. a
+    /// breakpoint on one is still set and fires the next time the program comes to that
+    /// line, which can be in the restarted call itself
     ///
     /// one list rather than two: they are breakpoint ids, and what a client does
     /// with them is look them up
@@ -226,8 +229,10 @@ impl Restarting {
         }
         if !self.unannounced.is_empty() {
             told.push(format!(
-                "breakpoint(s) {} are on a line this restart moves to and will \
-                 not fire for the pass it lands in. they are still set",
+                "breakpoint(s) {} are on a line this restart passes over, on the \
+                 way out of the frame or on the way back to the call, and will not \
+                 fire there. they are still set, and fire the next time the program \
+                 comes to that line, which can be in the restarted call itself",
                 self.unannounced
                     .iter()
                     .map(u32::to_string)
@@ -344,7 +349,7 @@ pub struct Retrying {
     /// breakpoints on the call line that will not fire for the pass the rewind
     /// lands in
     ///
-    /// no `LINE` event is delivered for the line a jump moves to. they are still
+    /// passed over for the reasons [`Restarting::unannounced`] gives. they are still
     /// set and fire the next time the line runs
     pub unannounced: Vec<u32>,
 
@@ -527,13 +532,14 @@ pub enum Jump {
         /// read back out of the frame after the jump, so this is what the frame
         /// really holds rather than what it was expected to
         bound_to_none: Vec<String>,
-        /// breakpoints on the destination line that will **not** fire for this
-        /// pass
+        /// breakpoints on the destination line that will **not** fire as the
+        /// program goes on from there
         ///
-        /// no `LINE` event is delivered for the line a jump moves to, so a
-        /// breakpoint bound there is not offered the destination's own
-        /// execution of it. it is still set, and it fires the next time the line
-        /// runs
+        /// no `LINE` event is delivered for the instruction a jump lands on, so a
+        /// breakpoint bound there is not offered the line as it begins. it is still
+        /// set, and it fires when the program next comes to the line — which can be
+        /// before the statement is over, when it is split over source lines or is a
+        /// `with`
         ///
         /// a function written on one line is the exception: a jump to that line
         /// goes to where the frame starts, with the line still ahead of it, so a
@@ -1391,11 +1397,12 @@ pub struct Reset {
     /// every name its first pass bound still bound
     pub names_still_bound: bool,
 
-    /// breakpoints on the line it is at that will not fire for this pass of it
+    /// breakpoints on the line it is at that will not fire as it goes on from there
     ///
     /// a function is put back at its `def`, and its first line is announced when
     /// it gets there. a module has nothing before its first line, so it is put back
-    /// at the line itself, which the interpreter does not announce a second time
+    /// at the line itself, which the interpreter does not announce until the program
+    /// comes back to it
     pub unannounced: Vec<u32>,
 
     /// exceptions in flight where the frame was, which sending it back to its
@@ -1460,8 +1467,10 @@ impl Reset {
         }
         if !self.unannounced.is_empty() {
             said.push(format!(
-                "breakpoint(s) {} are on the line it is at and will not fire for \
-                 this pass of it. they are still set",
+                "breakpoint(s) {} are on the line it is at and will not fire as it \
+                 goes on from there. they are still set, and they fire when the \
+                 program next comes to that line, which can be before the statement \
+                 is over when it is split over lines or is a `with`",
                 self.unannounced
                     .iter()
                     .map(u32::to_string)

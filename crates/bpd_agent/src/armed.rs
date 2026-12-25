@@ -86,6 +86,15 @@ pub(crate) fn local(address: usize) -> events::Local {
         .fold(events::Local::default(), |all, one| all | one)
 }
 
+/// whether an operation armed on any thread is waiting for a line of one code object
+///
+/// what stops a start callback from answering `DISABLE` for it: cpython reports the
+/// line a frame starts on only while that start is instrumented, and a frame that was
+/// put back at its start has that line still ahead of it
+pub(crate) fn wants_a_line_of(address: usize) -> bool {
+    armed_anywhere() && local(address).line
+}
+
 /// register one thread's operation, and publish what it wants
 ///
 /// the caller has already taken off whatever else this thread had armed — see

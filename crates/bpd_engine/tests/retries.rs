@@ -1490,3 +1490,216 @@ fn a_finaliser_that_rebinds_the_name_to_native_code_ends_the_retry_when_the_call
         "[('pending_target', 'int'), ('stores_first', '5')]"
     );
 }
+
+/// a call split over source lines, whose `CALL` is on the line it begins on
+///
+/// a program of its own, because the shape needs a line of the call's to go back to
+const SPLIT: &str = r#"import pathlib
+
+RAN = []
+
+
+def flaky(value):
+    RAN.append(value)
+    if len(RAN) == 1:
+        raise ValueError("first time")
+    return value
+
+
+def split():
+    try:
+        got = flaky(  # the call
+            1)
+    except ValueError:
+        got = None
+    return got
+
+
+ready = 1
+RAN.append(split())
+(pathlib.Path(__file__).parent / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_breakpoint_on_the_line_a_retry_goes_back_to_is_passed_over_when_the_call_is_split() {
+    let fixture = Fixture::new("retry_split", SPLIT);
+    let (mut debuggee, _) = raised_in(&fixture, "split");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(
+            1,
+            fixture.path(),
+            line_of(SPLIT, "# the call"),
+        )])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let restarted = debuggee
+        .restart_frame(stack.frames[0].id, Again::Either)
+        .expect("the retry was arranged");
+    assert_eq!(retrying(restarted).unannounced, [1]);
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Restarted { function, .. } if function == "flaky"),
+        "expected the retry to land, got {:?}",
+        stop.reason
+    );
+    assert_eq!(stop.taken_off, None);
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(recorded(&fixture), "[1, 1, 1]");
+}
+
+/// the same split call, with a cleanup on the way out that waits to be told to go on
+const SPLIT_AND_SLOW: &str = r#"import os
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RAN = []
+
+
+def flaky(value):
+    try:
+        if not RAN:
+            raise ValueError("first time")
+    finally:
+        RAN.append(value)
+        # nothing in this raises, because a raise is a stop here
+        while "go" not in os.listdir(HERE):
+            time.sleep(0.002)
+    return value
+
+
+def split():
+    try:
+        got = flaky(  # the call
+            1)
+    except ValueError:
+        got = None
+    return got
+
+
+ready = 1
+RAN.append(split())
+with open(os.path.join(HERE, "ran.txt"), "w") as ran:
+    ran.write(repr(RAN))
+"#;
+
+#[test]
+fn a_breakpoint_set_while_a_retry_is_on_its_way_is_not_passed_over() {
+    // the answer named the ones that will not fire, and this one was not there to be
+    // named. the client was told it is bound, so it fires, and says what it took off
+    let fixture = Fixture::new("retry_split_and_slow", SPLIT_AND_SLOW);
+    let (mut debuggee, _) = raised_in(&fixture, "split");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let restarted = debuggee
+        .restart_frame(stack.frames[0].id, Again::Either)
+        .expect("the retry was arranged");
+    assert!(retrying(restarted).unannounced.is_empty());
+
+    let call = line_of(SPLIT_AND_SLOW, "# the call");
+    let resolved = debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), call)])
+        .expect("the breakpoint request was answered while the program runs");
+    assert!(matches!(resolved[0].binding, Binding::Bound { .. }));
+    std::fs::write(
+        fixture
+            .path()
+            .parent()
+            .expect("a fixture is in a directory")
+            .join("go"),
+        "",
+    )
+    .expect("the program was told to go on");
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { breakpoints, line, .. }
+            if breakpoints == &[1] && *line == call),
+        "expected the breakpoint set on the way, got {:?}",
+        stop.reason
+    );
+    assert!(stop.taken_off.is_some(), "{stop:?}");
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(recorded(&fixture), "[1, 1, 1]");
+}
+
+#[test]
+fn a_breakpoint_passed_over_by_a_retry_is_still_passed_over_when_it_is_sent_again() {
+    // a client sends its whole set when any of it changes, and numbers it anew. the answer
+    // named this breakpoint, whatever its number is by the time the program comes to it
+    let fixture = Fixture::new("retry_sent_again", SPLIT_AND_SLOW);
+    let (mut debuggee, _) = raised_in(&fixture, "split");
+    let call = line_of(SPLIT_AND_SLOW, "# the call");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), call)])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let restarted = debuggee
+        .restart_frame(stack.frames[0].id, Again::Either)
+        .expect("the retry was arranged");
+    assert_eq!(retrying(restarted).unannounced, [1]);
+
+    debuggee
+        .set_breakpoints(vec![
+            SourceBreakpoint::at(2, fixture.path(), line_of(SPLIT_AND_SLOW, "ran.write")),
+            SourceBreakpoint::at(3, fixture.path(), call),
+        ])
+        .expect("the breakpoint request was answered while the program runs");
+    std::fs::write(fixture.directory().join("go"), "").expect("the program was told to go on");
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Restarted { .. }),
+        "expected the retry to land, got {:?}",
+        stop.reason
+    );
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(recorded(&fixture), "[1, 1, 1]");
+}
+
+#[test]
+fn a_different_breakpoint_given_the_number_of_one_passed_over_fires() {
+    let fixture = Fixture::new("retry_number_again", SPLIT_AND_SLOW);
+    let (mut debuggee, _) = raised_in(&fixture, "split");
+    let call = line_of(SPLIT_AND_SLOW, "# the call");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), call)])
+        .expect("the breakpoint request was answered");
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    let restarted = debuggee
+        .restart_frame(stack.frames[0].id, Again::Either)
+        .expect("the retry was arranged");
+    assert_eq!(retrying(restarted).unannounced, [1]);
+
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint {
+            condition: Some("len(RAN) == 1".to_string()),
+            ..SourceBreakpoint::at(1, fixture.path(), call)
+        }])
+        .expect("the breakpoint request was answered while the program runs");
+    std::fs::write(fixture.directory().join("go"), "").expect("the program was told to go on");
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { breakpoints, .. } if breakpoints == &[1]),
+        "expected the breakpoint set on the way, got {:?}",
+        stop.reason
+    );
+    assert!(stop.taken_off.is_some(), "{stop:?}");
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+}

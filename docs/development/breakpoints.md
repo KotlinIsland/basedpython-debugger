@@ -251,8 +251,16 @@ not ask for it
 
 the same holds wherever every line of the program is wanted — a stopped world, a
 pause and the [trail](trail.md) — so no `PY_START` is disabled while one of them
-is on. a step needs nothing more: it follows a frame the agent has just been
-told about, whose `RESUME` has not run again since
+is on
+
+and it holds for a step or a restart that is waiting for a line of that code, on any
+thread. a frame that was reset, or moved to the line it starts on, stands at its
+`RESUME` with the line still ahead of it, and `DISABLE` is process wide: another thread
+that calls the same function twice has the start forgotten and then specialised, and the
+step runs the whole function and lands in the caller. measured on 3.13, 3.14 and 3.15;
+3.14t did not lose the line.
+`a_step_lands_on_the_line_a_function_starts_on_whatever_another_thread_calls` puts the
+two calls exactly there
 
 which line a frame starts on is read off the line table: it is the first line
 the table gives, because whatever cpython puts before the `RESUME` is on the

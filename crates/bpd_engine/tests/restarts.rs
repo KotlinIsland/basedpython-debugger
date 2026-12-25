@@ -4092,3 +4092,277 @@ fn a_rewind_a_finaliser_changes_the_callers_line_for_is_abandoned_before_the_mov
         "the line was run again and called what the name holds now: {ran}"
     );
 }
+
+/// two callers whose call line is announced again between the rewind and the call
+///
+/// `outer` begins on the line it calls from, so it is rewound to where it starts.
+/// `split` has its argument on a line of its own, so the `CALL` comes back to the line
+const ANNOUNCED_AGAIN: &str = r#"import pathlib
+
+RAN = []
+
+
+def add(n):
+    n = n + 1
+    return n  # here
+
+
+def outer(): v = add(1); w = (  # starts on it
+    v + 1); return v, w
+
+
+def split():
+    v = add(  # split over lines
+        1)
+    w = v + 1
+    return v, w
+
+
+RAN.append(outer())
+RAN.append(split())
+(pathlib.Path(__file__).parent / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_breakpoint_on_the_line_a_rewind_goes_to_is_passed_over_however_it_is_announced() {
+    // the answer names it as one that will not fire. one that did fire would take the
+    // restart off as well, so both halves are asserted: the restart lands, and the
+    // stop it lands in took nothing off
+    for (caller, marker) in [("outer", "# starts on it"), ("split", "# split over lines")] {
+        let fixture = Fixture::new(&format!("announced_again_{caller}"), ANNOUNCED_AGAIN);
+        let mut debuggee = launch(&fixture);
+        loop {
+            held_at(
+                &mut debuggee,
+                &fixture.path(),
+                line_of(ANNOUNCED_AGAIN, "# here"),
+            );
+            let stack = debuggee.the_stack(None).expect("the stack was answered");
+            if stack.frames[1].name() == caller {
+                break;
+            }
+        }
+        debuggee
+            .set_breakpoints(vec![SourceBreakpoint::at(
+                1,
+                fixture.path(),
+                line_of(ANNOUNCED_AGAIN, marker),
+            )])
+            .expect("the breakpoint request was answered");
+
+        let frame = top(&mut debuggee);
+        let restarted = debuggee
+            .restart_frame(frame, Again::ThroughTheCaller)
+            .expect("the restart was arranged");
+        assert_eq!(arranged(&restarted).unannounced, [1], "{caller}");
+
+        let stop = landed(&mut debuggee);
+        let StopReason::Restarted { function, line, .. } = &stop.reason else {
+            panic!(
+                "expected the restart to land in `add` called by `{caller}`, got {:?}",
+                stop.reason
+            )
+        };
+        assert_eq!(function, "add");
+        assert_eq!(*line, line_of(ANNOUNCED_AGAIN, "    n = n + 1"));
+        assert_eq!(stop.taken_off, None, "{caller}");
+
+        debuggee
+            .set_breakpoints(Vec::new())
+            .expect("the breakpoint set was cleared");
+        to_exit(&mut debuggee);
+        assert_eq!(recorded(&fixture), "[(2, 3), (2, 3)]", "{caller}");
+    }
+}
+
+/// a return split over source lines: the value is loaded on one line, and the
+/// `RETURN_VALUE` is on the line of the `return`
+const SPLIT_RETURN: &str = r#"import pathlib
+
+
+def add(n):
+    n = n + 1
+    return (  # goes back to it
+        n)
+
+
+def outer():
+    v = add(1)
+    w = [v]
+    return v, w
+
+
+got = outer()
+(pathlib.Path(__file__).parent / "ran.txt").write_text(repr(got))
+"#;
+
+#[test]
+fn a_breakpoint_on_a_split_return_does_not_take_the_restart_off_on_the_way_out() {
+    let fixture = Fixture::new("split_return", SPLIT_RETURN);
+    let mut debuggee = launch(&fixture);
+    let returns = line_of(SPLIT_RETURN, "# goes back to it");
+    held_at(&mut debuggee, &fixture.path(), returns);
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), returns)])
+        .expect("the breakpoint request was answered");
+
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart was arranged");
+    assert_eq!(arranged(&restarted).unannounced, [1]);
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Restarted { function, .. } if function == "add"),
+        "expected the restart to land, got {:?}",
+        stop.reason
+    );
+    assert_eq!(stop.taken_off, None);
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(recorded(&fixture), "(2, [2])");
+}
+
+/// a function that is its own class's finaliser, and holds the last reference to
+/// another of them
+const FINALISES_ITSELF: &str = r#"import pathlib
+
+RAN = []
+
+
+class Node:
+    def __init__(self, name, after=None):
+        self.name = name
+        self.after = after
+
+
+def close(node, depth=0):
+    RAN.append(node.name)  # in both
+    after = node.after
+    node.after = None
+    RAN.append(depth)  # here
+    return None
+
+
+Node.__del__ = close
+FIRST = Node("first", Node("second"))
+
+
+def outer():
+    v = close(FIRST, 1)
+    w = [v]
+    return w
+
+
+outer()
+(pathlib.Path(__file__).parent / "ran.txt").write_text(repr(RAN))
+"#;
+
+#[test]
+fn a_breakpoint_in_a_finaliser_the_forced_out_frame_sets_off_fires() {
+    // the frame's locals go after it has returned, with the caller still at the call,
+    // so what they set off begins exactly where the forced out frame did. here it is
+    // the same function as well, and its lines are not that frame's
+    let fixture = Fixture::new("finalises_itself", FINALISES_ITSELF);
+    let mut debuggee = launch(&fixture);
+    held_at(
+        &mut debuggee,
+        &fixture.path(),
+        line_of(FINALISES_ITSELF, "# here"),
+    );
+    let first = line_of(FINALISES_ITSELF, "# in both");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), first)])
+        .expect("the breakpoint request was answered");
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart was arranged");
+    assert!(arranged(&restarted).unannounced.is_empty());
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { breakpoints, line, .. }
+            if breakpoints == &[1] && *line == first),
+        "expected the breakpoint in the finaliser, got {:?}",
+        stop.reason
+    );
+    assert!(stop.taken_off.is_some(), "{stop:?}");
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(recorded(&fixture), "['first', 'second', 0]");
+}
+
+/// a body that is all on one line, so the line it is forced out by is the one the
+/// restarted call lands on
+const ONE_LINE_BODY: &str = r#"import pathlib
+
+RAN = []
+
+
+def add(n):
+    n = n + 1; RAN.append(n); return n  # here
+
+
+def outer():
+    v = add(1)
+    w = v + 1
+    return v, w
+
+
+got = outer()
+(pathlib.Path(__file__).parent / "ran.txt").write_text(repr((got, RAN)))
+"#;
+
+#[test]
+fn a_breakpoint_passed_over_on_the_way_out_fires_in_the_restarted_call() {
+    // so what the answer says of it is that it does not fire on the way, and not that
+    // the restarted call goes by without it
+    let fixture = Fixture::new("one_line_body", ONE_LINE_BODY);
+    let mut debuggee = launch(&fixture);
+    let here = line_of(ONE_LINE_BODY, "# here");
+    held_at(&mut debuggee, &fixture.path(), here);
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), here)])
+        .expect("the breakpoint request was answered");
+    let frame = top(&mut debuggee);
+    let restarted = debuggee
+        .restart_frame(frame, Again::ThroughTheCaller)
+        .expect("the restart was arranged");
+    let restarting = arranged(&restarted);
+    assert_eq!(restarting.unannounced, [1]);
+    let told = restarting.told().join("\n");
+    assert!(
+        told.contains("can be in the restarted call itself"),
+        "{told}"
+    );
+
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { breakpoints, line, .. }
+            if breakpoints == &[1] && *line == here),
+        "expected the breakpoint in the restarted call, got {:?}",
+        stop.reason
+    );
+    assert_eq!(
+        debuggee
+            .the_stack(None)
+            .expect("the stack was answered")
+            .frames[0]
+            .name(),
+        "add"
+    );
+
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+    assert_eq!(recorded(&fixture), "((2, 3), [2])");
+}
