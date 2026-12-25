@@ -2266,7 +2266,7 @@ fn end(server: &Arc<Mutex<Child>>) {
 impl Drop for Client {
     fn drop(&mut self) {
         // a test that failed part way through leaves a server holding a
-        // debuggee, and a debuggee with a held thread never exits. left alone it
+        // debuggee, and neither of them exits while it does. left alone it
         // keeps the harness's own stdio open, and the suite looks hung rather
         // than failed
         self.finished.store(true, Ordering::Relaxed);

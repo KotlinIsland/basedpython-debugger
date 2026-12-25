@@ -910,7 +910,7 @@ fn end(adapter: &Arc<Mutex<Child>>) {
 impl Drop for Client {
     fn drop(&mut self) {
         // a row that failed part way through leaves an adapter holding a
-        // debuggee, and a debuggee with a held thread never exits
+        // debuggee, and neither of them exits while it does
         self.finished.store(true, Ordering::Relaxed);
         end(&self.adapter);
     }

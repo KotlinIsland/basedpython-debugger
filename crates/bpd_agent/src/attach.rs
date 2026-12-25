@@ -89,12 +89,13 @@ const fn no_writer() -> Option<Socket> {
     None
 }
 
-/// whether the program has finished
+/// whether this side has ended the session, so that the other end closing is no loss
 ///
-/// the reader thread treats a closed connection as the debugger vanishing,
-/// which is right while the program is running and wrong once it has ended —
-/// the engine closes its end when the session is over, and exiting 70 for that
-/// would report a failure where there was none
+/// the reader thread treats a closed connection as the debugger vanishing, which is
+/// right for as long as the program has a thread. the engine hangs up in turn when it
+/// has read the end of this side, and exiting 70 for that would report a failure where
+/// there was none. so it is set where this side ends the session and nowhere before:
+/// a main thread that has run off the end of the program is not that
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// whether this side has hung up, so that nothing more is written
@@ -252,13 +253,21 @@ pub(crate) fn adopted() -> bool {
 }
 
 /// say something on the program's own stderr, when nobody else is listening
-#[expect(
-    clippy::print_stderr,
-    reason = "the session is over or the engine is gone, and the program's \
-              stderr is the only place left that anybody reads"
-)]
+///
+/// it is prefixed `bpd:` because it is the debugger talking and not the program
+///
+/// not `eprintln!`, which **panics** when it cannot write. under `bpd dap` and `bpd mcp`
+/// the program's stderr is a pipe bpd reads, so a bpd that is gone took the reader with
+/// it, and a terminal that is gone refuses a write as well. the panic ended the thread
+/// that was about to do something about it: measured, a program held at a stop when its
+/// `bpd dap` was killed was held for ever
 pub(crate) fn tell(reason: &str) {
-    eprintln!("bpd: {reason}");
+    use std::io::Write as _;
+
+    let said = io::stderr().write_all(format!("bpd: {reason}\n").as_bytes());
+    // this was the last place there was to say anything, so there is nowhere to say
+    // that it failed, and what the caller does next matters more
+    drop(said);
 }
 
 /// whether this process has a session open now
@@ -524,8 +533,8 @@ pub(crate) fn attached() -> bool {
     engine().is_some()
 }
 
-/// the program has ended, so a connection that closes now is not a loss
-pub(crate) fn mark_finished() {
+/// this side is ending the session, so a connection that closes now is not a loss
+fn mark_finished() {
     FINISHED.store(true, Ordering::Relaxed);
 }
 
@@ -555,8 +564,7 @@ pub(crate) fn mark_finished() {
 /// reset
 #[cfg(windows)]
 pub(crate) fn hang_up() {
-    // whatever the reader sees now is the end of a session whose program is
-    // over, including a program that never reached `finishing`
+    // whatever the reader sees now is the end of a session whose program is over
     mark_finished();
 
     {
@@ -1043,14 +1051,85 @@ pub(crate) fn lost(reason: &str) -> ! {
 /// the same exit as [`lost`], and for the same reason: there is nothing on the
 /// other end that would receive an error, and an exception raised here would
 /// unwind into whatever user frame happened to be running
+///
+/// saying why must not keep the process from ending, because a thread that is held then
+/// is held for ever by a debugger that is gone. a write to a pipe that is full or a
+/// terminal that is paused does not return, so it is given [`SAID_WITHIN`] on a thread of
+/// its own
+pub(crate) fn fatal(reason: &str) -> ! {
+    let (saying, said) = std::sync::mpsc::channel::<()>();
+    let words = reason.to_owned();
+    let spoken = std::thread::Builder::new()
+        .name("bpd-last-words".to_string())
+        .spawn(move || {
+            tell(&words);
+            drop(saying);
+        });
+    match spoken {
+        // said, or not said in time, and it ends either way
+        Ok(_) => assert!(
+            said.recv_timeout(SAID_WITHIN).is_err(),
+            "nothing is sent: the other end is dropped when the words are out"
+        ),
+        // no thread to be had, which can be the very thing there is to say
+        Err(_) => {
+            if stderr_takes_a_write() {
+                tell(reason);
+            }
+        }
+    }
+    end();
+}
+
+/// how long the agent's last words have to be written before the program is ended
+const SAID_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// whether a write of a line to stderr would return
+#[cfg(unix)]
+fn stderr_takes_a_write() -> bool {
+    use rustix::event::{PollFd, Timespec, poll};
+
+    let stderr = io::stderr();
+    let mut polled = [PollFd::new(&stderr, PollFlags::OUT)];
+    // a stderr that cannot be asked about is one not to wait on
+    matches!(poll(&mut polled, Some(&Timespec::default())), Ok(1))
+}
+
+/// whether a write of a line to stderr would return
+///
+/// windows does not say it of a handle that can be anything, and what a write waits for
+/// there is a console with text selected in it, which goes on when the selection does
+#[cfg(not(unix))]
+fn stderr_takes_a_write() -> bool {
+    true
+}
+
+/// end this process, whatever its other threads are doing
+///
+/// `_exit` and not `exit`, which runs the program's exit handlers beside threads that are
+/// still running or held, and flushes the c library's streams, waiting for any that is
+/// locked. measured on linux: with a thread in `input()` on a terminal, which holds
+/// `stdin`'s lock while it waits, `exit` never returned. what the program had buffered in
+/// one of those streams is lost, as what it had buffered in python is either way
+#[cfg(unix)]
+fn end() -> ! {
+    // SAFETY: it takes a number, touches nothing of the process's and does not return
+    #[expect(unsafe_code, reason = "`_exit` is only reached through C")]
+    unsafe {
+        libc::_exit(ENGINE_LOST)
+    }
+}
+
+/// end this process, whatever its other threads are doing
+///
+/// `ExitProcess`, which ends every other thread before it runs anything
+#[cfg(not(unix))]
 #[expect(
-    clippy::print_stderr,
     clippy::exit,
     reason = "the debuggee has no other channel left, and continuing is not an \
-              option — see above"
+              option — see `fatal`"
 )]
-pub(crate) fn fatal(reason: &str) -> ! {
-    eprintln!("bpd: {reason}");
+fn end() -> ! {
     std::process::exit(ENGINE_LOST);
 }
 

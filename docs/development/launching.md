@@ -538,6 +538,35 @@ the console, so bpd leaves them to the program and carries on until it has ended
 `crates/bpd/tests/signals.rs` runs these against a real interpreter, on a real
 pseudo-terminal where a terminal is what sends them
 
+### a bpd that is killed
+
+a bpd that is killed passes nothing on. what is left to end the program is the
+agent inside it, which sees the control connection close, says so on the
+program's stderr and exits with 70. a debugged child does the same for itself. a program bpd **attached** to is
+[given back](attach.md#giving-it-back) instead, because it was not bpd's to end
+
+that exit is the one thing that must not fail. nobody is left to let a held
+thread go, so it would be held for ever, and four things have stopped it:
+
+- **the main thread having ended.** the interpreter then waits for the program's
+    other threads, and one of them can be held or can fork a child that is. the
+    agent took the session for over at that point and a closed connection for the
+    ordinary end of it
+- **saying so.** under `bpd dap` and `bpd mcp` the program's stderr is a pipe that
+    bpd reads, so a killed bpd took the reader with it. the message was written with `eprintln!`, which panics
+    when it cannot write, and the panic ended the agent's reader before it got to
+    the exit
+- **waiting to say so.** a program can have a stderr that nobody reads and that is
+    full, or a terminal that is paused. the message gets one second, and when no
+    thread can be started to wait on, it is written only if stderr has room for it
+- **`exit`.** it flushes the c library's streams, and glibc's waits for one that is
+    locked. measured on linux, a thread in `input()` on a terminal holds `stdin`'s lock for as
+    long as it waits, and `exit` never returned. the agent calls `_exit`, so what the
+    program had buffered in one of those streams is not written
+
+the tests are `a_program_held_when_bpd_is_killed_ends_though_…` in
+`crates/bpd/tests/dap.rs`
+
 ## failures belong to the program
 
 a program that cannot be compiled, or a script that cannot be opened, never

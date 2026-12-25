@@ -6651,7 +6651,7 @@ fn end(adapter: &Arc<Mutex<Child>>) {
 impl Drop for Client {
     fn drop(&mut self) {
         // a test that failed part way through leaves an adapter holding a
-        // debuggee, and a debuggee with a held thread never exits. left alone it
+        // debuggee, and neither of them exits while it does. left alone it
         // keeps the harness's own stdio open, and the suite looks hung rather
         // than failed
         self.finished.store(true, Ordering::Relaxed);
@@ -7659,4 +7659,136 @@ fn a_refused_launch_ends_the_session_instead_of_leaving_it_open(transport: Trans
         "a session that never began has nothing left to wait for, and this one \
          was still running"
     );
+}
+
+/// a program that is held, and whose end is this connection's
+///
+/// one bpd leaves held would never end by itself, so it ends itself long after
+/// the test has given up on it
+const HELD_WHEN_BPD_DIES: &str = r#"import os, socket, sys, threading, time
+
+def give_up():
+    time.sleep(180)
+    os._exit(9)
+
+threading.Thread(target=give_up, daemon=True).start()
+alive = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+if sys.argv[2].startswith("a stderr nobody reads"):
+    reads, writes = os.pipe()
+    os.set_blocking(writes, False)
+    try:
+        while True:
+            os.write(writes, b"x" * 512)
+    except BlockingIOError:
+        pass
+    os.set_blocking(writes, True)
+    os.dup2(writes, 2)
+if sys.argv[2] == "a lock of the c library's":
+    import ctypes
+    c = ctypes.CDLL(None)
+    c.fopen.restype = ctypes.c_void_p
+    c.flockfile.argtypes = [ctypes.c_void_p]
+    c.flockfile(c.fopen(os.fsencode(os.devnull), b"w"))
+if sys.argv[2] == "a stderr nobody reads and no thread to be had":
+    import resource
+    resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+
+def hold():
+    # `threading` says the main thread has ended once it waits for this one
+    while sys.argv[2] == "its main thread ended" and threading.main_thread().is_alive():
+        time.sleep(0.005)
+    held = True  # held
+
+if sys.argv[2] == "its main thread ended":
+    threading.Thread(target=hold).start()
+else:
+    hold()
+"#;
+
+/// a bpd that is killed has no chance to say anything, so it is the program's
+/// own agent that ends it. what it was launched with goes with bpd: the other
+/// end of its stderr is bpd's
+fn a_program_held_when_bpd_is_killed_ends(with: &str) {
+    let fixture = Fixture::new("held_when_bpd_dies", HELD_WHEN_BPD_DIES);
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("a loopback port can be listened on");
+    let port = listener
+        .local_addr()
+        .expect("a listener has an address")
+        .port();
+
+    let mut client = Client::start(Transport::Stdio);
+    client.request("initialize", &serde_json::json!({}));
+    client.request(
+        "launch",
+        &serde_json::json!({
+            "program": fixture.path(),
+            "python": interpreter(),
+            "args": [port.to_string(), with],
+        }),
+    );
+    client.event("initialized");
+    client.request(
+        "setBreakpoints",
+        &serde_json::json!({
+            "source": { "path": fixture.path() },
+            "breakpoints": [{ "line": line_of(HELD_WHEN_BPD_DIES, "# held") }],
+        }),
+    );
+    client.request("configurationDone", &serde_json::json!({}));
+    client.event("stopped");
+    let (mut alive, _) = listener
+        .accept()
+        .expect("the program connected before it was held");
+
+    client.finished.store(true, Ordering::Relaxed);
+    end(&client.adapter);
+
+    alive
+        .set_read_timeout(Some(PATIENCE))
+        .expect("a connected socket takes a read timeout");
+    match alive.read(&mut [0]) {
+        Ok(0) => {}
+        // a process that is ended rather than closing its sockets resets them on
+        // windows
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!(
+            "with {with}, the program is still there {PATIENCE:?} after bpd was killed: {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn a_program_held_when_bpd_is_killed_ends_though_it_cannot_say_why() {
+    a_program_held_when_bpd_is_killed_ends("the stderr bpd gave it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_held_when_bpd_is_killed_ends_though_nobody_reads_its_stderr() {
+    a_program_held_when_bpd_is_killed_ends("a stderr nobody reads");
+}
+
+/// a thread the agent cannot start is one it cannot leave a write on
+///
+/// linux only, because the limit is on processes on macos, and it says nothing to root
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_held_when_bpd_is_killed_ends_though_it_can_start_no_thread_to_say_why() {
+    a_program_held_when_bpd_is_killed_ends("a stderr nobody reads and no thread to be had");
+}
+
+/// `exit` flushes the streams of the c library, and glibc's waits for one that is locked
+///
+/// linux only, because macos's does not wait and this would pass there with `exit`
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_held_when_bpd_is_killed_ends_though_it_has_a_stream_of_cs_locked() {
+    a_program_held_when_bpd_is_killed_ends("a lock of the c library's");
+}
+
+/// the interpreter waits for the program's other threads, and one of them is held
+#[test]
+fn a_program_held_when_bpd_is_killed_ends_though_its_main_thread_has_ended() {
+    a_program_held_when_bpd_is_killed_ends("its main thread ended");
 }

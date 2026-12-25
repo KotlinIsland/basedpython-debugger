@@ -325,7 +325,7 @@ fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
         // is what could not be opened. it is not silence and it is not a
         // process left half instrumented either — what follows puts the child
         // back to exactly what it would have been with child debugging off
-        say(&format!(
+        attach::tell(&format!(
             "this program forked, and the child could not open a debug session \
              of its own on {}: {error}. the child is not being debugged and is \
              running as it would have without bpd",
@@ -384,19 +384,4 @@ pub(crate) fn parent_process() -> u32 {
     // fail. it is not in `std`, and rustix's process module is already a
     // dependency of this crate for `poll`
     rustix::process::getppid().map_or(0, |parent| parent.as_raw_nonzero().get().unsigned_abs())
-}
-
-/// say something on the child's own stderr
-///
-/// the child of a debuggee shares the program's stderr, so this reaches whoever
-/// is watching the program. it is prefixed `bpd:` for the reason everything else
-/// the debugger says is: it is the debugger talking and not the program
-#[expect(
-    clippy::print_stderr,
-    reason = "a forked child that could not reach the engine has no other \
-              channel — the connection it inherited is closed and the one it \
-              would have used is what failed"
-)]
-fn say(reason: &str) {
-    eprintln!("bpd: {reason}");
 }

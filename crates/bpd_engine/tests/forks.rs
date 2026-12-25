@@ -1973,3 +1973,112 @@ fn a_debugged_child_does_not_answer_the_expression_its_parent_was_asked() {
         "{ended:?}"
     );
 }
+
+/// a fork whose child has no descriptor left to open a session with, and a
+/// stderr whose reader has gone
+const A_CHILD_THAT_CANNOT_SAY_SO: &str = r#"import os, resource, signal, sys
+signal.alarm(120)
+said = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "child"), "w")
+reads, writes = os.pipe()
+os.close(reads)
+stderr = os.dup(2)
+os.dup2(writes, 2)
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (3, hard))
+pid = os.fork()
+if pid == 0:
+    print(sys.monitoring.get_tool(sys.monitoring.DEBUGGER_ID), file=said, flush=True)
+    os._exit(0)
+resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+os.dup2(stderr, 2)
+os.waitpid(pid, 0)
+"#;
+
+#[test]
+fn a_child_that_can_neither_be_debugged_nor_say_so_is_not_left_instrumented() {
+    assert!(A_CHILD_THAT_CANNOT_SAY_SO.contains(WATCHDOG));
+    let fixture = Fixture::new("cannot_say_so", A_CHILD_THAT_CANNOT_SAY_SO);
+    let mut debuggee = launch(&fixture);
+    let parent = the_only_session(&debuggee);
+    debuggee
+        .debug_children(true)
+        .expect("forked children are debugged");
+    let mut seen = Children::default();
+    let ended = run_in(&mut debuggee, parent, &mut seen);
+    assert!(
+        matches!(&ended, Running::Exited { status, .. } if status.success()),
+        "{ended:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.directory().join("child")).expect("the child ran"),
+        "None\n",
+        "the tool the child was left with"
+    );
+}
+
+/// a child forked by a thread that outlived the main one, whose end is this connection's
+const FORKS_ONCE_ITS_MAIN_THREAD_HAS_ENDED: &str = r#"import os, signal, socket, sys, threading, time
+signal.alarm(120)
+
+def forks():
+    # `threading` says the main thread has ended once it waits for this one
+    while threading.main_thread().is_alive():
+        time.sleep(0.005)
+    if os.fork() == 0:
+        signal.alarm(120)
+        alive = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+        time.sleep(300)
+    os.wait()
+
+threading.Thread(target=forks).start()
+"#;
+
+#[test]
+fn a_child_forked_once_the_main_thread_has_ended_ends_with_its_debugger() {
+    assert!(FORKS_ONCE_ITS_MAIN_THREAD_HAS_ENDED.contains(WATCHDOG));
+    let fixture = Fixture::new("forks_at_the_end", FORKS_ONCE_ITS_MAIN_THREAD_HAS_ENDED);
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port can be listened on");
+    let port = listener
+        .local_addr()
+        .expect("a listener has an address")
+        .port();
+    let mut debuggee = match bpd_engine::launch(
+        interpreter(),
+        &bpd_engine::Program::Script(fixture.path()),
+        &[port.to_string().into()],
+    ) {
+        Ok(Launched::Stopped(debuggee)) => debuggee,
+        other => panic!("the debuggee did not stop at its start: {other:?}"),
+    };
+    let parent = the_only_session(&debuggee);
+    debuggee
+        .debug_children(true)
+        .expect("forked children are debugged");
+    let mut seen = Children::default();
+    let child = a_child_held_where_it_forked(&mut debuggee, parent, &mut seen);
+    match ask(
+        &mut debuggee,
+        child,
+        Request::Run {
+            deadline: Some(Duration::from_millis(200)),
+        },
+        &mut seen,
+    ) {
+        Response::Ran(Running::StillRunning { .. }) => {}
+        other => panic!("the child waits for the test: {other:?}"),
+    }
+    let (mut alive, _) = listener.accept().expect("the child connected");
+
+    // the engine ends the program it launched with itself, and nothing but the child's own
+    // agent ends the child
+    drop(debuggee);
+    alive
+        .set_read_timeout(Some(LONG_ENOUGH))
+        .expect("a connected socket takes a read timeout");
+    let read = std::io::Read::read(&mut alive, &mut [0]);
+    assert!(
+        matches!(read, Ok(0)),
+        "the child outlived its debugger: {read:?}"
+    );
+}

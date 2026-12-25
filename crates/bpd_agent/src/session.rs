@@ -748,5 +748,7 @@ pub(crate) fn finishing() {
     // before the connection is allowed to close: a record dropped on the way
     // out would be one nothing counted
     crate::stream::finish();
-    attach::mark_finished();
+    // the session is not over. the interpreter waits for the threads the program still
+    // has, and they can be held, reach a breakpoint and fork until they have ended, so
+    // a debugger that goes away now is lost like any other
 }
