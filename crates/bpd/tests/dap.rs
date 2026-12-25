@@ -252,6 +252,106 @@ fn an_editor_attaches_to_a_running_program_stops_in_it_and_disconnecting_gives_i
     );
 }
 
+/// a program that runs one code object again and again, whose only line calls
+/// `inner`. which files are there is what lets it on
+#[cfg(unix)]
+const AGAIN: &str = r#"import os, time
+def until(name):
+    while not os.path.exists(name):
+        time.sleep(0.005)
+def inner():
+    return 1
+code = compile("value = inner()\n", os.path.abspath("unit.py"), "exec")
+print("ready", flush=True)
+until("first")
+for i in range(3):
+    if i == 1: until("second")
+    exec(code, {"inner": inner, "i": i})
+print("done", flush=True)
+"#;
+
+/// the line a frame was put back at is not to be taken for the program getting there
+/// a second time, by the session that put it there. the next session was told nothing
+/// of it, and the first pass it sees is one to stop at
+#[cfg(unix)]
+#[test]
+fn a_disconnect_at_a_landing_leaves_nothing_the_next_session_misses_a_line_for() {
+    let bpd = bpd_test::attach::bpd_that_can_attach(BPD.as_ref());
+    let Some(interpreter) = bpd_test::attach::attachable(&bpd) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let mut target = bpd_test::attach::Target::start(
+        &interpreter.executable,
+        directory.path(),
+        AGAIN,
+        &[("unit.py", "value = inner()\n")],
+        |_| {},
+    );
+    let held_at = |client: &mut Client, file: &str, line: u32, lets_it_on: &str| {
+        let path = directory
+            .path()
+            .canonicalize()
+            .expect("the directory exists")
+            .join(file);
+        client.request("initialize", &serde_json::json!({ "adapterID": "bpd" }));
+        let attached = client.request("attach", &serde_json::json!({ "processId": target.pid() }));
+        assert_eq!(attached["success"], true, "{attached}");
+        client.event("initialized");
+        client.request(
+            "setBreakpoints",
+            &serde_json::json!({
+                "source": { "path": path },
+                "breakpoints": [ { "line": line } ],
+            }),
+        );
+        client.request("configurationDone", &serde_json::json!({}));
+        std::fs::write(directory.path().join(lets_it_on), "").expect("the marker can be written");
+        let stopped = client.event("stopped");
+        assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+        client.request(
+            "stackTrace",
+            &serde_json::json!({ "threadId": stopped["body"]["threadId"] }),
+        )
+    };
+
+    let mut first = Client::spawned_from(&bpd);
+    let stack = held_at(
+        &mut first,
+        "target.py",
+        line_of(AGAIN, "    return 1"),
+        "first",
+    );
+    let caller = &stack["body"]["stackFrames"][1];
+    assert_eq!(caller["name"], "<module>", "{stack}");
+    let restarted = first.request(
+        "restartFrame",
+        &serde_json::json!({ "frameId": caller["id"] }),
+    );
+    assert_eq!(restarted["success"], true, "{restarted}");
+    assert_eq!(first.event("stopped")["body"]["reason"], "restart");
+    first.request("disconnect", &serde_json::json!({}));
+    first.event("terminated");
+    first.finish();
+
+    let mut second = Client::spawned_from(&bpd);
+    let stack = held_at(&mut second, "unit.py", 1, "second");
+    let pass = second.request(
+        "evaluate",
+        &serde_json::json!({
+            "expression": "i",
+            "frameId": stack["body"]["stackFrames"][0]["id"],
+            "context": "repl",
+        }),
+    );
+    assert_eq!(pass["body"]["result"], "1", "{pass}");
+    second.request("disconnect", &serde_json::json!({}));
+    second.event("terminated");
+    second.finish();
+    target.until("done", PATIENCE);
+    assert!(target.ended().success());
+}
+
 /// a program that is held up on the way through an unwind until bpd has gone
 ///
 /// the callback is a tool of the program's own, told that `g` is returning the

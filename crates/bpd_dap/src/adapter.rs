@@ -5355,6 +5355,34 @@ fn same_file(client: &Path, frame: &str) -> bool {
     }
 }
 
+/// a forked child, and what its frames are when a restart was in them
+fn forked(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
+    let StopReason::Forked {
+        parent,
+        file,
+        line,
+        restarting,
+    } = reason
+    else {
+        unreachable!("only a forked child is described here, and this is {reason:?}")
+    };
+    let its_frames = restarting.as_ref().map_or_else(String::new, |function| {
+        format!(
+            ". its parent was part way through restarting `{function}`, and so is this: \
+             let it go and it lands there. until then the frames below are where the \
+             restart sent them, not where the program was"
+        )
+    });
+    (
+        "entry",
+        format!(
+            "this process was forked from {parent} and is held at {file}:{line}, the \
+             line that forked. it has run nothing of its own{its_frames}"
+        ),
+        Vec::new(),
+    )
+}
+
 /// what a stop turns into on the wire: a reason, a description, and the
 /// breakpoints that decided it
 fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
@@ -5395,15 +5423,7 @@ fn stopped_for(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
         // from the one the client launched is what the description is for — a
         // client showing only the reason would show a second entry stop with
         // nothing saying where it came from
-        StopReason::Forked { parent, file, line } => (
-            "entry",
-            format!(
-                "this process was forked from {parent} and is held at \
-                 {file}:{line}, the line that forked. it has run nothing of its \
-                 own"
-            ),
-            Vec::new(),
-        ),
+        StopReason::Forked { .. } => forked(reason),
         // `entry` for the reason a fork is: nothing of this process has run.
         // there is no location on it at all, and inventing one out of the
         // startup machinery it is held in would be a line nobody can act on
@@ -5724,7 +5744,11 @@ fn restarting(reason: &StopReason) -> (&'static str, String, Vec<u32>) {
                  thread is held at {}{}",
                 bpd_core::place(file, *line),
                 // a frame run again where it stands was never going to its caller
-                if matches!(why, bpd_core::Abandoned::AnotherToolRaised { .. }) {
+                if matches!(
+                    why,
+                    bpd_core::Abandoned::AnotherToolRaised { .. }
+                        | bpd_core::Abandoned::AnotherToolMovedAFrame { .. }
+                ) {
                     String::new()
                 } else {
                     format!(

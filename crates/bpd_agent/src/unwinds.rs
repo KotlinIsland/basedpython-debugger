@@ -44,7 +44,9 @@
 //! **tool id of its own**, for as long as it takes, on which nothing ever answers
 //! it. four events are armed:
 //!
-//! - `LINE` on the target's code, which is the landing
+//! - `LINE` on the target's code, which is the landing, and on that of the frames
+//!   above it, which says when another tool has moved one — see
+//!   [`a_line_of_one_above`]
 //! - `PY_START` on it as well, whose callback does nothing. it is what keeps the
 //!   `RESUME` an instrumented one, and cpython announces the line after one of
 //!   those even when it is the line it was on — which for a function written on one
@@ -58,24 +60,25 @@
 #![allow(
     unsafe_code,
     reason = "a code object is kept behind an atomic pointer, so that a forked \
-              child can give a tool id back without a lock — see `CLAIMED`"
+              child can give a tool id back without a lock — see `CLAIMED`. and what \
+              lets go of an unwind as its thread ends is kept in the thread state, \
+              which pyo3 has no call for — see `Leaving`"
 )]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{MutexGuard, OnceLock};
 
 use bpd_core::{Abandoned, HeldIn, Reset, StopReason, Unresettable, Unwinding};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyCFunction, PyDict, PyModule, PyTuple};
 
 use crate::cells::ForkCell;
 use crate::inplace::Landing;
 use crate::{
-    TOOL_NAME, breakpoints, catches, conditions, events, exceptions, frames, held, inplace,
-    session, steps, unheld,
+    TOOL_NAME, catches, conditions, events, exceptions, frames, held, inplace, session, steps,
 };
 
 /// one thread's unwind, held on that thread
@@ -91,15 +94,28 @@ struct Unwind {
     /// what puts it at the top of its body once it has been returned into
     landing: Landing,
     /// the frames above the target
-    ///
-    /// held as well as named, because cpython clears the locals of a frame as it
-    /// returns unless something else holds the frame, and clearing them is what
-    /// runs a finaliser. each with where an exception raised on the way can be in it
-    above: Vec<(Py<PyAny>, inplace::Sent)>,
+    above: Vec<Above>,
     /// everything the frames let go of
     held: Vec<Py<PyAny>>,
     tool: Tool,
     _counted: Counted,
+}
+
+/// a frame above the target, on its way out
+///
+/// held as well as named, because cpython clears the locals of a frame as it returns
+/// unless something else holds the frame, and clearing them is what runs a finaliser
+struct Above {
+    frame: Py<PyAny>,
+    /// where an exception raised on the way can be in it
+    sent: inplace::Sent,
+    /// whether the line of the return it was sent to has been announced
+    announced: bool,
+    /// that line, for as long as the announcement of it may still be going round the
+    /// tools
+    announcing: Option<u32>,
+    /// whether another tool moved it. it has been the program's since, wherever it is
+    astray: bool,
 }
 
 /// how many unwinds the process has in flight
@@ -131,48 +147,102 @@ pub(crate) fn wants_exits() -> bool {
     IN_FLIGHT.load(Ordering::Acquire) > 0
 }
 
-/// the unwind a thread is making, which can outlive the thread
+/// what a thread that ends in the middle of an unwind lets go of it with
 ///
 /// a tool of the program's that raises from everything it is told of can end the
-/// thread with bpd told of nothing. there is no thread left to hold, and what there
-/// is to do is done on one of bpd's own: the id is given back
-struct Making(Option<Unwind>);
+/// thread with bpd told of nothing. there is no thread left to hold. what the frames
+/// held is let go of all the same, and on the thread, as it would have been: this is
+/// kept in the thread state's own dictionary, which cpython clears as the thread ends
+/// and before anything that joins it goes on
+///
+/// it says whose it is, because a thread's dictionary is not always cleared by the
+/// thread. one that forks clears those of every thread the child does not have, and it
+/// can be half way through an unwind of its own
+#[pyclass(frozen)]
+struct Leaving(u64);
 
-impl Drop for Making {
+impl Drop for Leaving {
     fn drop(&mut self) {
-        if let Some(unwind) = self.0.take() {
-            let mut held = unwind.held;
-            held.extend(unwind.above.into_iter().map(|(frame, _)| frame));
-            ended().push((unwind.tool, held));
-            unheld::give_back_ids();
+        if THIS_THREAD.try_with(|mine| *mine) != Ok(self.0) {
+            return;
         }
+        let Some(unwind) = UNWIND.with(|cell| cell.borrow_mut().take()) else {
+            return;
+        };
+        // SAFETY: the interpreter deallocates an object with the thread attached
+        let python = unsafe { Python::assume_attached() };
+        // SAFETY: it takes nothing and only reads
+        if unsafe { ffi::Py_IsFinalizing() } == 0 {
+            let _ours = catches::ours();
+            let _bpds = crate::watches::bpds_own();
+            let given_back = unwind
+                .tool
+                .give_back(python)
+                .and_then(|()| session::put_events_back(python));
+            if let Err(error) = given_back {
+                error.write_unraisable(python, None);
+            }
+        }
+        drop((unwind.held, unwind.above, unwind.target));
     }
 }
 
-/// what the unwinds of threads that have ended left behind: the id, and what the
-/// frames let go of
-static ENDED: ForkCell<Vec<(Tool, Vec<Py<PyAny>>)>> = ForkCell::new(Vec::new);
-
-fn ended() -> MutexGuard<'static, Vec<(Tool, Vec<Py<PyAny>>)>> {
-    ENDED
-        .get()
-        .lock()
-        .expect("nothing panics while holding the lock on the unwinds that outlived a thread")
-}
-
-/// give back the ids of the unwinds whose threads have ended
-pub(crate) fn give_back_ids(python: Python<'_>) -> PyResult<()> {
-    let over = std::mem::take(&mut *ended());
-    for (tool, held) in over {
-        tool.give_back(python)?;
-        let_go(held);
+/// have this thread let go of an unwind it does not live to finish
+fn let_go_as_it_ends(python: Python<'_>) -> PyResult<()> {
+    static AT_EXIT: AtomicBool = AtomicBool::new(false);
+    // SAFETY: it answers with a borrowed dictionary, or null for a thread state that
+    // cannot have one
+    let state = unsafe { Bound::from_borrowed_ptr_or_opt(python, ffi::PyThreadState_GetDict()) }
+        .unwrap_or_else(|| unreachable!("a thread that is held in python has a thread state"));
+    state.set_item(
+        "bpd_leaving",
+        Bound::new(python, Leaving(THIS_THREAD.with(|mine| *mine)))?,
+    )?;
+    if !AT_EXIT.swap(true, Ordering::AcqRel) {
+        let module = PyModule::new(python, "bpd_landing")?;
+        python
+            .import("atexit")?
+            .call_method1("register", (wrap_pyfunction!(before_exit, &module)?,))?;
     }
-    session::refresh_events(python)
+    Ok(())
 }
+
+/// let go of what the main thread's frames held, before the interpreter is taken apart
+///
+/// the main thread's own dictionary is cleared at the very end of that, with little
+/// left for a finaliser to run in. the unwind is still in flight after this, so the
+/// first thing bpd is told of says what became of it, as it would have
+///
+/// nothing of python is running by then. when something is, the program has asked for
+/// its `atexit` functions itself, and the unwind may land yet
+#[pyfunction]
+fn before_exit(python: Python<'_>) {
+    // SAFETY: it answers with a borrowed frame or null, and only null is looked for
+    if !unsafe { ffi::PyEval_GetFrame() }.is_null() {
+        return;
+    }
+    let held = UNWIND.with(|cell| {
+        cell.borrow_mut().as_mut().map(|unwind| {
+            (
+                std::mem::take(&mut unwind.held),
+                std::mem::take(&mut unwind.above),
+                std::mem::replace(&mut unwind.target, python.None()),
+            )
+        })
+    });
+    drop(held);
+}
+
+/// the last number given to a thread, by the first thing that asked for its own
+static THREADS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    /// a number no other thread of the process has, and no thread of a parent it was
+    /// forked from but the one that forked
+    static THIS_THREAD: u64 = THREADS.fetch_add(1, Ordering::Relaxed);
+
     /// the unwind this thread is making, if it is making one
-    static UNWIND: RefCell<Making> = const { RefCell::new(Making(None)) };
+    static UNWIND: RefCell<Option<Unwind>> = const { RefCell::new(None) };
 
     /// the line this thread was held at on the way past bpd's own tool, which may
     /// still be about to be told of it
@@ -185,8 +255,8 @@ thread_local! {
 /// a `LINE` event the landing's tool held the thread in, which bpd's own tool is
 /// told of straight after or not at all
 ///
-/// so it is good until this thread runs an instruction. the one the line begins
-/// with is next, and bpd's own tool is told of it: see [`Awaiting`]
+/// so it is good until this thread runs an instruction of the code, or begins it
+/// again. bpd's own tool is told of both: see [`Awaiting`]
 struct HeldAt {
     /// held, so that nothing else can be at its address. nothing of the program's
     /// is kept alive by it but the code
@@ -205,38 +275,78 @@ struct HeldAt {
     awaiting: Option<Awaiting>,
 }
 
-/// the code objects a thread's next instruction is waited for in, and by how many
-static AWAITED: ForkCell<BTreeMap<usize, (Py<PyAny>, usize)>> = ForkCell::new(BTreeMap::new);
+/// the code objects a thread's next instruction is waited for in
+struct Awaited {
+    /// how many sessions the process has had end. a note is about one session: the
+    /// next has not been told of anything the last one was
+    session: u64,
+    /// each, and by how many threads
+    by: BTreeMap<usize, (Py<PyAny>, usize)>,
+}
 
-fn awaited() -> MutexGuard<'static, BTreeMap<usize, (Py<PyAny>, usize)>> {
+const fn nothing_awaited() -> Awaited {
+    Awaited {
+        session: 0,
+        by: BTreeMap::new(),
+    }
+}
+
+static AWAITED: ForkCell<Awaited> = ForkCell::new(nothing_awaited);
+
+/// the session is over, and what its landings waited for with it
+#[cfg(unix)]
+pub(crate) fn forget_the_landings() {
+    let freed = {
+        let mut awaited = awaited();
+        awaited.session += 1;
+        std::mem::take(&mut awaited.by)
+    };
+    drop(freed);
+}
+
+fn awaited() -> MutexGuard<'static, Awaited> {
     AWAITED
         .get()
         .lock()
         .expect("nothing panics while holding the lock on the code a landing waits in")
 }
 
-/// `INSTRUCTION` wanted on a code object, until this thread runs one of it
+/// `INSTRUCTION` and `PY_START` wanted on a code object, until this thread runs an
+/// instruction of it or begins it
+///
+/// the first is what is next, unless another tool raises as it is told of the line
+/// after the landing's was: then the frame may run nothing more. whatever gets to the
+/// line after that is a frame of its own, and that begins with a `PY_START`
 ///
 /// measured on 3.13, 3.14, 3.14t and 3.15: armed in a `LINE` callback, it is told of
 /// the very instruction the line begins with, whether or not the same tool was told
 /// of the line. `the_interpreter_tells_of_an_instruction_armed_as_its_line_is_announced`
 /// fails if that changes
-struct Awaiting(usize);
+struct Awaiting {
+    code: usize,
+    session: u64,
+}
 
 impl Awaiting {
     fn on(code: &Bound<'_, PyAny>) -> PyResult<Self> {
         let address = code.as_ptr() as usize;
-        awaited()
-            .entry(address)
-            .or_insert_with(|| (code.clone().unbind(), 0))
-            .1 += 1;
-        let awaiting = Self(address);
+        let awaiting = {
+            let mut awaited = awaited();
+            awaited
+                .by
+                .entry(address)
+                .or_insert_with(|| (code.clone().unbind(), 0))
+                .1 += 1;
+            Self {
+                code: address,
+                session: awaited.session,
+            }
+        };
         session::refresh_code(code.py(), code)?;
-        // an attribute breakpoint has it armed there already, and may have forgotten
-        // the instructions that use none
-        if crate::attributes::armed() {
-            events::restart(code.py())?;
-        }
+        // a code object's start is forgotten once it is known, and an attribute
+        // breakpoint may have forgotten the instructions that use none. asking for
+        // either again does not undo that
+        events::restart(code.py())?;
         Ok(awaiting)
     }
 }
@@ -244,13 +354,16 @@ impl Awaiting {
 impl Drop for Awaiting {
     fn drop(&mut self) {
         let mut awaited = awaited();
+        if awaited.session != self.session {
+            return;
+        }
         // a forked child has none of its parent's
-        let Some(entry) = awaited.get_mut(&self.0) else {
+        let Some(entry) = awaited.by.get_mut(&self.code) else {
             return;
         };
         entry.1 -= 1;
         if entry.1 == 0 {
-            let freed = awaited.remove(&self.0);
+            let freed = awaited.by.remove(&self.code);
             drop(awaited);
             drop(freed);
         }
@@ -263,10 +376,11 @@ impl Drop for Awaiting {
 /// off in the line's own event, and cpython 3.13 then leaves out the `INSTRUCTION` of
 /// the instruction the line begins with — see [`crate::attributes::local`]
 pub(crate) fn local(address: usize) -> events::Local {
-    let awaited = awaited().contains_key(&address);
+    let awaited = awaited().by.contains_key(&address);
     events::Local {
         line: awaited,
         instruction: awaited,
+        py_start: awaited,
         ..events::Local::default()
     }
 }
@@ -274,10 +388,11 @@ pub(crate) fn local(address: usize) -> events::Local {
 /// whether any thread's next instruction is waited for, so that none may be
 /// forgotten
 pub(crate) fn awaiting_anywhere() -> bool {
-    !awaited().is_empty()
+    !awaited().by.is_empty()
 }
 
-/// this thread has run an instruction, so the line it was held at is behind it
+/// this thread has run an instruction or begun a frame, so the line it was held at
+/// is behind it
 pub(crate) fn gone_on(python: Python<'_>) -> PyResult<()> {
     match HELD_AT.with(|cell| cell.borrow_mut().take()) {
         Some(held_at) => held_at.over(python),
@@ -286,6 +401,13 @@ pub(crate) fn gone_on(python: Python<'_>) -> PyResult<()> {
 }
 
 impl HeldAt {
+    /// whether it was made in the session there is now
+    fn is_of_this_session(&self) -> bool {
+        self.awaiting
+            .as_ref()
+            .is_none_or(|awaiting| awaiting.session == awaited().session)
+    }
+
     fn over(self, python: Python<'_>) -> PyResult<()> {
         if self.awaiting.is_none() {
             return Ok(());
@@ -328,7 +450,7 @@ pub(crate) fn let_go(held: Vec<Py<PyAny>>) {
 /// this and not [`before`] is what cannot be held: an audit hook, which something
 /// running in another tool's callback can reach, and a frame being gone on with
 pub(crate) fn half_way(python: Python<'_>) -> PyResult<bool> {
-    Ok(in_flight_here() && !matches!(standing(python)?, Standing::Lost))
+    Ok(in_flight_here() && matches!(standing(python)?, Standing::OnTheWay | Standing::Arrived))
 }
 
 /// whether a finaliser of the program's is what this thread is running for bpd
@@ -340,6 +462,10 @@ pub(crate) fn letting_go() -> bool {
 enum Standing {
     /// there is none, or a frame above the target is still returning
     OnTheWay,
+    /// a frame above the target is running the program's code again. another tool
+    /// moved it as it was told of the line its return is on. it gets back to the
+    /// target in the end, and what it does until then is the program's
+    Astray,
     /// the target has been returned into, and nothing has gone wrong
     Arrived,
     /// it will not land. another tool raised, and the exception has got here
@@ -354,8 +480,8 @@ enum Standing {
 /// from a place the program did not get to, and what listens for returns believes
 /// them: a task recorded from `create_task` returning `None`, a template read half
 /// parsed
-fn in_flight_here() -> bool {
-    UNWIND.with(|cell| cell.borrow().0.is_some())
+pub(crate) fn in_flight_here() -> bool {
+    UNWIND.with(|cell| cell.borrow().is_some())
 }
 
 /// begin an unwind on the thread that is held, which is let go straight after
@@ -381,7 +507,15 @@ pub(crate) fn begin(
     let sent = inplace::Sent::to_its_top(target)?;
     let above = above
         .iter()
-        .map(|frame| Ok((frame.clone().unbind(), inplace::Sent::back(frame)?)))
+        .map(|frame| {
+            Ok(Above {
+                frame: frame.clone().unbind(),
+                sent: inplace::Sent::back(frame)?,
+                announced: false,
+                announcing: None,
+                astray: false,
+            })
+        })
         .collect::<PyResult<Vec<_>>>()?;
     // before the events are decided, because it is one of the things that decide them
     let counted = Counted::one();
@@ -390,14 +524,28 @@ pub(crate) fn begin(
     // more comes off with it: nothing asks again before the landing
     steps::cancel(python)?;
     session::refresh_events(python)?;
-    let Some(tool) = Tool::claim(&code)? else {
+    let_go_as_it_ends(python)?;
+    let mut codes = vec![code];
+    for frame in &above {
+        let code = frame.frame.bind(python).getattr("f_code")?;
+        if codes.iter().all(|had| !had.is(&code)) {
+            codes.push(code);
+        }
+    }
+    let Some(tool) = Tool::claim(&PyTuple::new(python, codes)?)? else {
         return Ok(Err(Unresettable::NoToolIdLeft));
     };
+
+    // a trace function may move a frame from any line it is told of, and the return a
+    // frame is sent to can be on one. these frames have no more lines to be told of
+    for above in &above {
+        above.frame.bind(python).setattr("f_trace_lines", false)?;
+    }
 
     // nothing above this point has touched the program. from here it has
     let (reset, held) = plan.make(python);
     let replaced = UNWIND.with(|cell| {
-        cell.borrow_mut().0.replace(Unwind {
+        cell.borrow_mut().replace(Unwind {
             target: target.clone().unbind(),
             sent,
             function,
@@ -430,17 +578,27 @@ fn standing(python: Python<'_>) -> PyResult<Standing> {
     let _ours = catches::ours();
     let mut running = Some(events::current_frame(python)?);
     while let Some(frame) = running {
-        let found = UNWIND.with(|cell| match &cell.borrow().0 {
-            None => Some(Standing::OnTheWay),
-            Some(unwind) if unwind.above.iter().any(|(above, _)| frame.is(above)) => {
-                Some(Standing::OnTheWay)
+        let at: i64 = frame.getattr("f_lasti")?.extract()?;
+        let found = UNWIND.with(|cell| {
+            let mut unwind = cell.borrow_mut();
+            let Some(unwind) = unwind.as_mut() else {
+                return Some(Standing::OnTheWay);
+            };
+            if let Some(above) = unwind.above.iter_mut().find(|above| frame.is(&above.frame)) {
+                above.astray |= !above.sent.holds(at);
+                return Some(if above.astray {
+                    Standing::Astray
+                } else {
+                    Standing::OnTheWay
+                });
             }
-            Some(unwind) if frame.is(&unwind.target) => Some(if unwind.landing.is_here() {
-                Standing::Arrived
-            } else {
-                Standing::Lost
-            }),
-            Some(_) => None,
+            frame.is(&unwind.target).then(|| {
+                if unwind.landing.is_here() {
+                    Standing::Arrived
+                } else {
+                    Standing::Lost
+                }
+            })
         });
         if let Some(standing) = found {
             return Ok(standing);
@@ -459,6 +617,36 @@ fn standing(python: Python<'_>) -> PyResult<Standing> {
 /// somewhere bpd was not told of. that includes one a frame of these had caught
 /// before any of this, which has the frame in it and somewhere else
 fn came_through_it(python: Python<'_>, exception: &Bound<'_, PyAny>) -> PyResult<bool> {
+    any_frame_it_left(python, exception, |unwind, frame, at, from_a_call| {
+        if frame.is(&unwind.target) {
+            return unwind.sent.was_in_it(at, from_a_call);
+        }
+        unwind
+            .above
+            .iter()
+            .any(|above| frame.is(&above.frame) && above.sent.was_in_it(at, from_a_call))
+    })
+}
+
+/// whether an exception left a frame that another tool had moved
+///
+/// which was the program's by then, whatever raised it
+fn left_a_moved_frame(python: Python<'_>, exception: &Bound<'_, PyAny>) -> PyResult<bool> {
+    any_frame_it_left(python, exception, |unwind, frame, _, _| {
+        unwind
+            .above
+            .iter()
+            .any(|above| above.astray && frame.is(&above.frame))
+    })
+}
+
+/// ask something of each frame in an exception's traceback, of the instruction it was
+/// at, and of whether that instruction had called what raised it
+fn any_frame_it_left(
+    python: Python<'_>,
+    exception: &Bound<'_, PyAny>,
+    asked: impl Fn(&Unwind, &Bound<'_, PyAny>, i64, bool) -> bool,
+) -> PyResult<bool> {
     let mut entry = PyErr::from_value(exception.clone())
         .traceback(python)
         .map(Bound::into_any);
@@ -466,18 +654,11 @@ fn came_through_it(python: Python<'_>, exception: &Bound<'_, PyAny>) -> PyResult
         let frame = one.getattr("tb_frame")?;
         let at: i64 = one.getattr("tb_lasti")?.extract()?;
         entry = one.getattr("tb_next")?.extract()?;
-        let sent = UNWIND.with(|cell| {
-            cell.borrow().0.as_ref().and_then(|unwind| {
-                unwind
-                    .above
-                    .iter()
-                    .map(|(above, sent)| (above, *sent))
-                    .chain([(&unwind.target, unwind.sent)])
-                    .find(|(of_it, _)| frame.is(of_it))
-                    .map(|(_, sent)| sent)
-            })
-        });
-        if sent.is_some_and(|sent| sent.was_in_it(at, entry.is_some())) {
+        if UNWIND.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|unwind| asked(unwind, &frame, at, entry.is_some()))
+        }) {
             return Ok(true);
         }
     }
@@ -487,7 +668,7 @@ fn came_through_it(python: Python<'_>, exception: &Bound<'_, PyAny>) -> PyResult
 /// take this thread's unwind, once it is known to be over
 fn take() -> Unwind {
     UNWIND
-        .with(|cell| cell.borrow_mut().0.take())
+        .with(|cell| cell.borrow_mut().take())
         .unwrap_or_else(|| unreachable!("an unwind that is over was in flight"))
 }
 
@@ -504,11 +685,15 @@ fn abandoned(
         Some(carried) if came_through_it(python, carried)? => Some(carried),
         _ => None,
     };
+    let moved = match raised {
+        Some(raised) => left_a_moved_frame(python, raised)?,
+        None => false,
+    };
     let unwind = take();
     unwind.tool.give_back(python)?;
     let session = events::Inside::enter();
     let mut held = unwind.held;
-    held.extend(unwind.above.into_iter().map(|(frame, _)| frame));
+    held.extend(unwind.above.into_iter().map(|above| above.frame));
     let_go(held);
     if session.is_none() {
         return Ok(());
@@ -517,23 +702,28 @@ fn abandoned(
         exceptions::told_of(raised);
     }
     let reached_a_handler = raised.is_some() && matches!(inside, held::Inside::Unmovable(_));
-    let _held = held::enter(inside);
-    let at = frames::describe_where(&events::current_frame(python)?)?;
-    session::stop(
-        python,
-        events::thread_ident(python)?,
-        StopReason::RestartAbandoned {
-            function: unwind.function,
-            wanted: at.line,
-            file: at.file,
-            line: at.line,
-            why: Abandoned::AnotherToolRaised {
-                error: raised
-                    .map(|raised| conditions::capture(python, &PyErr::from_value(raised.clone()))),
-                reached_a_handler,
-            },
+    let captured =
+        |error: &Bound<'_, PyAny>| conditions::capture(python, &PyErr::from_value(error.clone()));
+    let why = match raised {
+        Some(raised) if moved => Abandoned::AnotherToolMovedAFrame {
+            error: captured(raised),
         },
-    )
+        _ => Abandoned::AnotherToolRaised {
+            error: raised.map(captured),
+            reached_a_handler,
+        },
+    };
+    let _held = held::enter(inside);
+    let taken_off = crate::left_armed_here(python)?;
+    let at = frames::describe_where(&events::current_frame(python)?)?;
+    let reason = StopReason::RestartAbandoned {
+        function: unwind.function,
+        wanted: at.line,
+        file: at.file,
+        line: at.line,
+        why,
+    };
+    session::stop_taking_off(python, taken_off, events::thread_ident(python)?, reason)
 }
 
 /// what an unwind makes of an event, asked before bpd's own tool decides anything
@@ -554,8 +744,10 @@ pub(crate) fn before(
     if !in_flight_here() {
         return Ok(Before::Nothing);
     }
-    if !matches!(standing(python)?, Standing::Lost) {
-        return Ok(Before::Settled);
+    match standing(python)? {
+        Standing::OnTheWay | Standing::Arrived => return Ok(Before::Settled),
+        Standing::Astray => return Ok(Before::Nothing),
+        Standing::Lost => {}
     }
     if let Some(carried) = carried
         && came_through_it(python, carried)?
@@ -576,7 +768,8 @@ pub(crate) fn before_a_line(
     let settled = held_at
         .as_ref()
         .map(|held_at| -> PyResult<Option<bool>> {
-            Ok((held_at.code.is(code)
+            Ok((held_at.is_of_this_session()
+                && held_at.code.is(code)
                 && held_at.line == line
                 && held_at.at == where_it_is(python)?.1)
                 .then_some(!held_at.undecided))
@@ -588,6 +781,12 @@ pub(crate) fn before_a_line(
     }
     if in_flight_here() {
         let from = where_it_is(python)?;
+        // the line a frame was on its way out by, which a tool has just moved it from
+        if matches!(standing(python)?, Standing::Astray)
+            && of_one_above(python, |above| above.announcing == Some(line))?
+        {
+            return Ok(Before::Settled);
+        }
         return Ok(match before(python, None, || held::Inside::Line)? {
             Before::Held if where_it_is(python)? != from => Before::Settled,
             before => before,
@@ -617,6 +816,11 @@ fn held_at(
     line: u32,
     undecided: bool,
 ) -> PyResult<()> {
+    // the session can end in the stop: the program forked in it, or the client went.
+    // bpd's own tool is told of nothing more, and in a forked child it is gone
+    if session::is_over() {
+        return Ok(());
+    }
     let at = where_it_is(python)?.1;
     let held_at = HeldAt {
         code: code.clone().unbind(),
@@ -635,26 +839,21 @@ fn held_at(
 
 /// the landing: the target has been returned into, and its first line is about
 /// to run
-#[pyfunction]
-fn on_landing_line<'py>(
-    python: Python<'py>,
-    code: &Bound<'py, PyAny>,
-    line: u32,
-) -> PyResult<Bound<'py, PyAny>> {
-    let answer = python.None().into_bound(python);
+fn on_landing_line(python: Python<'_>, code: &Bound<'_, PyAny>, line: u32) -> PyResult<()> {
+    a_line_of_one_above(python, line)?;
     // a frame above can be running the target's own code, when the function calls
     // itself, and cpython announces the line of the return it was sent to
     match standing(python)? {
-        Standing::OnTheWay => return Ok(answer),
+        Standing::OnTheWay | Standing::Astray => return Ok(()),
         Standing::Arrived => {}
         // a tracer can send the frame somewhere as it is told of the same line. it
         // has still been returned into, and has a value to be rid of
-        Standing::Lost if sent_elsewhere(python, code)? => {}
+        Standing::Lost if sent_elsewhere(python)? => {}
         Standing::Lost => {
             let from = where_it_is(python)?;
             abandoned(python, held::Inside::Line, None)?;
             held_at(python, code, line, where_it_is(python)? == from)?;
-            return Ok(answer);
+            return Ok(());
         }
     }
     let unwind = take();
@@ -663,7 +862,7 @@ fn on_landing_line<'py>(
     // frame is one the program can go on with
     let mut held = unwind.held;
     unwind.landing.make(python, &mut held);
-    held.extend(unwind.above.into_iter().map(|(frame, _)| frame));
+    held.extend(unwind.above.into_iter().map(|above| above.frame));
     let _ours = catches::ours();
     unwind.tool.give_back(python)?;
 
@@ -672,7 +871,7 @@ fn on_landing_line<'py>(
     let inside = events::Inside::enter();
     let_go(held);
     if inside.is_none() {
-        return Ok(answer);
+        return Ok(());
     }
 
     let _held = held::enter(held::Inside::Line);
@@ -680,24 +879,78 @@ fn on_landing_line<'py>(
         frame: frames::describe_where(target)?,
         ..unwind.reset
     };
-    session::stop(
+    // a frame another tool sent astray can have been stepped in
+    let taken_off = crate::left_armed_here(python)?;
+    session::stop_taking_off(
         python,
+        taken_off,
         events::thread_ident(python)?,
         StopReason::FrameReset(reset),
     )?;
     held_at(python, code, line, false)?;
-    Ok(answer)
+    Ok(())
+}
+
+/// see whether a frame above the target has been moved, as a line of it is announced
+///
+/// the one it has to be told of is that of its return, once. where it is says so the
+/// first time, and a frame a tool moved can get there again as the program
+fn a_line_of_one_above(python: Python<'_>, line: u32) -> PyResult<()> {
+    if !in_flight_here() {
+        return Ok(());
+    }
+    let at = i64::from(where_it_is(python)?.1);
+    of_one_above(python, |above| {
+        above.astray |= above.announced || !above.sent.goes_on_at(at);
+        above.announcing = (!above.announced).then_some(line);
+        above.announced = true;
+        true
+    })?;
+    Ok(())
+}
+
+/// ask something of the frame above the target that is running, and answer `false`
+/// when none of them is
+fn of_one_above(python: Python<'_>, asked: impl FnOnce(&mut Above) -> bool) -> PyResult<bool> {
+    let _ours = catches::ours();
+    let running = events::current_frame(python)?;
+    Ok(UNWIND.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|unwind| {
+                unwind
+                    .above
+                    .iter_mut()
+                    .find(|above| running.is(&above.frame))
+            })
+            .is_some_and(asked)
+    }))
+}
+
+/// whether an instruction is one another tool has just moved a frame of this thread's
+/// unwind from, on its way out
+pub(crate) fn moved_from(python: Python<'_>, offset: u32) -> PyResult<bool> {
+    Ok(in_flight_here()
+        && matches!(standing(python)?, Standing::Astray)
+        && where_it_is(python)?.1 != offset
+        && of_one_above(python, |above| above.sent.goes_on_at(offset.into()))?)
+}
+
+/// the function this thread is part way through a restart of, if it is
+pub(crate) fn part_way_through(python: Python<'_>) -> PyResult<Option<String>> {
+    if !half_way(python)? {
+        return Ok(None);
+    }
+    Ok(UNWIND.with(|cell| cell.borrow().as_ref().map(|unwind| unwind.function.clone())))
 }
 
 /// whether the target was moved in the event it was to land in, and have it land
 /// where it is now if it was
-fn sent_elsewhere(python: Python<'_>, code: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn sent_elsewhere(python: Python<'_>) -> PyResult<bool> {
     let _ours = catches::ours();
     let frame = events::current_frame(python)?;
     if !UNWIND.with(|cell| {
-        let unwind = cell.borrow();
-        unwind
-            .0
+        cell.borrow()
             .as_ref()
             .is_some_and(|unwind| frame.is(&unwind.target))
     }) {
@@ -708,11 +961,25 @@ fn sent_elsewhere(python: Python<'_>, code: &Bound<'_, PyAny>) -> PyResult<bool>
     };
     // the line it was moved to is not announced, and the one it was to land on is
     // not run
-    let unannounced = breakpoints::bound_at(code.as_ptr() as usize, frames::line_now(&frame)?);
+    let unannounced = inplace::will_not_fire(&frame)?;
+    // and the locals it had been emptied of were bound by the move
+    let bound = frame.getattr("f_locals")?;
+    let was_to_be = UNWIND.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|unwind| unwind.reset.emptied.clone())
+    });
+    let mut emptied = Vec::new();
+    for name in was_to_be.into_iter().flatten() {
+        if !bound.contains(&name)? {
+            emptied.push(name);
+        }
+    }
     UNWIND.with(|cell| {
-        if let Some(unwind) = &mut cell.borrow_mut().0 {
+        if let Some(unwind) = &mut *cell.borrow_mut() {
             unwind.landing = landing;
             unwind.reset.unannounced = unannounced;
+            unwind.reset.emptied = emptied;
         }
     });
     Ok(true)
@@ -736,7 +1003,7 @@ fn on_landing_unwind<'py>(
     _offset: i32,
     exception: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if !matches!(standing(python)?, Standing::OnTheWay) {
+    if matches!(standing(python)?, Standing::Arrived | Standing::Lost) {
         let inside = held::Inside::InFlight {
             held_in: HeldIn::Unwind,
             exception: exception.clone().unbind(),
@@ -757,7 +1024,7 @@ fn on_landing_handled<'py>(
     _offset: i32,
     exception: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if !matches!(standing(python)?, Standing::OnTheWay) {
+    if matches!(standing(python)?, Standing::Arrived | Standing::Lost) {
         let inside = held::Inside::Unmovable(HeldIn::Handled);
         abandoned(python, inside, Some(exception))?;
     }
@@ -776,8 +1043,8 @@ const TOOL_IDS: usize = 6;
 /// from being told. 0 is bpd's own and is not here
 const TRIED: [u8; 5] = [5, 4, 3, 2, 1];
 
-/// the code object each claimed id has events on, or null for one bpd has not
-/// claimed
+/// the code objects each claimed id has events on, a tuple, or null for one bpd has
+/// not claimed
 ///
 /// a strong reference. it is behind an atomic rather than a lock so that a
 /// forked child can give the ids back: a fork keeps only the thread that made
@@ -792,8 +1059,15 @@ static CLAIMED: [AtomicPtr<ffi::PyObject>; TOOL_IDS] =
 /// them off from inside one of them, and `sys.monitoring` holds the only other
 /// reference
 struct Monitoring {
-    /// for each event, its bit and the callback for it
-    events: [(u32, Py<PyAny>); 4],
+    /// the bit of each event
+    events: [u32; 4],
+    /// the callback for a `LINE`, for each id
+    ///
+    /// one for each, because two threads can be unwinding through the same code. an
+    /// event of either is then an event of both ids, and is the business of one
+    lines: Vec<Py<PyAny>>,
+    /// the callback for each of the others, in order
+    others: [Py<PyAny>; 3],
     get_tool: Py<PyAny>,
     use_tool_id: Py<PyAny>,
     free_tool_id: Py<PyAny>,
@@ -820,32 +1094,45 @@ fn monitoring(python: Python<'_>) -> PyResult<&'static Monitoring> {
     let bit =
         |name: &str| -> PyResult<u32> { monitoring.getattr("events")?.getattr(name)?.extract() };
     let function = |name: &str| -> PyResult<Py<PyAny>> { Ok(monitoring.getattr(name)?.unbind()) };
+    let lines = (0..u8::try_from(TOOL_IDS).expect("there are six ids"))
+        .map(|id| {
+            let told = move |args: &Bound<'_, PyTuple>, _: Option<&Bound<'_, PyDict>>| {
+                let (code, line): (Bound<'_, PyAny>, u32) = args.extract()?;
+                let mine = UNWIND.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|unwind| unwind.tool.id == id)
+                });
+                if mine {
+                    on_landing_line(args.py(), &code, line)?;
+                }
+                Ok::<_, PyErr>(args.py().None())
+            };
+            Ok(
+                PyCFunction::new_closure(python, Some(c"on_landing_line"), None, told)?
+                    .into_any()
+                    .unbind(),
+            )
+        })
+        .collect::<PyResult<_>>()?;
     let found = Monitoring {
         events: [
-            (
-                bit("LINE")?,
-                wrap_pyfunction!(on_landing_line, &module)?
-                    .into_any()
-                    .unbind(),
-            ),
-            (
-                bit("PY_START")?,
-                wrap_pyfunction!(on_landing_start, &module)?
-                    .into_any()
-                    .unbind(),
-            ),
-            (
-                bit("PY_UNWIND")?,
-                wrap_pyfunction!(on_landing_unwind, &module)?
-                    .into_any()
-                    .unbind(),
-            ),
-            (
-                bit("EXCEPTION_HANDLED")?,
-                wrap_pyfunction!(on_landing_handled, &module)?
-                    .into_any()
-                    .unbind(),
-            ),
+            bit("LINE")?,
+            bit("PY_START")?,
+            bit("PY_UNWIND")?,
+            bit("EXCEPTION_HANDLED")?,
+        ],
+        lines,
+        others: [
+            wrap_pyfunction!(on_landing_start, &module)?
+                .into_any()
+                .unbind(),
+            wrap_pyfunction!(on_landing_unwind, &module)?
+                .into_any()
+                .unbind(),
+            wrap_pyfunction!(on_landing_handled, &module)?
+                .into_any()
+                .unbind(),
         ],
         get_tool: function("get_tool")?,
         use_tool_id: function("use_tool_id")?,
@@ -865,13 +1152,17 @@ impl Monitoring {
         Ok(self.get_tool.bind(python).call1((id,))?.is_none())
     }
 
-    /// set the events of an id, for the program and on one code object
-    fn set(&self, code: &Bound<'_, PyAny>, id: u8, (program, local): (u32, u32)) -> PyResult<()> {
-        let python = code.py();
-        self.set_events.bind(python).call1((id, program))?;
+    /// set the events of an id for the program
+    fn set(&self, python: Python<'_>, id: u8, events: u32) -> PyResult<()> {
+        self.set_events.bind(python).call1((id, events))?;
+        Ok(())
+    }
+
+    /// set the events of an id on one code object
+    fn set_on(&self, code: &Bound<'_, PyAny>, id: u8, events: u32) -> PyResult<()> {
         self.set_local_events
-            .bind(python)
-            .call1((id, code, local))?;
+            .bind(code.py())
+            .call1((id, code, events))?;
         Ok(())
     }
 
@@ -899,10 +1190,13 @@ impl Monitoring {
     ///
     /// for an id whose unwind is not going to land: one that could not be armed,
     /// and one a forked child inherited from a thread it does not have
-    fn disarm(&self, code: &Bound<'_, PyAny>, id: u8) -> PyResult<()> {
-        let python = code.py();
-        self.set(code, id, (0, 0))?;
-        for (event, _) in &self.events {
+    fn disarm(&self, codes: &Bound<'_, PyTuple>, id: u8) -> PyResult<()> {
+        let python = codes.py();
+        self.set(python, id, 0)?;
+        for code in codes {
+            self.set_on(&code, id, 0)?;
+        }
+        for event in &self.events {
             self.register(python, id, *event, &python.None())?;
         }
         self.free(python, id)
@@ -931,25 +1225,27 @@ pub(crate) fn a_tool_id_is_free(python: Python<'_>) -> PyResult<bool> {
 /// that had it are still there. they are put back as they were found
 struct Tool {
     id: u8,
-    code: Py<PyAny>,
-    /// the events it had for the program, and on the target's code
-    events: (u32, u32),
+    /// the events it had for the program
+    program: u32,
+    /// the code objects it is armed on, and the events it had on each
+    on: Vec<(Py<PyAny>, u32)>,
     /// what it had registered, for each of [`Monitoring::events`]
     callbacks: Vec<Py<PyAny>>,
 }
 
 impl Tool {
-    /// claim an id and arm it on the code a landing is made in
+    /// claim an id and arm it on the code a landing is made in, which is the first,
+    /// and on that of the frames above it
     ///
     /// `None` when every id is taken
-    fn claim(code: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
-        let python = code.py();
+    fn claim(codes: &Bound<'_, PyTuple>) -> PyResult<Option<Self>> {
+        let python = codes.py();
         let monitoring = monitoring(python)?;
         for id in TRIED {
             if !monitoring.is_free(python, id)? {
                 continue;
             }
-            let kept = code.clone().into_ptr();
+            let kept = codes.clone().into_ptr();
             if CLAIMED[usize::from(id)]
                 .compare_exchange(
                     std::ptr::null_mut(),
@@ -974,10 +1270,10 @@ impl Tool {
                 unclaim(python, id);
                 continue;
             }
-            return match Self::arm(monitoring, id, code) {
+            return match Self::arm(monitoring, id, codes) {
                 Ok(tool) => Ok(Some(tool)),
                 Err(error) => {
-                    monitoring.disarm(code, id)?;
+                    monitoring.disarm(codes, id)?;
                     unclaim(python, id);
                     Err(error)
                 }
@@ -986,37 +1282,46 @@ impl Tool {
         Ok(None)
     }
 
-    fn arm(monitoring: &Monitoring, id: u8, code: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let python = code.py();
-        let events = (
-            monitoring.get_events.bind(python).call1((id,))?.extract()?,
-            monitoring
+    fn arm(monitoring: &Monitoring, id: u8, codes: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        let python = codes.py();
+        let program = monitoring.get_events.bind(python).call1((id,))?.extract()?;
+        let mut on = Vec::with_capacity(codes.len());
+        for code in codes {
+            let had = monitoring
                 .get_local_events
                 .bind(python)
-                .call1((id, code))?
-                .extract()?,
-        );
+                .call1((id, &code))?
+                .extract()?;
+            on.push((code.unbind(), had));
+        }
         let mut callbacks = Vec::with_capacity(monitoring.events.len());
-        for (event, callback) in &monitoring.events {
+        let lines = &monitoring.lines[usize::from(id)];
+        for (event, callback) in monitoring
+            .events
+            .iter()
+            .zip(std::iter::once(lines).chain(&monitoring.others))
+        {
             callbacks.push(monitoring.register(python, id, *event, callback)?);
         }
-        // to nothing first. a line the id's last tool disabled is one this tool
-        // would never be told of, and taking a code object's events to zero is
-        // what undoes that
-        monitoring.set(code, id, (0, 0))?;
-        let bit = |event: usize| monitoring.events[event].0;
-        monitoring.set(
-            code,
-            id,
-            (
-                bit(PY_UNWIND) | bit(EXCEPTION_HANDLED),
-                bit(LINE) | bit(PY_START),
-            ),
-        )?;
+        let bit = |event: usize| monitoring.events[event];
+        for (index, (code, _)) in on.iter().enumerate() {
+            let code = code.bind(python);
+            // to nothing first. a line the id's last tool disabled is one this tool
+            // would never be told of, and taking a code object's events to zero is
+            // what undoes that
+            monitoring.set_on(code, id, 0)?;
+            let start = if index == 0 { bit(PY_START) } else { 0 };
+            monitoring.set_on(code, id, bit(LINE) | start)?;
+        }
+        monitoring.set(python, id, bit(PY_UNWIND) | bit(EXCEPTION_HANDLED))?;
+        // the first time a code object has events of two tools, cpython makes the list
+        // of which tool wants each instruction, and makes it empty. whoever had
+        // `INSTRUCTION` there is told of nothing more, until it is all worked out again
+        events::restart(python)?;
         Ok(Self {
             id,
-            code: code.clone().unbind(),
-            events,
+            program,
+            on,
             callbacks,
         })
     }
@@ -1024,8 +1329,11 @@ impl Tool {
     /// put the id back as it was found, and give it up
     fn give_back(self, python: Python<'_>) -> PyResult<()> {
         let monitoring = monitoring(python)?;
-        monitoring.set(self.code.bind(python), self.id, self.events)?;
-        for ((event, _), callback) in monitoring.events.iter().zip(&self.callbacks) {
+        monitoring.set(python, self.id, self.program)?;
+        for (code, had) in &self.on {
+            monitoring.set_on(code.bind(python), self.id, *had)?;
+        }
+        for (event, callback) in monitoring.events.iter().zip(&self.callbacks) {
             monitoring.register(python, self.id, *event, callback)?;
         }
         monitoring.free(python, self.id)?;
@@ -1051,18 +1359,18 @@ fn unclaim(python: Python<'_>, id: u8) {
 /// return — and its id stays, because its landing has still to be made there
 #[cfg(unix)]
 pub(crate) fn abandon(python: Python<'_>) -> PyResult<()> {
-    let mine = UNWIND.with(|cell| cell.borrow().0.as_ref().map(|unwind| unwind.tool.id));
+    let mine = UNWIND.with(|cell| cell.borrow().as_ref().map(|unwind| unwind.tool.id));
     IN_FLIGHT.store(usize::from(mine.is_some()), Ordering::Release);
     for id in TRIED {
-        let code = CLAIMED[usize::from(id)].load(Ordering::Acquire);
-        if code.is_null() || mine == Some(id) {
+        let codes = CLAIMED[usize::from(id)].load(Ordering::Acquire);
+        if codes.is_null() || mine == Some(id) {
             continue;
         }
         let monitoring = monitoring(python)?;
         // SAFETY: the table's own reference, which [`unclaim`] releases after
-        let code = unsafe { Bound::from_borrowed_ptr(python, code) };
+        let codes = unsafe { Bound::from_borrowed_ptr(python, codes) };
         if !monitoring.is_free(python, id)? {
-            monitoring.disarm(&code, id)?;
+            monitoring.disarm(codes.cast()?, id)?;
         }
         unclaim(python, id);
     }

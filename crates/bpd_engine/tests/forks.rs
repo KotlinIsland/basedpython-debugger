@@ -1020,6 +1020,7 @@ fn a_forked_child_opens_a_session_of_its_own_and_is_held_where_it_forked() {
         parent: above,
         file,
         line,
+        restarting: None,
     } = stop.reason.clone()
     else {
         panic!(

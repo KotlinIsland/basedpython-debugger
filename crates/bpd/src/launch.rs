@@ -261,7 +261,9 @@ impl Watching {
 /// at because none of its program has been compiled yet
 fn held_at(reason: &bpd_core::StopReason) -> String {
     match reason {
-        bpd_core::StopReason::Forked { parent, file, line } => {
+        bpd_core::StopReason::Forked {
+            parent, file, line, ..
+        } => {
             format!("forked from pid {parent}, at `{file}` line {line}")
         }
         bpd_core::StopReason::Started { parent } => format!(

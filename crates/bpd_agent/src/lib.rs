@@ -512,6 +512,7 @@ fn on_py_start<'py>(
     let Some(_inside) = events::Inside::enter() else {
         return Ok(python.None().into_bound(python));
     };
+    unwinds::gone_on(python)?;
     let before = unwinds::before(python, None, || {
         held::Inside::Unmovable(bpd_core::HeldIn::Start)
     })?;
@@ -601,6 +602,7 @@ fn may_forget_a_code_object<'py>(
     if armed::entering_anywhere()
         || session::every_line_wanted()
         || breakpoints::local(code.as_ptr() as usize).py_start
+        || unwinds::awaiting_anywhere()
     {
         python.None().into_bound(python)
     } else {
@@ -828,6 +830,9 @@ fn on_instruction<'py>(
         return Ok(python.None().into_bound(python));
     };
     unwinds::gone_on(python)?;
+    if unwinds::moved_from(python, offset)? {
+        return Ok(python.None().into_bound(python));
+    }
     if unwinds::before(python, None, || {
         held::Inside::Unmovable(bpd_core::HeldIn::Instruction)
     })? == Before::Settled

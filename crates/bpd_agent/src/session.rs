@@ -470,6 +470,15 @@ pub(crate) fn stop(python: Python<'_>, thread: u64, reason: StopReason) -> PyRes
     stop_taking_off(python, crate::Disarmed::nothing(), thread, reason)
 }
 
+/// whether this process's session has ended, or is being given back
+pub(crate) fn is_over() -> bool {
+    #[cfg(unix)]
+    if crate::running::detaching() {
+        return true;
+    }
+    attach::detached()
+}
+
 /// [`stop`], for a hold that took off a restart an earlier stop arranged
 ///
 /// the stop carries it, because the client was told that restart was arranged
@@ -614,7 +623,7 @@ pub(crate) fn stop_taking_off(
 ///
 /// such a child gave the tool id up with the session, so there is nothing left
 /// to put back and no tool to ask it of
-fn put_events_back(python: Python<'_>) -> PyResult<()> {
+pub(crate) fn put_events_back(python: Python<'_>) -> PyResult<()> {
     if attach::detached() {
         return Ok(());
     }

@@ -1558,7 +1558,9 @@ impl Unwinding {
                  the frame that was asked about. nothing of the program runs on \
                  the way there, so the only other end is `restart_abandoned`, \
                  when another `sys.monitoring` or `sys.settrace` tool raises as \
-                 it is told of what is happening. one that ends the whole thread \
+                 it is told of what is happening. a `sys.monitoring` tool that moves \
+                 one of those frames instead sends it back into the program until it \
+                 returns. one that ends the whole thread \
                  that way leaves no thread to hold, and then neither stop comes",
                 match self.above.len() {
                     1 => "the frame".to_string(),
@@ -1803,6 +1805,13 @@ pub enum Unresettable {
     /// about the frame asked about only when frames have to be forced out above it
     NoToolIdLeft,
 
+    /// the frames above are being forced out for another restart already
+    ///
+    /// nothing of the program runs while that goes on, so nobody can ask — unless
+    /// another tool moved one of those frames, which runs on as the program until it
+    /// returns, or forked there, which holds the child as it is
+    AlreadyUnwinding,
+
     /// a parameter's cell has been emptied from outside the body
     ///
     /// a parameter a closure captures is kept in a cell, and `del` of that cell's
@@ -1952,6 +1961,12 @@ impl std::fmt::Display for Unresettable {
                 "the frames above it have to return first, and bpd listens for that \
                  on a `sys.monitoring` tool id of its own: every id is taken, so \
                  stop one of the tools that hold them and ask again",
+            ),
+            Self::AlreadyUnwinding => formatter.write_str(
+                "this thread is part way through another restart, which a tool of the \
+                 program's own got in the way of: it moved a frame that was on its way \
+                 out, or forked there. let the thread go, and that restart ends when the \
+                 frames above have returned",
             ),
             Self::LostAParameter { name } => write!(
                 formatter,

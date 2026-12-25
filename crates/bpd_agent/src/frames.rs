@@ -1457,10 +1457,6 @@ impl<'py> Stopped<'py> {
         // itself is the only thing that can say where the program is now — and
         // after a refusal it says the same way that nothing moved
         let at = describe_where(&frame)?;
-        // the breakpoint table is keyed by the line the interpreter has, so
-        // this is read off the frame rather than taken from `at` — which is the
-        // same location said the way a client is told it
-        let landed: u32 = frame.getattr("f_lineno")?.extract()?;
 
         let outcome = match moved {
             Ok(()) => Jump::Moved {
@@ -1469,11 +1465,7 @@ impl<'py> Stopped<'py> {
                 // against the line the frame is on now rather than the line that
                 // was asked for. they are the same line, and one of them is a
                 // reading and the other is an expectation
-                unannounced: if inplace::has_its_line_ahead(&frame)? {
-                    Vec::new()
-                } else {
-                    crate::breakpoints::bound_at(code.as_ptr() as usize, landed)
-                },
+                unannounced: inplace::will_not_fire(&frame)?,
                 discarding,
             },
             Err(error) => Jump::Refused {

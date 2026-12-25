@@ -269,14 +269,22 @@ would do with that is write. a build that does not match uniquely is one the
 reset refuses on
 
 the position and the depth are found the same way, by where they **change**. the
-same probe is suspended at two places in its code with different depths, and the
-field is the one place in the header that holds the right value at both:
+same probe is suspended at five places in its code with three depths, and the
+field is the one place in the header that holds the right value at all of them:
 
 |      | `instr_ptr` | stack depth            | `return_offset` |
 | ---- | ----------- | ---------------------- | --------------- |
 | 3.13 | word 7      | `stacktop`, `int` 16   | `uint16_t` 34   |
 | 3.14 | word 7      | `stackpointer`, word 8 | `uint16_t` 36   |
 | 3.15 | word 7      | `stackpointer`, word 8 | `uint16_t` 38   |
+
+`return_offset` is written by a call rather than by a suspension, so it is read in
+a frame that is in the middle of one: a `CALL`, a `CALL_FUNCTION_EX` and a `SEND`,
+which each go on a different way further. **only a call that was made directly
+counts.** once any tool is told of calls — `sys.setprofile`, `cProfile` — cpython
+takes `f(*args)` out to native code, which writes nothing there, and a field with
+something left in it from before is not evidence.
+`a_frame_is_reached_in_a_program_that_is_told_of_its_calls` runs under both
 
 which slots own what they hold needs no table and is argued rather than measured:
 a pointer to a `PyObject` is at least eight-aligned, so its low two bits are
@@ -403,6 +411,14 @@ fewer there are that could keep it from being told
 there are six ids, and one of them is bpd's own. when something holds all of them the request
 is `NoToolIdLeft`, and the stack says so before anybody asks
 
+cpython loses events when a second tool joins a code object: whichever tool had
+`INSTRUCTION` there is told of no instruction of it any more, on 3.13, 3.14 and 3.15.
+that is an attribute breakpoint of bpd's own, and any tool of the program's that counts
+instructions. asking the interpreter to offer its events again puts it right, so that is
+done as soon as the id is armed —
+`the_instructions_another_tool_is_told_of_are_not_lost_to_a_second_tool` and
+`an_attribute_breakpoint_is_hit_in_the_frames_that_were_run_again`
+
 while an unwind is in flight, every other callback of bpd's on that thread answers
 nothing. what they would be told of is a frame returning a value the program did
 not compute. a catchpoint reached then — by another tool, as it is told of a return
@@ -412,7 +428,8 @@ program there to look at. it is reported as `Missed::WhileRestarting`
 bpd's own id is told of the same line straight afterwards, or not at all when nothing
 was armed there, and must not take it for the program getting there a second time. so
 the landing leaves a note of the line it was held at, and the note is good until this
-thread runs an instruction. bpd's own id has `INSTRUCTION` on the code for that long:
+thread runs an instruction of the code or begins it again. bpd's own id has
+`INSTRUCTION` on the code for that long:
 armed as the line is announced, it is told of the very instruction the line begins
 with, whether or not it was told of the line, which
 `the_interpreter_tells_of_an_instruction_armed_as_its_line_is_announced` measures.
@@ -421,6 +438,14 @@ it has `LINE` for as long, because cpython 3.13 leaves that first event out when
 when that instruction raises it is the only one the frame runs, and the note would be
 taken for the next call's line.
 `a_line_whose_first_instruction_raises_is_over_when_it_has` is what pins it
+
+it has `PY_START` too, for the tool that is told of the line after the landing's was
+and raises from it. bpd's own is told of nothing then, and the frame may run nothing
+more. whatever gets to that line next is another frame, which begins —
+`a_line_another_tool_raised_from_at_the_landing_is_hit_the_next_time`
+
+a note belongs to a session. a detach at the landing leaves none, and neither does a
+fork evaluated there leave one in the child, where bpd has given its id up
 
 nothing about the line itself would do instead. the next call can have the same frame
 at the same address, and a loop comes round to the same line of the same frame.
@@ -434,6 +459,26 @@ program did. `a_frame_that_was_run_again_lets_go_of_its_locals_as_it_returns` pi
 a trace function can **move** the frame as it is told of that line, which is before
 bpd is. the frame has still been returned into, so it is a landing like any other: what
 it was handed comes off its stack, and the stop says the line it was moved to
+
+the frames above are another matter. each is sent to a return, which can be on a line
+of its own, and a trace function told of that line could send the frame back into its
+body. so `f_trace_lines` is taken off them first, and a `sys.settrace` function is told
+of no line of theirs. a `sys.monitoring` tool cannot be kept from it. a frame one of
+those moves **runs on as the program**, and bpd treats it as the program: it answers
+breakpoints, steps and pauses on that thread again, and the target is run again when
+the frame returns. it is the program's from the moment it is moved. a breakpoint on the
+line it was moved from is not hit, because the program never got there, and one on its
+return is hit when it gets back to it. so the landing's id has `LINE` on the code of the
+frames above too, and is told when the line of a return is announced a second time —
+`a_moved_frame_that_reaches_its_own_return_is_the_programs`. two threads can be on their
+way out of the same functions, and each id minds only the thread that claimed it
+
+until then another unwind on the thread is `AlreadyUnwinding`, and the target's own line
+is where it was sent rather than where it made the call. a local something gives the
+target on the way is taken off it again as it lands, so that what the stop says is
+unbound is —
+`a_local_given_to_the_frame_on_the_way_is_not_bound_when_it_lands`. when
+such a frame raises instead, `RestartAbandoned` says `AnotherToolMovedAFrame`
 
 #### a function on one line
 
@@ -500,12 +545,17 @@ for before it tells the first of them, and the event the step has to hear of is 
 one the thread was held in
 
 a tool that ends the whole **thread** by raising from everything leaves none to hold,
-and no stop comes of it. the answer to the request says so. the id is given back by a
-thread of bpd's own
+and no stop comes of it. the answer to the request says so. the id is given back, and
+what the frames held is let go of as the thread ends, on that thread, so whatever joins
+it finds it done. on the main thread it is let go of as the program exits, while there is
+still an interpreter for a finaliser to run in —
+`what_an_unwind_held_is_finalised_when_a_tool_ends_the_program`
 
 a tool that **forks** as it is told takes the unwind with it, and the frame lands in
-the child as well. a fork made by any *other* thread takes only the claimed ids,
-which the child gives back
+the child as well. a child that is [debugged](subprocesses.md) is held at the line that
+forked first, like any other. its frames are where the restart sent them and not where
+the program was, so the stop names the function its parent was restarting. a fork made
+by any *other* thread takes only the claimed ids, which the child gives back
 
 #### what refuses a chain
 

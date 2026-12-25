@@ -104,6 +104,18 @@ pub(crate) fn has_its_line_ahead(frame: &Bound<'_, PyAny>) -> PyResult<bool> {
         && bytecode::line_at(&code, body.resume)? == bytecode::line_at(&code, body.first)?)
 }
 
+/// the breakpoints on the line a frame has been moved to that this pass of it goes by
+/// without
+pub(crate) fn will_not_fire(frame: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    if has_its_line_ahead(frame)? {
+        return Ok(Vec::new());
+    }
+    Ok(crate::breakpoints::bound_at(
+        frame.getattr("f_code")?.as_ptr() as usize,
+        frames::line_now(frame)?,
+    ))
+}
+
 /// have the line a frame begins on announced to it, as this thread is let go
 ///
 /// a function written on one line has its body on the line of its `def`, and cpython
@@ -357,6 +369,9 @@ pub(crate) fn resettable(
     if bytecode::top(&code, &body)?.is_none() {
         return Ok(Err(Unresettable::NoTopToReturnTo));
     }
+    if !executing && crate::unwinds::in_flight_here() {
+        return Ok(Err(Unresettable::AlreadyUnwinding));
+    }
     if !executing && !crate::unwinds::a_tool_id_is_free(frame.py())? {
         return Ok(Err(Unresettable::NoToolIdLeft));
     }
@@ -571,17 +586,31 @@ impl Landing {
     /// work it out for a target that has not been moved yet
     pub(crate) fn of(target: &Bound<'_, PyAny>) -> PyResult<Self> {
         let (body, top) = body_and_top(&target.getattr("f_code")?)?;
-        let sent = |at: u32| Destination {
+        // one deep: the value the frame above it returned
+        Ok(Self {
+            settling: Move::to(target, 1, &Self::settled(target, top)?)?,
+            from: Move::to(target, 1, &Self::settled(target, body.first)?)?.place(1),
+        })
+    }
+
+    /// what the target is as it lands, at `at`
+    ///
+    /// its locals were emptied as it was sent on its way, and are emptied again. a
+    /// frame can be written to by anything that gets hold of it, and something can on
+    /// the way: a tool of the program's, or a client at the stop of a child it forked
+    fn settled(target: &Bound<'_, PyAny>, at: u32) -> PyResult<Destination> {
+        let slots = Slots::of(&target.getattr("f_code")?)?;
+        Ok(Destination {
             at,
             returned_into_at: None,
             handed_none: false,
-            emptied: Vec::new(),
-            cells: Vec::new(),
-        };
-        // one deep: the value the frame above it returned
-        Ok(Self {
-            settling: Move::to(target, 1, &sent(top))?,
-            from: Move::to(target, 1, &sent(body.first))?.place(1),
+            emptied: slots.emptied,
+            // a parameter has the cell it was given, and what is in it
+            cells: slots
+                .cells
+                .into_iter()
+                .filter(|cell| !cell.parameter)
+                .collect(),
         })
     }
 
@@ -609,8 +638,9 @@ impl Landing {
                 at: now,
                 returned_into_at: None,
                 handed_none: false,
+                // the move bound every local that was not to `None`, because the code
+                // there reads them without looking. taking one off again is a crash
                 emptied: Vec::new(),
-                // the frame was given its cells as it was sent to its top
                 cells: Vec::new(),
             },
         )?;
@@ -670,6 +700,16 @@ impl Sent {
             goes_on: body.first.into(),
             into_the_program: true,
         })
+    }
+
+    /// whether a frame that is at `at` is where it was sent
+    pub(crate) const fn holds(self, at: i64) -> bool {
+        at == self.waiting || at == self.goes_on
+    }
+
+    /// whether `at` is the instruction it goes on from
+    pub(crate) const fn goes_on_at(self, at: i64) -> bool {
+        at == self.goes_on
     }
 
     /// whether an exception that was in the frame at `at` was raised on the way

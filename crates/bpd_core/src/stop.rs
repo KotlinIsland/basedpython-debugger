@@ -355,6 +355,12 @@ pub enum StopReason {
         file: String,
         /// the line of it the fork returned to
         line: u32,
+        /// `co_qualname` of the function the thread was part way through a restart of
+        ///
+        /// a tool of the program's can fork as it is told of a frame returning for
+        /// one. the child lands as its parent does, and until then its frames are
+        /// where the restart sent them, which is not where the program was
+        restarting: Option<String>,
     },
 
     /// this process is a child that was **`exec`'d**, and it has just become a
@@ -665,12 +671,67 @@ pub enum Abandoned {
         reached_a_handler: bool,
     },
 
+    /// a reset that had to unwind first: another tool moved one of the frames above
+    ///
+    /// a tool that is told of the line a frame's return is on can send the frame
+    /// somewhere else. it then runs on from there as the program, and this one ended
+    /// in an exception that reached the frame that was to be run again
+    AnotherToolMovedAFrame {
+        /// what reached the frame
+        error: PythonError,
+    },
+
     /// the caller went on from the line without the call starting a frame
     ///
     /// the line re-executed and its call completed without starting any python
     /// frame and without raising — so what it called this time was native
     /// code. the caller is held at the next point bpd saw it
     NotCalledAgain,
+}
+
+/// how [`Abandoned::AnotherToolRaised`] is said
+fn another_tool_raised(
+    formatter: &mut std::fmt::Formatter<'_>,
+    error: Option<&PythonError>,
+    reached_a_handler: bool,
+) -> std::fmt::Result {
+    formatter.write_str(
+        "the frames above it were returning, and another tool of the \
+         program's own raised as it was told of one of them or of the \
+         line they return to. its locals had been emptied already. ",
+    )?;
+    match error {
+        Some(error) if reached_a_handler => write!(
+            formatter,
+            "it raised `{error}`, which is on its way into a handler in \
+             the frame the thread is held in — an `except` that may not \
+             match it, a `finally`, or a `with`"
+        ),
+        Some(error) => write!(
+            formatter,
+            "it raised `{error}`, which is on its way out of the frame \
+             the thread is held in"
+        ),
+        None => formatter.write_str(
+            "bpd cannot say what it raised or where that went, because \
+             the tool raised again from being told of it. the thread is \
+             held at the first thing bpd has been told of since",
+        ),
+    }
+}
+
+/// how [`Abandoned::AnotherToolMovedAFrame`] is said
+fn another_tool_moved_a_frame(
+    formatter: &mut std::fmt::Formatter<'_>,
+    error: &PythonError,
+) -> std::fmt::Result {
+    write!(
+        formatter,
+        "the frames above it were returning, and another tool of the program's own \
+         moved one of them as it was told of its line. that frame ran on from there as \
+         the program and ended in an exception, `{error}`. the locals of the frame that \
+         was to be run again had been emptied already"
+    )
 }
 
 impl std::fmt::Display for Abandoned {
@@ -743,31 +804,8 @@ impl std::fmt::Display for Abandoned {
             Self::AnotherToolRaised {
                 error,
                 reached_a_handler,
-            } => {
-                formatter.write_str(
-                    "the frames above it were returning, and another tool of the \
-                     program's own raised as it was told of one of them or of the \
-                     line they return to. its locals had been emptied already. ",
-                )?;
-                match error {
-                    Some(error) if *reached_a_handler => write!(
-                        formatter,
-                        "it raised `{error}`, which is on its way into a handler in \
-                         the frame the thread is held in — an `except` that may not \
-                         match it, a `finally`, or a `with`"
-                    ),
-                    Some(error) => write!(
-                        formatter,
-                        "it raised `{error}`, which is on its way out of the frame \
-                         the thread is held in"
-                    ),
-                    None => formatter.write_str(
-                        "bpd cannot say what it raised or where that went, because \
-                         the tool raised again from being told of it. the thread is \
-                         held at the first thing bpd has been told of since",
-                    ),
-                }
-            }
+            } => another_tool_raised(formatter, error.as_ref(), *reached_a_handler),
+            Self::AnotherToolMovedAFrame { error } => another_tool_moved_a_frame(formatter, error),
             Self::NotCalledAgain => formatter.write_str(
                 "the line was run again and its call finished without starting \
                  a python frame or raising — what it called this time was \

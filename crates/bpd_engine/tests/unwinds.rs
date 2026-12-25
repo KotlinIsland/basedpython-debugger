@@ -12,9 +12,9 @@ use std::path::Path;
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Abandoned, Again, Binding, Blocked, Catchpoint, Detail, Evaluated, Frame, FrameKind, HeldIn,
-    Missed, Refusal, Reporting, Reset, Restarted, Running, SourceBreakpoint, StepKind, Stop,
-    StopReason, Unresettable, Unwinding,
+    Abandoned, Again, Binding, Blocked, Catchpoint, Detail, Evaluated, Frame, FrameId, FrameKind,
+    HeldIn, Missed, Refusal, Reporting, Request, Reset, Response, Restarted, Running,
+    SourceBreakpoint, StepKind, Stop, StopReason, Unresettable, Unwinding, WatchAccess,
 };
 use bpd_engine::{Debuggee, Launched};
 use bpd_test::debuggee::{Fixture, line_of};
@@ -1324,6 +1324,41 @@ for own in (0, E.LINE):
     );
 }
 
+/// a program told of its calls, where cpython takes `f(*args)` out to native code
+/// and the field a call by it would be known by is not written
+#[test]
+fn a_frame_is_reached_in_a_program_that_is_told_of_its_calls() {
+    for (name, told) in [
+        ("profiled", "sys.setprofile(lambda *_: None)"),
+        (
+            "monitored",
+            "sys.monitoring.use_tool_id(5, 'mine')
+sys.monitoring.register_callback(5, sys.monitoring.events.CALL, lambda *_: None)
+sys.monitoring.set_events(5, sys.monitoring.events.CALL)",
+        ),
+    ] {
+        let program = format!(
+            "{LOGGING}
+def g(n):
+    one = n  # here
+    return one
+def f(n):
+    x = g(n)
+    return x
+{told}
+log(f(5))
+"
+        );
+        let fixture = Fixture::new(name, &program);
+        let mut debuggee = launch(&fixture);
+        held_at(&mut debuggee, &fixture.path(), here(&program));
+        let (_, reset) = unwound(&mut debuggee, 1);
+        assert_eq!(reset.frame.line, line_of(&program, "def f(n):"), "{name}");
+        to_exit(&mut debuggee);
+        assert_eq!(read(&fixture), ["5"], "{name}");
+    }
+}
+
 /// a trace function can send a frame somewhere else as it is told of the line the
 /// frame was to land on. nothing was raised, and what the frame was handed as it was
 /// returned into has still to come off its stack
@@ -1358,8 +1393,9 @@ log(r)
     held_at(&mut debuggee, &fixture.path(), here(&program));
     let (_, reset) = unwound(&mut debuggee, 1);
     assert_eq!(reset.frame.line, line_of(&program, "# second"));
-    to_exit(&mut debuggee);
     // cpython binds a frame's unbound names to `None` as it is moved
+    assert_eq!(reset.emptied, Vec::<String>::new());
+    to_exit(&mut debuggee);
     assert_eq!(read(&fixture), ["(None, 12, [5, 5])"]);
 }
 
@@ -1533,6 +1569,968 @@ log(ids())
         other => panic!("expected no stop of a thread that has gone, got {other:?}"),
     }
     assert_eq!(read(&fixture), ["[None, None, None, None, 'mine']"]);
+}
+
+/// a frame on its way out can be told to go on somewhere else by a trace function, at
+/// any line it is told of. so it is told of none
+#[test]
+fn a_trace_function_is_told_of_no_line_of_a_frame_that_is_on_its_way_out() {
+    let program = format!(
+        "{LOGGING}{}",
+        MOVED_BACK.replace(
+            "ARMED",
+            "def tracer(frame, event, arg):
+    if frame.f_code is middle.__code__ and event == 'line' and frame.f_lineno == LAST: sent(frame)
+    return tracer
+sys.settrace(tracer)",
+        )
+    );
+    let fixture = Fixture::new("moved_back_by_a_tracer", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let (_, reset) = unwound(&mut debuggee, 2);
+    assert_eq!(reset.frame.function, "outer");
+    assert_eq!(read(&fixture), ["outer", "side"]);
+    to_exit(&mut debuggee);
+}
+
+/// a frame with its `return` on a line of its own, and a tool that sends it back up
+/// its body the first time it is told of that line. held in `inner`, that is on its way
+/// out
+const MOVED_BACK: &str = "
+told = []
+def sent(frame):
+    told.append(1)
+    if len(told) == 1:
+        log('sent back')
+        frame.f_lineno = BACK
+def inner():
+    y = 5  # here
+    return y
+def side():
+    log('side')  # side
+def middle():
+    side()  # back
+    if told and OWN: {}['own']
+    return (  # last
+        inner())
+def outer():
+    log('outer')
+    r = middle()
+    return r
+OWN = False
+lines = open(__file__).read().split('\\n')
+LAST = next(n + 1 for n, one in enumerate(lines) if one.endswith('# last'))
+BACK = next(n + 1 for n, one in enumerate(lines) if one.endswith('# back'))
+ARMED
+try: outer()
+except KeyError as error: log('caught', error)
+sys.settrace(None)
+log('done')
+";
+
+/// a `sys.monitoring` tool that does what [`MOVED_BACK`] says
+fn moved_back_by_a_tool(own: &str) -> String {
+    format!(
+        "{LOGGING}{}",
+        MOVED_BACK
+            .replace("OWN = False", &format!("OWN = {own}"))
+            .replace(
+                "ARMED",
+                "mon = sys.monitoring
+mon.use_tool_id(5, 'mine')
+def line(code, number):
+    if number == LAST: sent(sys._getframe(1))
+mon.register_callback(5, mon.events.LINE, line)
+mon.set_local_events(5, middle.__code__, mon.events.LINE)",
+            )
+    )
+}
+
+/// a frame a tool has sent back into its body runs as the program, and is debugged as
+/// it is
+#[test]
+fn a_frame_another_tool_sends_back_on_its_way_out_is_the_program_until_it_returns() {
+    let program = moved_back_by_a_tool("False");
+    let fixture = Fixture::new("moved_back_by_a_tool", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let side = line_of(&program, "# side");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), side)])
+        .expect("the breakpoint request was answered");
+    let id = frames(&mut debuggee)[2].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { .. }),
+        "{:?}",
+        stop.reason
+    );
+    let names: Vec<String> = frames(&mut debuggee)
+        .iter()
+        .map(|frame| frame.name().to_string())
+        .collect();
+    assert_eq!(names, ["side", "middle", "outer", "<module>"]);
+    assert_eq!(refused(&mut debuggee, 1), Unresettable::AlreadyUnwinding);
+
+    // a step goes where the program does, and the one out of the frame lands with it
+    debuggee
+        .step(stop.stop, StepKind::Out)
+        .expect("the step was taken up");
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Stepped { .. }),
+        "{:?}",
+        stop.reason
+    );
+    assert_eq!(frames(&mut debuggee)[0].name(), "middle");
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    let stop = went_on(&mut debuggee);
+    match &stop.reason {
+        StopReason::FrameReset(reset) => assert_eq!(reset.frame.function, "outer"),
+        other => panic!("expected the frame to be run again in the end, got {other:?}"),
+    }
+    to_exit(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        [
+            "outer",
+            "side",
+            "sent back",
+            "side",
+            "outer",
+            "side",
+            "done"
+        ]
+    );
+}
+
+/// what the program raises from there is the program's, and no tool raised it
+#[test]
+fn an_exception_of_a_frame_another_tool_sent_back_is_not_said_to_be_the_tools() {
+    let program = moved_back_by_a_tool("True");
+    let fixture = Fixture::new("moved_back_and_raised", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    // every raise is asked about from here, this one included
+    debuggee
+        .set_exception_breakpoints(true, false)
+        .expect("the filters were set");
+    let id = frames(&mut debuggee)[2].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let mut stop = landed(&mut debuggee);
+    // the library raises and catches its own as it writes the log
+    while matches!(&stop.reason, StopReason::Raised { error, .. } if error.message != "'own'") {
+        stop = went_on(&mut debuggee);
+    }
+    assert!(
+        matches!(&stop.reason, StopReason::Raised { .. }),
+        "{:?}",
+        stop.reason
+    );
+    let stop = went_on(&mut debuggee);
+    match &stop.reason {
+        StopReason::RestartAbandoned {
+            function,
+            why: why @ Abandoned::AnotherToolMovedAFrame { error },
+            ..
+        } => {
+            assert_eq!(function, "outer");
+            assert_eq!(error.message, "'own'");
+            assert!(why.to_string().contains("moved one of them"), "{why}");
+        }
+        other => panic!("expected the move to be said, got {other:?}"),
+    }
+    debuggee
+        .set_exception_breakpoints(false, false)
+        .expect("the filters were taken off");
+    to_exit(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        ["outer", "side", "sent back", "side", "caught 'own'", "done"]
+    );
+}
+
+/// it was sent to its return, and it gets there again by itself. the first was bpd's
+/// doing and the second is the program's, so a breakpoint on that line is hit once
+#[test]
+fn a_moved_frame_that_reaches_its_own_return_is_the_programs() {
+    let program = moved_back_by_a_tool("False");
+    let fixture = Fixture::new("moved_back_to_its_return", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let last = line_of(&program, "return (  # last");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), last)])
+        .expect("the breakpoint request was answered");
+    let id = frames(&mut debuggee)[2].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { .. }),
+        "{:?}",
+        stop.reason
+    );
+    let stack = frames(&mut debuggee);
+    assert_eq!((stack[0].name(), stack[0].line), ("middle", last));
+    assert_eq!(read(&fixture), ["outer", "side", "sent back", "side"]);
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    let stop = went_on(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::FrameReset(reset) if reset.frame.function == "outer"),
+        "{:?}",
+        stop.reason
+    );
+    to_exit(&mut debuggee);
+}
+
+/// a stop can be where the session ends: here in a child, which bpd gives up as it is
+/// forked. nothing is to be told of the line after that, and it is not waited for
+#[test]
+#[cfg(unix)]
+fn a_child_forked_from_the_landing_goes_on_with_the_program() {
+    let program = format!(
+        "{LOGGING}
+import os
+first = globals().get('first') or os.getpid()
+def g():
+    return 1  # here
+g()
+side = 'parent' if os.getpid() == first else 'child'
+if side == 'parent': os.waitpid(-1, 0)
+log(side, 'done', [sys.monitoring.get_tool(n) for n in range(6)])
+"
+    );
+    let fixture = Fixture::new("forked_at_the_landing", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    unwound(&mut debuggee, 1);
+    evaluated(&mut debuggee, "__import__('os').fork()");
+    ended(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        [
+            "child done [None, None, None, None, None, None]",
+            "parent done ['bpd', None, None, None, None, None]",
+        ]
+    );
+}
+
+/// a child of the unwinding thread that is not debugged finishes the unwind, or finds
+/// that it is lost, with nobody to tell
+#[test]
+#[cfg(unix)]
+fn a_child_nothing_debugs_whose_unwind_is_lost_goes_on_with_the_program() {
+    let program = format!(
+        "{LOGGING}
+import os
+mon = sys.monitoring
+mon.use_tool_id(5, 'mine')
+E = mon.events
+side = 'parent'
+angry = False
+def told(code, *rest):
+    if angry and code.co_name in ('f', 'g', '__del__'): raise LookupError('mine')
+def returned(code, offset, value):
+    global side, angry
+    if code.co_name == 'g' and value is None:
+        child = os.fork()
+        if child: os.waitpid(child, 0)
+        else: side, angry = 'child', True
+    told(code)
+for event in (E.LINE, E.PY_UNWIND, E.EXCEPTION_HANDLED): mon.register_callback(5, event, told)
+mon.register_callback(5, E.PY_RETURN, returned)
+mon.set_events(5, E.LINE | E.PY_UNWIND | E.EXCEPTION_HANDLED | E.PY_RETURN)
+def g():
+    one = 1  # here
+    return one
+def f():
+    return g()
+class Owner:
+    def __del__(self): f()
+lost = []
+sys.unraisablehook = lambda what: lost.append(repr(what.exc_value))
+Owner()
+angry = False
+log(side, lost, f(), [mon.get_tool(n) for n in range(1, 6)])
+"
+    );
+    let fixture = Fixture::new("lost_in_a_child", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let id = frames(&mut debuggee)[1].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let mut children = Children::default();
+    let stop = debuggee
+        .wait(&mut children)
+        .expect("the debuggee was waited on");
+    assert!(
+        matches!(&stop, Running::Stopped { stop, .. } if matches!(stop.reason, StopReason::FrameReset(_))),
+        "{stop:?}"
+    );
+    to_exit(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        [
+            "child [\"LookupError('mine')\"] 1 [None, None, None, None, 'mine']",
+            "parent [] 1 [None, None, None, None, 'mine']",
+        ]
+    );
+}
+
+/// a tool that forks once, as `g` returns what the program did not compute
+#[cfg(unix)]
+const FORKS_ON_THE_WAY: &str = "
+import os
+mon = sys.monitoring
+mon.use_tool_id(5, 'mine')
+side = 'parent'
+def returned(code, offset, value):
+    global side
+    if value is None and side == 'parent':
+        child = os.fork()  # forks
+        if child: os.waitpid(child, 0)
+        else: side = 'child'
+def g():
+    one = 1  # here
+    return one
+def f():  # first
+    a = 1
+    b = 2
+    return g()
+mon.register_callback(5, mon.events.PY_RETURN, returned)
+mon.set_local_events(5, g.__code__, mon.events.PY_RETURN)
+f()
+log(side, 'done')
+";
+
+/// a child that is debugged is held before it runs anything, wherever it was forked.
+/// its frames are half way out, which the stop says, and it lands as its parent does
+#[test]
+#[cfg(unix)]
+fn a_debugged_child_forked_on_the_way_is_held_where_it_forked_and_then_lands() {
+    let program = format!("{LOGGING}{FORKS_ON_THE_WAY}");
+    let fixture = Fixture::new("debugged_child_on_the_way", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    assert!(
+        debuggee
+            .debug_children(true)
+            .expect("the debuggee took the setting")
+    );
+    let parent = debuggee.sessions()[0];
+    let id = frames(&mut debuggee)[1].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let mut seen = Children::default();
+    let mut ask = |debuggee: &mut Debuggee, at, request| match debuggee
+        .dispatch(bpd_core::Addressed::to(at, request), &mut seen)
+        .unwrap_or_else(|error| panic!("{at} was not answered: {error}"))
+    {
+        Response::Ran(ran) => ran,
+        other => panic!("a run was answered with {other:?}"),
+    };
+    let moment = Some(std::time::Duration::from_secs(2));
+    let patient = Some(std::time::Duration::from_mins(1));
+    for _ in 0..15 {
+        if debuggee.sessions().len() > 1 {
+            break;
+        }
+        ask(&mut debuggee, parent, Request::Wait { deadline: moment });
+    }
+    let child = *debuggee
+        .sessions()
+        .iter()
+        .find(|session| **session != parent)
+        .expect("the child joined");
+    let first = line_of(&program, "# first");
+    let Running::Stopped { stop, .. } =
+        ask(&mut debuggee, child, Request::Wait { deadline: patient })
+    else {
+        panic!("the child is held")
+    };
+    match &stop.reason {
+        StopReason::Forked {
+            line, restarting, ..
+        } => {
+            assert_eq!(*line, line_of(&program, "# forks"));
+            assert_eq!(restarting.as_deref(), Some("f"));
+        }
+        other => panic!("expected the child to say it was forked, got {other:?}"),
+    }
+    let Running::Stopped { stop, .. } =
+        ask(&mut debuggee, child, Request::Run { deadline: patient })
+    else {
+        panic!("the child lands")
+    };
+    assert!(
+        matches!(&stop.reason, StopReason::FrameReset(reset) if reset.frame.line == first),
+        "{:?}",
+        stop.reason
+    );
+    let mut held = stop.stop;
+    for line in [first + 1, first + 2] {
+        debuggee
+            .dispatch(
+                bpd_core::Addressed::to(
+                    child,
+                    Request::Step {
+                        stop: held,
+                        kind: StepKind::Over,
+                        target: None,
+                    },
+                ),
+                &mut Unreported,
+            )
+            .expect("the step was taken up");
+        let Running::Stopped { stop, .. } =
+            ask(&mut debuggee, child, Request::Wait { deadline: patient })
+        else {
+            panic!("the step lands")
+        };
+        assert!(
+            matches!(&stop.reason, StopReason::Stepped { line: at, .. } if *at == line),
+            "{:?}",
+            stop.reason
+        );
+        held = stop.stop;
+    }
+    let over = ask(&mut debuggee, child, Request::Run { deadline: patient });
+    assert!(matches!(&over, Running::Ended { .. }), "{over:?}");
+    let landed = ask(&mut debuggee, parent, Request::Wait { deadline: patient });
+    assert!(
+        matches!(&landed, Running::Stopped { stop, .. } if matches!(stop.reason, StopReason::FrameReset(_))),
+        "{landed:?}"
+    );
+    let over = ask(&mut debuggee, parent, Request::Run { deadline: patient });
+    assert!(
+        matches!(&over, Running::Exited { status, .. } if status.success()),
+        "{over:?}"
+    );
+    assert_eq!(read(&fixture), ["child done", "parent done"]);
+}
+
+/// told of the line after the landing's tool was, another can raise from it. nothing of
+/// the line has run then and nothing of that frame will, and the next time through is
+/// not the time it landed
+#[test]
+fn a_line_another_tool_raised_from_at_the_landing_is_hit_the_next_time() {
+    let program = format!(
+        "{LOGGING}
+mon = sys.monitoring
+def h():
+    return 1  # here
+path = pathlib.Path(__file__).parent / 'unit.py'
+path.write_text('value = h()\\n')
+code = compile(path.read_text(), str(path), 'exec')
+raising = []
+def line(code, number):
+    if raising:
+        raising.clear()
+        raise TimeoutError
+mon.use_tool_id(1, 'mine')
+mon.register_callback(1, mon.events.LINE, line)
+mon.set_local_events(1, code, mon.events.LINE)
+for i in range(3):
+    try:
+        exec(code, dict(h=h, i=i))
+        log('ran', i)
+    except TimeoutError:
+        log('raised', i)
+"
+    );
+    let fixture = Fixture::new("raised_from_the_landing", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    unwound(&mut debuggee, 1);
+    evaluated(&mut debuggee, "h.__globals__['raising'].append(1) or 1");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(
+            1,
+            fixture.directory().join("unit.py"),
+            1,
+        )])
+        .expect("the breakpoint request was answered");
+    for i in 1..3 {
+        went_on(&mut debuggee);
+        assert_eq!(evaluated(&mut debuggee, "i"), i.to_string());
+    }
+    to_exit(&mut debuggee);
+    assert_eq!(read(&fixture), ["raised 0", "ran 1", "ran 2"]);
+}
+
+/// a function of one line that a tracer moves as it lands is where it starts, and the
+/// line is still ahead of it. so a breakpoint on it fires, and is not said not to
+#[test]
+fn a_frame_a_tracer_moves_to_where_it_starts_is_told_of_the_line() {
+    let program = "import sys
+def g():
+    return 7  # here
+def f(): return g()  # line
+seen = []
+def tracer(frame, event, arg):
+    if frame.f_code is f.__code__ and event == 'line':
+        seen.append(1)
+        if len(seen) == 2: frame.f_lineno = frame.f_lineno
+    return tracer
+sys.settrace(tracer)
+f()
+sys.settrace(None)
+";
+    let fixture = Fixture::new("moved_to_where_it_starts", program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(program));
+    let line = line_of(program, "# line");
+    debuggee
+        .set_breakpoints(vec![SourceBreakpoint::at(1, fixture.path(), line)])
+        .expect("the breakpoint request was answered");
+    let (_, reset) = unwound(&mut debuggee, 1);
+    assert_eq!(reset.unannounced, Vec::<u32>::new());
+    let stop = went_on(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { .. }),
+        "{:?}",
+        stop.reason
+    );
+    assert_eq!(frames(&mut debuggee)[0].name(), "f");
+    to_exit(&mut debuggee);
+}
+
+/// the thread that ended would have waited where its finaliser does, with nobody
+/// waiting for it. a fork does not wait for it either, and nor does the main thread
+#[test]
+#[cfg(unix)]
+fn a_finaliser_of_a_thread_that_ended_on_the_way_keeps_nobody_waiting() {
+    let program = format!(
+        "{LOGGING}{ENDS_ITS_THREAD}
+mutex = _thread.allocate_lock()
+begun = []
+class Held:
+    def __del__(self):
+        begun.append(1)
+        with mutex: log('finalised')
+def g():
+    held = Held()
+    one = 1  # here
+    return one
+def f():
+    return g()
+mutex.acquire()
+_thread.start_new_thread(f, ())
+while not begun: time.sleep(0.01)
+child = os.fork()
+if not child: os._exit(0)
+os.waitpid(child, 0)
+log('forked')
+mutex.release()
+until = time.monotonic() + 30
+while any(ids()[:4]) and time.monotonic() < until: time.sleep(0.01)
+while len(open(pathlib.Path(__file__).parent / 'ran.txt').readlines()) < 2 and time.monotonic() < until: time.sleep(0.01)
+log(ids())
+"
+    );
+    let fixture = Fixture::new("ended_with_a_finaliser", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let id = frames(&mut debuggee)[1].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    ended_while_going(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        ["forked", "finalised", "[None, None, None, None, 'mine']"]
+    );
+}
+
+/// a tool that ends any thread that is on its way out of `g` for a restart, having
+/// had bpd told of nothing
+#[cfg(unix)]
+const ENDS_ITS_THREAD: &str = "
+import _thread, os, time
+mon = sys.monitoring
+mon.use_tool_id(5, 'mine')
+E = mon.events
+ending = []
+OF_ALL = FORKS = False
+def told(code, *rest):
+    if _thread.get_ident() in ending and (OF_ALL or code.co_name in 'fg'): raise SystemExit
+def returned(code, offset, value):
+    if code.co_name == 'g' and value is None:
+        child = FORKS and os.fork()
+        if child: os.waitpid(child, 0)
+        else:
+            if FORKS: _thread.start_new_thread(rest, ())
+            ending.append(_thread.get_ident())
+    told(code)
+for event in (E.LINE, E.PY_UNWIND, E.EXCEPTION_HANDLED): mon.register_callback(5, event, told)
+mon.register_callback(5, E.PY_RETURN, returned)
+mon.set_events(5, E.LINE | E.PY_UNWIND | E.EXCEPTION_HANDLED | E.PY_RETURN)
+def ids(): return [mon.get_tool(n) for n in range(1, 6)]
+";
+
+/// cpython takes `INSTRUCTION` from a tool that has it on a code object when a second
+/// tool joins it there, and the landing's is one that joins
+#[test]
+fn the_instructions_another_tool_is_told_of_are_not_lost_to_a_second_tool() {
+    let program = format!(
+        "{LOGGING}
+mon = sys.monitoring
+mon.use_tool_id(3, 'mine')
+seen = set()
+mon.register_callback(3, mon.events.INSTRUCTION, lambda code, offset: seen.add(code.co_name))
+def g():
+    one = 1  # here
+    return one
+def f():
+    return g()
+for one in (f, g): mon.set_local_events(3, one.__code__, mon.events.INSTRUCTION)
+f()
+seen.clear()
+f()
+log(sorted(seen))
+"
+    );
+    let fixture = Fixture::new("instructions_of_another", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    unwound(&mut debuggee, 1);
+    to_exit(&mut debuggee);
+    assert_eq!(read(&fixture), ["['f', 'g']"]);
+}
+
+/// bpd's own attribute breakpoints are what it is told of by `INSTRUCTION`, in the
+/// frame that is run again and in the ones that were above it
+#[test]
+fn an_attribute_breakpoint_is_hit_in_the_frames_that_were_run_again() {
+    let program = "class Box:
+    x: int = 0  # declared
+box = Box()
+def g():
+    one = 1  # here
+    box.x = one  # first
+    return one
+def f():
+    r = g()
+    box.x = r  # second
+    return r
+f()
+";
+    let fixture = Fixture::new("attributes_run_again", program);
+    let mut debuggee = launch(&fixture);
+    let watched = SourceBreakpoint {
+        access: Some(WatchAccess::Write),
+        ..SourceBreakpoint::at(2, fixture.path(), line_of(program, "# declared"))
+    };
+    debuggee
+        .set_breakpoints(vec![
+            SourceBreakpoint::at(1, fixture.path(), here(program)),
+            watched,
+        ])
+        .expect("the breakpoint request was answered");
+    went_on(&mut debuggee);
+    unwound(&mut debuggee, 1);
+    // setting them again would have them all told of again
+    let stop = went_on(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::Breakpoint { .. }),
+        "{:?}",
+        stop.reason
+    );
+    for marker in ["# first", "# second"] {
+        let stop = went_on(&mut debuggee);
+        assert!(
+            matches!(&stop.reason, StopReason::AttributeAccess { line, .. } if *line == line_of(program, marker)),
+            "{marker}: {:?}",
+            stop.reason
+        );
+    }
+    to_exit(&mut debuggee);
+}
+
+/// two threads on their way out through the same functions each have a tool of their
+/// own armed there, and an event of one is told to both
+#[test]
+fn two_threads_can_be_on_their_way_out_of_the_same_functions() {
+    let program = format!(
+        "{LOGGING}import threading, time
+def inner():
+    y = 5  # here
+    return y
+def middle():
+    return (  # last
+        inner())
+def outer():
+    r = middle()
+    return r
+def returned(code, offset, value):
+    if value is None and code.co_name in ('inner', 'middle'): time.sleep(0.3)
+mon = sys.monitoring
+mon.use_tool_id(5, 'mine')
+mon.register_callback(5, mon.events.PY_RETURN, returned)
+mon.set_events(5, mon.events.PY_RETURN)
+threads = [threading.Thread(target=outer) for _ in 'ab']
+for one in threads: one.start()
+for one in threads: one.join()
+"
+    );
+    let fixture = Fixture::new("two_on_their_way", &program);
+    let mut debuggee = launch(&fixture);
+    let at = |line| vec![SourceBreakpoint::at(1, fixture.path(), line)];
+    debuggee
+        .set_breakpoints(at(here(&program)))
+        .expect("the breakpoint request was answered");
+    let first = went_on(&mut debuggee);
+    let second = landed(&mut debuggee);
+    debuggee
+        .set_breakpoints(at(line_of(&program, "# last")))
+        .expect("the breakpoint request was answered");
+    for stop in [first.stop, second.stop] {
+        let again = debuggee
+            .restart_frame(FrameId { stop, depth: 2 }, Again::InPlace)
+            .expect("the restart was answered");
+        assert!(matches!(again, Restarted::Unwinding(_)), "{again:?}");
+    }
+    for _ in 0..2 {
+        let stop = landed(&mut debuggee);
+        assert!(
+            matches!(&stop.reason, StopReason::FrameReset(reset) if reset.frame.function == "outer"),
+            "{:?}",
+            stop.reason
+        );
+    }
+    debuggee
+        .set_breakpoints(Vec::new())
+        .expect("the breakpoint set was cleared");
+    to_exit(&mut debuggee);
+}
+
+/// a program whose tool does something of its own as `g` returns what it did not
+/// compute, and what `f` was called with after it
+#[cfg(unix)]
+fn meddling(before: &str, does: &str) -> String {
+    format!(
+        "{LOGGING}
+import _thread, atexit, os
+mon = sys.monitoring
+mon.use_tool_id(5, 'mine')
+def returned(code, offset, value):
+    global side
+    if value is None and code.co_name == 'g' and side == 'parent':
+        {does}
+side = 'parent'
+mon.register_callback(5, mon.events.PY_RETURN, returned)
+mon.set_events(5, mon.events.PY_RETURN)
+{before}
+def g():
+    one = 1  # here
+    return one
+def f(p):
+    log(side, p)
+    r = g()
+    s = lambda: r
+    log(side, p, s())
+f('arg')
+"
+    )
+}
+
+/// a thread's dictionary has what lets go of an unwind if the thread ends in one. a
+/// fork clears those of the threads the child does not have, on the thread that forked
+#[test]
+#[cfg(unix)]
+fn a_child_forked_on_the_way_is_not_taken_for_another_thread_that_ended() {
+    let program = meddling(
+        "def quick():
+    two = 2  # there
+    return two
+def slow():
+    quick()
+    done.release()
+    never.acquire()
+done, never = _thread.allocate_lock(), _thread.allocate_lock()
+done.acquire(), never.acquire()
+_thread.start_new_thread(slow, ())
+done.acquire()",
+        "child = os.fork()
+        if child: os.waitpid(child, 0)
+        else:
+            side = 'child'
+            log('kept', mon.get_tool(4) is not None)",
+    );
+    let fixture = Fixture::new("beside_a_landed_thread", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), line_of(&program, "# there"));
+    // `slow` lands, and its thread lives on
+    unwound(&mut debuggee, 1);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let id = frames(&mut debuggee)[1].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let stop = debuggee
+        .wait(&mut Children::default())
+        .expect("the debuggee was waited on");
+    assert!(
+        matches!(&stop, Running::Stopped { stop, .. } if matches!(stop.reason, StopReason::FrameReset(_))),
+        "{stop:?}"
+    );
+    to_exit(&mut debuggee);
+    let said = read(&fixture);
+    let of = |side: &str| -> Vec<&String> {
+        said.iter().filter(|line| line.starts_with(side)).collect()
+    };
+    assert_eq!(of("kept"), ["kept True"], "the id the child is to land on");
+    assert_eq!(of("child"), ["child arg", "child arg 1"]);
+    assert_eq!(of("parent"), ["parent arg", "parent arg", "parent arg 1"]);
+}
+
+/// a program can ask for its `atexit` functions while it is running, and what bpd does
+/// before an exit is one of them
+#[test]
+#[cfg(unix)]
+fn exit_functions_called_on_the_way_do_not_take_the_frame_from_it() {
+    let program = meddling("", "atexit._run_exitfuncs()");
+    let fixture = Fixture::new("exit_functions_on_the_way", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let (_, reset) = unwound(&mut debuggee, 1);
+    assert_eq!(reset.frame.function, "f");
+    to_exit(&mut debuggee);
+    assert_eq!(read(&fixture), ["parent arg", "parent arg", "parent arg 1"]);
+}
+
+/// something can write to the target's locals while the frames above it return, and it
+/// is run again with none of its own bound all the same
+#[test]
+#[cfg(unix)]
+fn a_local_given_to_the_frame_on_the_way_is_not_bound_when_it_lands() {
+    let program = meddling(
+        "",
+        "sys._getframe(1).f_back.f_locals.update({'r': 'captured', 's': 'plain'})",
+    );
+    let fixture = Fixture::new("written_on_the_way", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let (_, reset) = unwound(&mut debuggee, 1);
+    assert_eq!(reset.emptied, ["s", "r"]);
+    assert_eq!(evaluated(&mut debuggee, "len(locals())"), "1");
+    to_exit(&mut debuggee);
+    assert_eq!(read(&fixture), ["parent arg", "parent arg", "parent arg 1"]);
+}
+
+/// what the frames held is finalised as it would have been: before the program is
+/// over, and before whatever joins the thread goes on. a file is, which writes what it
+/// was given without running anything the tool could raise from
+#[test]
+#[cfg(unix)]
+fn what_an_unwind_held_is_finalised_when_a_tool_ends_the_program() {
+    for (name, begins, says) in [
+        ("the_program", "f()\n", vec![]),
+        (
+            "a_thread",
+            "_thread.start_joinable_thread(f).join()\nlog(OUT.read_text())\n",
+            vec!["all of it"],
+        ),
+    ] {
+        let program = format!(
+            "{LOGGING}{ENDS_ITS_THREAD}
+OF_ALL = True
+OUT = pathlib.Path(__file__).parent / 'held.txt'
+def g():
+    held = OUT.open('w')
+    held.write('all of it')
+    one = 1  # here
+    return one
+def f():
+    return g()
+{begins}"
+        );
+        let fixture = Fixture::new(&format!("held_when_{name}_ended"), &program);
+        let mut debuggee = launch(&fixture);
+        held_at(&mut debuggee, &fixture.path(), here(&program));
+        let id = frames(&mut debuggee)[1].id;
+        debuggee
+            .restart_frame(id, Again::InPlace)
+            .expect("the restart was answered");
+        let ran = debuggee
+            .wait(&mut Unreported)
+            .expect("the debuggee was waited on");
+        assert!(matches!(ran, Running::Exited { .. }), "{name}: {ran:?}");
+        let held = std::fs::read_to_string(fixture.path().with_file_name("held.txt"))
+            .expect("the program made the file");
+        assert_eq!(held, "all of it", "{name}");
+        let logged: Vec<String> = if says.is_empty() {
+            Vec::new()
+        } else {
+            read(&fixture)
+        };
+        assert_eq!(logged, says, "{name}");
+    }
+}
+
+/// the only thread of a forked child is the one that forked, and it can end like any
+/// other. bpd has no id of its own there, and asks nothing of it
+#[test]
+#[cfg(unix)]
+fn a_thread_of_a_child_that_ends_on_the_way_gives_its_tool_id_back() {
+    let program = format!(
+        "{LOGGING}{ENDS_ITS_THREAD}
+FORKS = True
+sys.unraisablehook = lambda what: log('unraisable', repr(what.exc_value))
+def rest():
+    until = time.monotonic() + 30
+    while any(ids()[:4]) and time.monotonic() < until: time.sleep(0.01)
+    log('child', ids())
+    os._exit(0)
+def g():
+    one = 1  # here
+    return one
+over = []
+def f():
+    over.append(g())
+_thread.start_new_thread(f, ())
+while not over: time.sleep(0.01)
+log('parent', ids())
+"
+    );
+    let fixture = Fixture::new("ended_in_a_child", &program);
+    let mut debuggee = launch(&fixture);
+    held_at(&mut debuggee, &fixture.path(), here(&program));
+    let id = frames(&mut debuggee)[1].id;
+    debuggee
+        .restart_frame(id, Again::InPlace)
+        .expect("the restart was answered");
+    let mut children = Children::default();
+    let stop = debuggee
+        .wait(&mut children)
+        .expect("the debuggee was waited on");
+    assert!(
+        matches!(&stop, Running::Stopped { stop, .. } if matches!(stop.reason, StopReason::FrameReset(_))),
+        "{stop:?}"
+    );
+    to_exit(&mut debuggee);
+    assert_eq!(
+        read(&fixture),
+        [
+            "child [None, None, None, None, 'mine']",
+            "parent [None, None, None, None, 'mine']"
+        ]
+    );
 }
 
 /// a jump is not told of the line it goes to, but a function written on one line is
@@ -2659,6 +3657,30 @@ fn went_on(debuggee: &mut Debuggee) -> Stop {
     {
         Running::Stopped { stop, .. } => stop,
         other => panic!("expected a stop, got {other:?}"),
+    }
+}
+
+/// let the program go, which forks and ends
+#[cfg(unix)]
+fn ended(debuggee: &mut Debuggee) {
+    match debuggee
+        .run(&mut Children::default())
+        .expect("the debuggee was resumed")
+    {
+        Running::Exited { status, .. } => assert!(status.success(), "it exited with {status}"),
+        other => panic!("expected the program to exit, got {other:?}"),
+    }
+}
+
+/// the same, of one that has been let go
+#[cfg(unix)]
+fn ended_while_going(debuggee: &mut Debuggee) {
+    match debuggee
+        .wait(&mut Children::default())
+        .expect("the debuggee was waited on")
+    {
+        Running::Exited { status, .. } => assert!(status.success(), "it exited with {status}"),
+        other => panic!("expected no stop of a thread that has gone, got {other:?}"),
     }
 }
 

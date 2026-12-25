@@ -316,6 +316,7 @@ fn reset(python: Python<'_>) -> PyResult<()> {
     crate::children::announce(python, false)?;
     crate::forks::debug_children(false);
     crate::pause::cancel();
+    crate::unwinds::forget_the_landings();
     session::refresh_events(python)
 }
 

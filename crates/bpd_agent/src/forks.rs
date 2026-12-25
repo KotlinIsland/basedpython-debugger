@@ -320,6 +320,7 @@ fn hold_where_it_forked(python: Python<'_>) -> PyResult<()> {
             parent: parent_process(),
             file,
             line,
+            restarting: crate::unwinds::part_way_through(python)?,
         },
     )
 }

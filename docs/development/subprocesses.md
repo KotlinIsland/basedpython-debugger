@@ -804,7 +804,10 @@ process:
     free-threaded 3.14: in `after_in_child` the python frame chain of the
     `os.fork()` caller is intact and `sys.monitoring.get_tool` still names this
     tool — so the child has a stack to walk and a breakpoint table it inherited,
-    and the line that forked is where it is held
+    and the line that forked is where it is held. one forked in the middle of
+    [a restart](jumps.md#the-other-tools-of-a-program) is held there too, and its stop
+    names the function that was being restarted, because until it lands its frames are
+    where the restart sent them
 
 the reason is `StopReason::Forked`, carrying the file, the line and the
 **parent's pid**. it is the child's `Entry`: nothing of the child has run. the

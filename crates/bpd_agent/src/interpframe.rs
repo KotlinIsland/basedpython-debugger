@@ -639,7 +639,7 @@ def depths():
 
 
 def inner(scan):
-    return scan(sys._getframe(1))
+    return scan(sys._getframe(0), sys._getframe(1))
 
 
 def by_call(scan):
@@ -651,7 +651,7 @@ def by_star(*scan):
 
 
 def driven(scan):
-    yield scan(sys._getframe(1))
+    yield scan(sys._getframe(0), sys._getframe(1))
 
 
 def by_send(scan):
@@ -738,31 +738,60 @@ fn calibrate_position(python: Python<'_>, layout: Layout) -> PyResult<Option<Pos
         return Ok(None);
     };
 
+    let Some(return_offset) = calibrate_return_offset(python, layout, depth, probe)? else {
+        return Ok(None);
+    };
+    Ok(Some(Position {
+        instr_ptr: *instr_ptr,
+        return_offset,
+        depth,
+    }))
+}
+
+/// the `uint16_t` of the header that is `return_offset`, matched in the three
+/// frames of [`POSITION_PROBE`] that are in the middle of a call
+fn calibrate_return_offset<'py>(
+    python: Python<'py>,
+    layout: Layout,
+    depth: Depth,
+    probe: impl Fn(&str) -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<Option<usize>> {
     let scan = pyo3::types::PyCFunction::new_closure(
         python,
         Some(c"scan"),
         None,
         move |arguments: &Bound<'_, pyo3::types::PyTuple>,
               _: Option<&Bound<'_, PyDict>>|
-              -> PyResult<Vec<usize>> { going_on(&layout, depth, &arguments.get_item(0)?) },
+              -> PyResult<Option<Vec<usize>>> {
+            let (called, caller) = (arguments.get_item(0)?, arguments.get_item(1)?);
+            // a call that went out to native code writes no `return_offset`, and
+            // `CALL_FUNCTION_EX` does that whenever a tool is told of calls, as
+            // `cProfile` is. what is in the field then is left from before
+            if called_directly(&called, &caller)? != Ok(true) {
+                return Ok(None);
+            }
+            Ok(Some(going_on(&layout, depth, &caller)?))
+        },
     )?;
-    let called: Vec<usize> = probe("by_call")?.call1((&scan,))?.extract()?;
-    let starred: Vec<usize> = probe("by_star")?.call1((&scan,))?.extract()?;
-    let sent: Vec<usize> = builtins
+    let called: Option<Vec<usize>> = probe("by_call")?.call1((&scan,))?.extract()?;
+    let starred: Option<Vec<usize>> = probe("by_star")?.call1((&scan,))?.extract()?;
+    let sent: Option<Vec<usize>> = python
+        .import("builtins")?
         .call_method1("next", (probe("by_send")?.call1((&scan,))?,))?
         .extract()?;
-    let all: Vec<usize> = called
-        .into_iter()
-        .filter(|at| starred.contains(at) && sent.contains(at))
+    let said: Vec<Vec<usize>> = [called, starred, sent].into_iter().flatten().collect();
+    let Some((first, others)) = said.split_first() else {
+        return Ok(None);
+    };
+    let all: Vec<usize> = first
+        .iter()
+        .copied()
+        .filter(|at| others.iter().all(|other| other.contains(at)))
         .collect();
     let [return_offset] = all.as_slice() else {
         return Ok(None);
     };
-    Ok(Some(Position {
-        instr_ptr: *instr_ptr,
-        return_offset: *return_offset,
-        depth,
-    }))
+    Ok(Some(*return_offset))
 }
 
 /// what the header of a suspended probe held, and what it should say
