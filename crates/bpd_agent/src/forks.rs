@@ -9,7 +9,8 @@
 //!   registered and still firing
 //! - the breakpoint table, the code registry and the stop registry, because
 //!   they are memory
-//! - **the file descriptors of the control connection**, both of them
+//! - **the file descriptors of the control connection**, and of the pair its reader is
+//!   woken through
 //!
 //! and what it does not inherit is the thread that reads that connection. so a
 //! forked child would be an armed debuggee that can write to the session socket
@@ -33,8 +34,9 @@
 //!
 //! it is **not** debugged, and nothing pretends otherwise. the report the
 //! parent already makes for `os.fork` is what says so, and closing this hole is
-//! what makes that report true rather than merely quiet. debugging a forked
-//! child is designed in `scratch.subprocess.md` and is not this
+//! what makes that report true rather than merely quiet. a child that is to be debugged
+//! gives the session up just the same, and then opens one of its own — see
+//! [`DEBUGGING_CHILDREN`]
 //!
 //! ## why `os.register_at_fork` and not `pthread_atfork`
 //!
@@ -46,7 +48,7 @@
 //! state the fork left them, and this handler's whole job — `set_local_events`,
 //! `set_events`, `register_callback`, `free_tool_id` — is calls into the
 //! interpreter that need the GIL held by the calling thread. a handler there
-//! could close the descriptors and nothing else, which would leave the child
+//! could not take the events off, which would leave the child
 //! armed
 //!
 //! cpython runs `after_in_child` from `PyOS_AfterFork_Child`, **after**
@@ -54,10 +56,15 @@
 //! before `os.fork()` returns to python. measured on 3.13, 3.14, 3.15 and a
 //! free-threaded 3.14: the handler sees one thread, runs attached to the
 //! interpreter, and finds the tool id and the local events exactly as the
-//! parent left them. so there is no window in which the child can reach a
-//! breakpoint while it is still armed, and there is no ordering to guess at —
-//! `pthread_atfork` handlers run in an order relative to cpython's own that
-//! nothing specifies
+//! parent left them. in a program bpd started nothing of the program's runs before
+//! it, because the agent registers first. one bpd attached to can have registered
+//! handlers of its own, which reach their breakpoints while the child is still armed
+//!
+//! so two things are `pthread_atfork` handlers' all the same, because they need nothing
+//! of the interpreter: taking the agent's own threads off the process, which has to be
+//! the last thing done before the copy — see [`at_the_copy`] — and saying in the copy
+//! that it has no session, which has to be the first thing done in it — see
+//! [`in_the_copy`]
 //!
 //! ## what this relies on being safe in a forked child
 //!
@@ -67,14 +74,18 @@
 //! - **the interpreter.** it is attached to the only surviving thread — the
 //!   GIL, on a build that has one — and cpython's own locks have been
 //!   reinitialised, which is what `PyOS_AfterFork_Child` is for. every python
-//!   object this handler calls was resolved at attach, so nothing here looks a
-//!   name up or imports anything
+//!   object this handler calls was resolved at attach, so it imports nothing. a child
+//!   forked while its parent was being given back is the exception, and what that
+//!   imports, `os` and `sys`, is there already
 //! - **no lock, anywhere.** a fork keeps only the calling thread, so a lock
 //!   another thread held at the instant of the fork is one the child's copy
 //!   would wait on for ever. on a gil build the forking thread holds the GIL
-//!   and so does every program thread that could be holding one of these, which
-//!   keeps them apart; on a free-threaded build nothing does, and free-threaded
-//!   builds are a first-class target rather than a variant to argue around. so
+//!   and so does nearly every program thread that could be holding one of these, which
+//!   keeps them apart, but not one that takes a lock with the GIL given back, as
+//!   [`crate::stream::flush`] and a thread parking in [`crate::world`] do; on a free-threaded build nothing does, and free-threaded
+//!   builds are a first-class target rather than a variant to argue around. and the
+//!   agent's own reader, which is there at the copy while a thread is held, never has
+//!   the GIL on any build. so
 //!   the descriptors are closed by number, the code objects to disarm come from
 //!   [`crate::events`]'s published snapshot, and the session's own state —
 //!   the writing end, the reader, the stop registry — is **replaced** cell by
@@ -90,9 +101,7 @@
 //! ## a child of a child
 //!
 //! the handler is inherited too, and it is idempotent: the second run finds the
-//! session already given up and returns. that is [`crate::attach::detach`]'s
-//! answer rather than a flag of this module's, so there is one place that
-//! decides whether this process still owns a session
+//! session already given up and returns, on [`crate::attach::detach`]'s answer
 //!
 //! ## the parent is not left changed either
 //!
@@ -104,23 +113,35 @@
 //! `warnings.catch_warnings(record=True)`, which makes it a parity violation
 //! rather than a line of output
 //!
-//! so the reader thread is not on the process while it forks. `before` stands
-//! it down and `after_in_parent` starts it again, and
+//! so the reader thread is not on the process while it is copied. it stands down inside
+//! `fork()` itself and `after_in_parent` starts it again, and
 //! `a_program_that_forks_records_exactly_the_warnings_it_would_have` in
 //! `crates/bpd/tests/launch_parity.rs` compares what the program itself
 //! recorded, both ways. what the window costs is
-//! [`crate::attach::stand_down`]'s to state. the thread that writes the trace
-//! stream of [`crate::stream`] is a second thread of the agent's and the one
-//! that answers a running program in [`crate::unheld`] is a third, and both go
-//! the same way in the same handlers
+//! [`crate::attach::stand_down_for_a_fork`]'s to state. the thread that writes the trace
+//! stream of [`crate::stream`] is a second thread of the agent's and goes the same way.
+//! the one that answers a running program in [`crate::unheld`] is a third, and is stood
+//! down by `before`, because it can be waiting for the GIL and only python can give that
+//! back
+//!
+//! not in `before`, for the first two, because a fork can wait **after** it for a thread
+//! the reader is what lets go: cpython takes the import lock then, and a program bpd
+//! attached to has its own `before` handlers run then. measured with a thread held inside
+//! an import, and with one held at a breakpoint in such a handler: the resume was never
+//! read, and the program stayed as it was for ever
+//!
+//! that is not enough by itself, because a program bpd attached to has its own
+//! `after_in_parent` handlers run before the agent's as well, and they can wait for a held
+//! thread just as well. so the reader is not taken off while a thread is held, and is put
+//! back for one that is held while it is off — see [`Held`]
 //!
 //! the three handlers compose in one direction only, and it is the one cpython
 //! decides: a fork runs every `before` handler, then either the child's
-//! handlers or the parent's, never both. so the child never starts a reader, and
+//! handlers or the parent's, never both. so the child never puts back its parent's reader, and
 //! what `before` stood down is put back by the parent's half alone
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bpd_core::StopReason;
 use pyo3::prelude::*;
@@ -168,19 +189,82 @@ thread_local! {
     /// was decided is kept on it. a count, because a `before` handler of the
     /// program's can fork too
     static STOOD_DOWN: Cell<usize> = const { Cell::new(0) };
+
+    /// how many forks of python's this thread is inside, session or none
+    static FORKING: Cell<usize> = const { Cell::new(0) };
+
+    /// whether [`at_the_copy`] took the reader and the stream's writer off the process
+    /// for a fork this thread has yet to come out of
+    static OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// how many threads are held, or on their way to be
+static HOLDING: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// how many of [`HOLDING`] are this thread, which can be held again by what it is
+    /// asked to evaluate while it is held
+    static HOLDING_THIS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// a thread that is held, or on its way to be, which only the reader can let go
+///
+/// so while there is one the reader is on the process, fork or no fork, and the
+/// stream's writer with it, which the thread waits for before it is held. a fork can be
+/// waiting for the held thread: a `before` handler, an `after_in_parent` one that runs
+/// ahead of the agent's, or cpython itself for the import lock
+///
+/// the program loses nothing by it. what a fork takes the agent's threads off for is
+/// the warning about there being others, and a held thread is another of the program's
+/// own. the one held inside its own fork is not at the copy, which takes them off
+/// again
+///
+/// the thread that answers a running program is not put back, because it could not be
+/// taken off again without the GIL. what it was still to answer is answered by the held
+/// thread instead — see [`crate::unheld::taken_over`]
+pub(crate) struct Held(());
+
+impl Held {
+    pub(crate) fn begin() -> Self {
+        // counted before the threads are looked for: a fork that takes them off
+        // later sees this, and one that already has is what the rest is for
+        HOLDING.fetch_add(1, Ordering::SeqCst);
+        HOLDING_THIS.set(HOLDING_THIS.get() + 1);
+        attach::read_for_a_held_thread();
+        stream::write_for_a_held_thread();
+        Self(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HOLDING.fetch_sub(1, Ordering::SeqCst);
+        HOLDING_THIS.set(HOLDING_THIS.get() - 1);
+    }
+}
+
+/// whether any thread is held
+pub(crate) fn holding() -> bool {
+    HOLDING.load(Ordering::SeqCst) > 0
+}
+
+/// whether any thread but this one is held
+pub(crate) fn holding_another() -> bool {
+    HOLDING.load(Ordering::SeqCst) > HOLDING_THIS.get()
 }
 
 /// arrange for a fork to change nothing the program can see, and for a forked
 /// child to stop being a debuggee
 ///
-/// called once, from the agent's entry point, after the connection is up and
-/// before the program runs — a program that forks in its first statement is one
-/// this has to have been ready for
+/// in a program bpd started this is called from the agent's entry point, after the
+/// connection is up and before the program runs — a program that forks in its first
+/// statement is one this has to have been ready for
 ///
 /// all three handlers go on in one call, so cpython holds them in one place and
 /// their order relative to each other is its own: `before` handlers run in
-/// reverse registration order, which puts this one **last**, nearest the fork,
-/// and the two `after` ones run in registration order, which puts them first
+/// reverse registration order, which puts this one **last** there, nearest the fork,
+/// and the two `after` ones run in registration order, which puts them first. in one bpd
+/// attached to, what the program registered before that is nearer the fork on both sides
 pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     // a program bpd attached to again already has them: `os.register_at_fork`
     // has no way to take one off, and a second set would give the session up
@@ -191,6 +275,9 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     if REGISTERED.load(Ordering::SeqCst) {
         return Ok(());
     }
+    // first, because it is the one that can fail and be asked for again: a second of these
+    // finds nothing left to do
+    register_at_the_copy()?;
     let arguments = PyDict::new(python);
     arguments.set_item("before", wrap_pyfunction!(going_to_fork, python)?)?;
     arguments.set_item("after_in_parent", wrap_pyfunction!(forked, python)?)?;
@@ -207,29 +294,109 @@ pub(crate) fn install(python: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
-/// this process is about to fork, and the agent must not be a thread on it
+/// have the C library call [`at_the_copy`] and [`in_the_copy`] inside every `fork()` of
+/// this process
+fn register_at_the_copy() -> std::io::Result<()> {
+    // SAFETY: it keeps two functions that live as long as the agent does, which cpython
+    // never unloads
+    #[expect(unsafe_code, reason = "`pthread_atfork` is only reached through C")]
+    let failed = unsafe { libc::pthread_atfork(Some(at_the_copy), None, Some(in_the_copy)) };
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(failed))
+    }
+}
+
+/// the process is about to be copied, and the agent must not be a thread on it
 ///
-/// the GIL is held for the whole of the first two and is deliberately **not**
-/// given back. everything they reach is a socket write and a `pthread_join`,
-/// none of which needs the interpreter — so releasing it would only add a wait
-/// for the GIL inside `os.fork()` that a bare run of the program does not have,
-/// and a C extension holding the GIL somewhere else would then be able to hold
-/// the program's fork up
+/// on the thread that is forking, inside `fork()`. it has every lock cpython takes for a
+/// fork by then, and the program's `before` handlers have all run, so there is nothing
+/// left for the fork to wait for that the reader would have to be there to bring about
 ///
-/// the third is the one that can need it back, and only when an answer about
-/// the process is in flight on it: that thread is waiting for the GIL this one
-/// holds, and joining it without letting go would be the debugger deadlocking
-/// a program that forked at the wrong moment. see
-/// [`crate::unheld::stand_down`], which keeps the GIL whenever nothing is in
-/// flight — which is every fork of a session that never asked anything of a
-/// running program
+/// the interpreter is as those locks leave it, and nothing here needs it: what is reached
+/// is a socket write and a `pthread_join`
 ///
-/// see [`crate::attach::stand_down`] for what a request arriving between here
-/// and [`forked`] does, which is: wait in the kernel's receive buffer and be
-/// read afterwards
+/// a `fork()` that is not one of python's own, which is how `subprocess` can start a child
+/// on macos, is left alone. cpython counts no threads for one and calls no handler after
+/// it. one made inside a fork of python's, by a handler of the program's, cannot be told
+/// from that fork's own, so this can run more than once for one. it is counted the first
+/// time, and takes the threads off each time: a thread held in between has them put back
+extern "C" fn at_the_copy() {
+    if STOOD_DOWN.get() == 0 {
+        return;
+    }
+    let first = !OFF.replace(true);
+    attach::stand_down_for_a_fork(first);
+    stream::stand_down(first);
+}
+
+/// whether this process is a copy that still has what is its parent's to give up
+///
+/// a copy python made comes to [`gave_up_the_session`], and until it does an attach would
+/// open a session for that to end. one C code made never does, so it is only this when
+/// there was a session, open or being given back, to inherit
+static A_COPY: AtomicBool = AtomicBool::new(false);
+
+/// this process is the copy, and has no session from its first instruction
+///
+/// [`gave_up_the_session`] is what gives the session up, and a program bpd attached to has
+/// `after_in_child` handlers of its own that run before it. one that reached a breakpoint
+/// reported it on the parent's connection and was held with nobody to let it go, and one
+/// that forked again had the parent's requests read here
+///
+/// the forks this thread was inside go with it: their other halves run in the parent, and
+/// one of the copy's own would have been taken for theirs, and put back a reader
+///
+/// stores and nothing else, because the C library calls this before cpython has put its
+/// runtime back together
+extern "C" fn in_the_copy() {
+    // what a copy was still to give up, one of its own has too
+    let to_give_up =
+        a_copy() || FORKING.get() > 0 || attach::in_session() || crate::running::giving_back();
+    A_COPY.store(to_give_up, Ordering::SeqCst);
+    STOOD_DOWN.set(0);
+    OFF.set(false);
+    crate::world::does_not_park();
+    // none of the agent's threads came through the fork, and a count that said one had
+    // could end this process while the program is running
+    crate::own_thread::abandon();
+    // nor did the thread of a give-back, under way or over: an attach would join it
+    crate::running::abandon();
+    // the threads that were held are the parent's, but for this one
+    HOLDING.store(HOLDING_THIS.get(), Ordering::SeqCst);
+    if !to_give_up {
+        // there is no session, and nothing will come to say so. a fork of python's that
+        // another thread was inside is still counted in what the last one left, and that
+        // thread is not here to end it
+        attach::detach();
+    }
+}
+
+/// see [`A_COPY`]
+pub(crate) fn a_copy() -> bool {
+    A_COPY.load(Ordering::SeqCst)
+}
+
+/// a session is being opened in this process, whatever it was copied from
+pub(crate) fn not_a_copy() {
+    A_COPY.store(false, Ordering::SeqCst);
+}
+
+/// this process is about to fork, and the thread that answers a running program goes
+///
+/// the reader and the stream's writer go later — see [`at_the_copy`]
+///
+/// the GIL is given back only when an answer about the process is in flight: that thread
+/// is waiting for the GIL this one holds, and joining it without letting go would be the
+/// debugger deadlocking a program that forked at the wrong moment. otherwise it is kept,
+/// because releasing it would add a wait for the GIL inside `os.fork()` that a bare run of
+/// the program does not have, and a C extension holding the GIL somewhere else would then
+/// be able to hold the program's fork up. see [`crate::unheld::stand_down`]
 #[pyfunction]
 fn going_to_fork(python: Python<'_>) {
     let _ours = crate::catches::ours();
+    FORKING.set(FORKING.get() + 1);
     // a session that is over is not stood down for. the threads that are ending it can
     // still be on the process, and a forked child that gave its session up must take no
     // lock to find that out
@@ -237,27 +404,29 @@ fn going_to_fork(python: Python<'_>) {
         return;
     }
     STOOD_DOWN.set(STOOD_DOWN.get() + 1);
-    attach::stand_down();
-    stream::stand_down();
     unheld::stand_down(python);
 }
 
 /// the fork is over in the process that did it, and the agent is a thread again
 ///
 /// this runs in the **parent** only. the child registers
-/// [`gave_up_the_session`] instead, and there is nothing there to start: it has
-/// given the session up and closed the descriptors a reader would read
+/// [`gave_up_the_session`] instead, and there is nothing of this session's there to start:
+/// it has given the session up and closed the descriptors a reader would read
 #[pyfunction]
 fn forked() {
     let _ours = crate::catches::ours();
+    // one that began before these handlers were on the process was not counted
+    FORKING.set(FORKING.get().saturating_sub(1));
     let Some(others) = STOOD_DOWN.get().checked_sub(1) else {
         // the fork began with no session, or before these handlers were on the
         // process: nothing was stood down for it
         return;
     };
     STOOD_DOWN.set(others);
-    attach::resume_reading();
-    stream::resume_writing();
+    if OFF.replace(false) {
+        attach::resume_reading();
+        stream::resume_writing();
+    }
     unheld::resume_answering();
 }
 
@@ -283,19 +452,16 @@ fn forked() {
 #[pyfunction]
 fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
     let _ours = crate::catches::ours();
-    // whether or not there is a session to give up: none of the agent's threads
-    // came through the fork, and a count that said one had could end this
-    // process while the program is running
-    crate::own_thread::abandon();
-    // the forks this thread was inside are the parent's, and so is a give-back
-    // that was under way: their other halves run there
-    STOOD_DOWN.set(0);
-    crate::running::abandon();
+    // one that began before these handlers were on the process was not counted. one this
+    // was made in the middle of still is, and goes on here as it does in the parent
+    FORKING.set(FORKING.get().saturating_sub(1));
     crate::pause::abandon();
     events::Inside::abandon();
     // before the session is asked about, because an unwind outlives one
     crate::unwinds::abandon(python)?;
-    if !attach::detach() {
+    let gave_up = attach::detach();
+    not_a_copy();
+    if !gave_up {
         return Ok(());
     }
     // the parent's places are named by the parent's session. the child's, if
@@ -346,7 +512,8 @@ fn gave_up_the_session(python: Python<'_>) -> PyResult<()> {
 /// walk, a breakpoint table it inherited, and one thread — which is the whole
 /// program it has
 ///
-/// it is the child's [`StopReason::Entry`]: nothing of the child has run, and
+/// it is the child's [`StopReason::Entry`]: nothing of the child has run but fork handlers
+/// registered before the agent's, and
 /// what a client does with it is what it does with an entry stop. the parent's
 /// pid is carried because the two sessions are otherwise unrelated numbers
 fn hold_where_it_forked(python: Python<'_>) -> PyResult<()> {

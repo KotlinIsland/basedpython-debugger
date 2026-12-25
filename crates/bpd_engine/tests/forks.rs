@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use bpd_core::python::Capabilities;
 use bpd_core::{
-    Binding, Content, Detail, Evaluated, Request, Resolved, Response, Running, SessionId,
+    Binding, Content, Detail, Evaluated, Progress, Request, Resolved, Response, Running, SessionId,
     SourceBreakpoint, StopReason, Verdict,
 };
 use bpd_engine::{Debuggee, Launched};
@@ -381,11 +381,10 @@ fn a_fork_leaves_the_parents_session_exactly_as_it_was() {
 
 /// a program that forks on one thread while another is held at a breakpoint
 ///
-/// the reader of the control connection is taken off the process for every
-/// fork and put back afterwards, so between the two there is a window in which
-/// nothing is reading it. this is that window, opened over and over on purpose:
-/// the worker is held for the whole of it, and every request the session makes
-/// of the held thread has to cross one
+/// the reader of the control connection is taken off the process for a fork,
+/// except while a thread is held, which it is what lets go. this is that
+/// exception, over and over: the worker is held for the whole of it, and every
+/// request the session makes of it is made of a process that is forking
 ///
 /// the loop is released by the test rather than counted out, so the forking and
 /// the asking really do overlap. the count is a backstop — a program that
@@ -2081,4 +2080,276 @@ fn a_child_forked_once_the_main_thread_has_ended_ends_with_its_debugger() {
         matches!(read, Ok(0)),
         "the child outlived its debugger: {read:?}"
     );
+}
+
+/// a fork that waits for the import lock, which a held thread has
+///
+/// this fork handler is not the last thing the fork does before it waits: the
+/// agent's own runs after it, and cpython takes the lock after that
+const FORKS_WHILE_THE_IMPORT_LOCK_IS_HELD: &str = r#"import _imp, os, pathlib, signal, threading
+signal.alarm(30)
+HERE = pathlib.Path(__file__).parent
+os.register_at_fork(before=lambda: (HERE / "forking").write_text(""))
+held = threading.Event()
+
+
+def imports():
+    _imp.acquire_lock()
+    held.set()
+    inside = "an import"  # held
+    _imp.release_lock()
+
+
+thread = threading.Thread(target=imports)
+thread.start()
+held.wait()
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+os.waitpid(pid, 0)
+thread.join()
+"#;
+
+#[test]
+fn a_thread_held_with_the_import_lock_is_still_answered_while_a_fork_waits_for_it() {
+    let source = FORKS_WHILE_THE_IMPORT_LOCK_IS_HELD;
+    let fixture = Fixture::new("forker", source);
+    let mut debuggee = launch(&fixture);
+    armed(
+        &debuggee
+            .set_breakpoints(vec![SourceBreakpoint::at(
+                1,
+                fixture.path(),
+                line_of(source, "# held"),
+            )])
+            .expect("the breakpoint set was answered"),
+    );
+    let mut seen = Children::default();
+    let stop = match run(&mut debuggee, &mut seen) {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("the thread has a breakpoint and the session answered {other:?}"),
+    };
+
+    let deadline = Instant::now() + LONG_ENOUGH;
+    while !fixture.directory().join("forking").exists() {
+        assert!(Instant::now() < deadline, "the program never forked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // long enough for the fork to be waiting for the lock. nothing says when it is
+    std::thread::sleep(A_MOMENT);
+
+    let stack = debuggee
+        .stack(stop.stop, Some(1))
+        .expect("the held thread is asked while the fork waits for it");
+    assert_eq!(stack.frames[0].line, line_of(source, "# held"));
+    match run(&mut debuggee, &mut seen) {
+        Running::Exited { status, .. } => assert!(status.success(), "{status}"),
+        other => panic!("the thread was let go and the program did not end: {other:?}"),
+    }
+}
+
+/// a program that forks out of a native call, which is the one place a thread can be
+/// when the world is stopped and go on to fork
+///
+/// `{fork}` is how. the call is an `open` of a fifo, which waits for the test to open
+/// the other end
+const FORKS_OUT_OF_A_CALL: &str = r#"import ctypes, os, pathlib, signal, threading
+signal.alarm(60)
+HERE = pathlib.Path(__file__).parent
+# looked up here, because `ctypes` looks one up in python, where a stopped world holds it
+copy = ctypes.PyDLL(None).fork
+os.mkfifo(HERE / "go")
+
+
+def works():
+    inside = "a thread"  # held
+
+
+thread = threading.Thread(target=works)
+thread.start()
+pid = (os.open(HERE / "go", os.O_RDONLY), {fork})[1]
+if pid == 0:
+    signal.alarm(60)
+    (HERE / "child").write_text("")
+    os._exit(0)
+os.waitpid(pid, 0)
+thread.join()
+"#;
+
+#[test]
+fn a_child_forked_while_the_world_is_stopped_is_not_stopped_with_it() {
+    a_child_of_a_stopped_world_runs("os.fork()", false);
+}
+
+#[test]
+fn a_debugged_child_forked_while_the_world_is_stopped_is_let_go_on_its_own() {
+    a_child_of_a_stopped_world_runs("os.fork()", true);
+}
+
+#[test]
+fn a_copy_python_was_not_told_of_is_not_stopped_with_the_world_either() {
+    a_child_of_a_stopped_world_runs("copy()", false);
+}
+
+/// fork while the world is stopped, and require the child to run to its end while the
+/// parent's world still is
+fn a_child_of_a_stopped_world_runs(fork: &str, debugged: bool) {
+    let source = FORKS_OUT_OF_A_CALL.replace("{fork}", fork);
+    let fixture = Fixture::new("forker", &source);
+    let mut debuggee = launch(&fixture);
+    let parent = the_only_session(&debuggee);
+    assert_eq!(
+        debuggee
+            .debug_children(debugged)
+            .expect("the debuggee took the setting"),
+        debugged
+    );
+    armed(
+        &debuggee
+            .set_breakpoints(vec![SourceBreakpoint::at(
+                1,
+                fixture.path(),
+                line_of(&source, "# held"),
+            )])
+            .expect("the breakpoint set was answered"),
+    );
+    let mut seen = Children::default();
+    let stop = match run(&mut debuggee, &mut seen) {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("the thread has a breakpoint and the session answered {other:?}"),
+    };
+    waits_in_its_call(&mut debuggee, stop.thread, line_of(&source, "os.open("));
+    let stopped = debuggee
+        .stop_the_world(stop.stop, A_MOMENT)
+        .expect("the held thread stopped the world");
+    assert_eq!(
+        stopped.native.len(),
+        1,
+        "the main thread is in its call, or this is about nothing: {stopped:?}"
+    );
+
+    std::fs::write(fixture.directory().join("go"), "").expect("the main thread is let on");
+    if debugged {
+        // the held thread is asked something for as long as it takes, because a session
+        // that joins is looked for from inside a wait
+        let deadline = Instant::now() + LONG_ENOUGH;
+        while debuggee.sessions().len() < 2 {
+            assert!(Instant::now() < deadline, "the child never joined");
+            until_joined(&mut debuggee, parent, &mut seen);
+        }
+        let child = the_new_one(&debuggee, &[parent]);
+        match ask(
+            &mut debuggee,
+            child,
+            Request::Wait {
+                deadline: Some(LONG_ENOUGH),
+            },
+            &mut seen,
+        ) {
+            Response::Ran(Running::Stopped { .. }) => {}
+            other => panic!("the child is held where it forked: {other:?}"),
+        }
+        match run_in(&mut debuggee, child, &mut seen) {
+            Running::Ended { .. } => {}
+            other => panic!("the child was let go and did not end: {other:?}"),
+        }
+    }
+    let deadline = Instant::now() + LONG_ENOUGH;
+    while !fixture.directory().join("child").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the child is stopped with its parent's world, and nothing in it can let it go"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    match run_in(&mut debuggee, parent, &mut seen) {
+        Running::Exited { status, .. } => assert!(status.success(), "{status}"),
+        other => panic!("the world was let go and the program did not end: {other:?}"),
+    }
+}
+
+/// wait for the thread that is not `held` to be inside the call on `line`
+///
+/// it is let go by the start of the held one, and until it gets there it is still running
+/// python, which a stopped world rightly holds
+fn waits_in_its_call(debuggee: &mut Debuggee, held: u64, line: u32) {
+    let mut last = None;
+    for _ in 0..100 {
+        let census = debuggee
+            .threads(Duration::from_millis(50))
+            .expect("the threads were reported on");
+        let waits = census.threads.iter().any(|state| {
+            state.thread != held
+                && state.progress == Progress::Still
+                && state.at.as_ref().is_some_and(|at| at.line == line)
+        });
+        if waits {
+            return;
+        }
+        last = Some(census);
+    }
+    panic!("the main thread never waited on line {line}: {last:?}");
+}
+
+/// look once at whether another session has joined
+fn until_joined(debuggee: &mut Debuggee, at: SessionId, seen: &mut Children) {
+    match ask(
+        debuggee,
+        at,
+        Request::Wait {
+            deadline: Some(Duration::from_millis(100)),
+        },
+        seen,
+    ) {
+        Response::Ran(Running::StillRunning { .. } | Running::Stopped { .. }) => {}
+        other => panic!("a wait on the stopped parent was answered with {other:?}"),
+    }
+}
+
+/// a stop at which something evaluated makes a copy of the process that python is not
+/// told of. the copy is the held thread, and goes on from the held line
+const COPIED_AT_A_STOP: &str = r#"import ctypes, os, signal
+signal.alarm(30)
+LIBC = ctypes.PyDLL(None)
+PARENT = os.getpid()
+made = []
+here = "at the stop"  # held
+if os.getpid() != PARENT:
+    os._exit(7)
+_, status = os.waitpid(made[0], 0)
+os._exit(os.waitstatus_to_exitcode(status))
+"#;
+
+#[test]
+fn a_copy_made_by_what_a_held_thread_evaluates_goes_on_with_the_program() {
+    let source = COPIED_AT_A_STOP;
+    let fixture = Fixture::new("forker", source);
+    let mut debuggee = launch(&fixture);
+    armed(
+        &debuggee
+            .set_breakpoints(vec![SourceBreakpoint::at(
+                1,
+                fixture.path(),
+                line_of(source, "# held"),
+            )])
+            .expect("the breakpoint set was answered"),
+    );
+    let mut seen = Children::default();
+    let stop = match run(&mut debuggee, &mut seen) {
+        Running::Stopped { stop, .. } => stop,
+        other => panic!("the line has a breakpoint and the session answered {other:?}"),
+    };
+    let frame = debuggee
+        .stack(stop.stop, Some(1))
+        .expect("the held thread walked its own stack")
+        .frames[0]
+        .id;
+    debuggee
+        .evaluate(frame, "made.append(LIBC.fork())", Detail::default())
+        .expect("the held thread evaluated it");
+    match run(&mut debuggee, &mut seen) {
+        Running::Exited { status, .. } => assert_eq!(status.code(), Some(7), "{status}"),
+        other => panic!("the copy waited at its parent's stop, and its parent for it: {other:?}"),
+    }
 }

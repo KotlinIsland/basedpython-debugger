@@ -107,8 +107,7 @@ fn make_key() -> io::Result<libc::pthread_key_t> {
 /// interpreter, which this thread has already left
 extern "C" fn ended(_: *mut c_void) {
     OPENER_HAS_ENDED.store(true, Ordering::SeqCst);
-    attach::stand_down();
-    attach::resume_reading();
+    attach::replace_the_reader();
 }
 
 /// how long the reader waits before it looks, or `None` while there is nothing

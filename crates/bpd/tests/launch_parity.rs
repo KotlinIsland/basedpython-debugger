@@ -1264,7 +1264,8 @@ def forked(label):
 print('as launched:', forked('the first'))
 
 # what this interpreter does with a thread that was **stopped in a before-fork
-# handler**, which is exactly what bpd does with its reader thread. it is
+# handler**. bpd stops its reader thread later still, inside `fork()`, and starts it
+# again in an `after_in_parent` handler. it is
 # measured here rather than by a separate probe so that it is the same process,
 # the same run and the same conditions as the line above it
 stopped = threading.Event()
@@ -1381,27 +1382,24 @@ fn a_program_that_forks_records_exactly_the_warnings_it_would_have() {
         );
 
         // and the warnings themselves. the agent stands its reader thread down
-        // in an `os.register_at_fork(before=…)` handler precisely so that the
+        // inside `fork()`, after the `before` handlers, precisely so that the
         // fork happens on a single-threaded process — and cpython counted the
-        // process's threads **before** running those handlers until
+        // process's threads **after** the `after_in_parent` handlers until
         // [python/cpython#137109], which is fixed in main and backported to
         // 3.13 and 3.14
         //
-        // so on an interpreter without that fix a thread stopped in a handler
-        // is counted anyway, and bpd's reader is one of those. the **bare** run
-        // says which kind of interpreter this is, having just done the same
-        // thing to a thread of its own in the same process and the same run:
-        // where it warns about a thread it no longer has, bpd's reader is
-        // counted too and the extra warning is the interpreter's rather than
-        // the debugger's
+        // so on an interpreter without that fix bpd's reader is back when the threads
+        // are counted, and the extra warning is about a thread that was not there at the
+        // fork. the bare run has no thread that is started again, and is not warned
         //
         // it is spelled out rather than tolerated. any other difference still
         // fails, and an interpreter with the fix requires exact parity
         //
         // [python/cpython#137109]: https://github.com/python/cpython/issues/137109
-        // the two forks whose only extra thread was **joined in a before-fork
-        // handler** — bpd's reader in one run, the program's own helper in the
-        // other — say whether cpython counted before or after the handlers ran.
+        // the two forks whose only extra thread was **joined on the way into the
+        // fork** — bpd's reader in one run, the program's own helper in the
+        // other — say when cpython counted, and whether the kernel still counted a
+        // thread that had just been joined.
         // that is [python/cpython#137109], it is fixed in main and backported
         // to 3.13 and 3.14, and until an interpreter has the fix the answer
         // moves: measured on the same ubuntu job, bpd warned and the bare run

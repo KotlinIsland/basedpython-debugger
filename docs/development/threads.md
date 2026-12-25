@@ -122,7 +122,8 @@ censuses answered per run. that difference is inside the bare row's own spread
 for the reason the connection's reader is — cpython counts the process's
 threads at `os.fork()`, and a program can record the warning. it is joined in the
 `before` handler and started again after, and a request arriving in between waits
-for the thread that comes after it
+for the thread that comes after it, or for a thread that is held before then, which
+answers it instead
 
 a fork that lands **while an answer is in flight** waits for that answer, with
 the GIL given back: the answering thread is waiting for the GIL the forking
@@ -163,6 +164,11 @@ the module name comes from the machinery's own `_find_and_load` frame. the
 filenames are not taken on trust: `the_import_machinery_runs_in_frames_named_
 after_itself` pins them in a **bare** interpreter, so a rename in cpython fails
 a test rather than silently turning the detection off
+
+`os.fork()` waits for the import lock as well, on every thread that calls it. so a
+fork is held up by a thread held there until that one is resumed, and the resume is
+read while it waits: see
+[subprocesses](subprocesses.md#the-window-and-what-arrives-in-it)
 
 ### what is not knowable: every other lock
 

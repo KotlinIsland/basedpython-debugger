@@ -111,9 +111,10 @@ static MINTED: AtomicU64 = AtomicU64::new(0);
 
 /// the threads held right now
 ///
-/// in a [`ForkCell`] because a program thread can be inside [`enter`] holding
+/// in a [`ForkCell`] because the connection's reader can be holding it at the copy, while
+/// a thread is held, and a program thread can be inside [`enter`] holding
 /// it while another thread of the same process calls `os.fork()`. what keeps
-/// the two apart today is the GIL on a gil build and `os.fork()`'s
+/// the last two apart today is the GIL on a gil build and `os.fork()`'s
 /// stop-the-world on a free-threaded one — neither of which is a property of
 /// this agent, and the second of which is an interpreter internal nothing
 /// promises. so the child's copy is replaced rather than relied on
@@ -161,6 +162,18 @@ impl Registry {
         self.held.iter().map(|entry| entry.stop).collect()
     }
 
+    /// the held thread that answers what is asked of the process, if one can
+    ///
+    /// the lowest-numbered held stop, so which thread answers a
+    /// process-wide question is decided rather than raced. one that is
+    /// answering something aside would answer this only after it
+    fn free(&self) -> Option<&Entry> {
+        self.held
+            .iter()
+            .filter(|entry| entry.aside.is_none())
+            .min_by_key(|entry| entry.stop)
+    }
+
     fn threads(&self) -> Vec<u64> {
         self.held.iter().map(|entry| entry.thread).collect()
     }
@@ -184,6 +197,11 @@ impl Ticket {
     /// asked at it, are the parent's: the parent has the thread that is held and
     /// answers for it, and the mailbox here is one nothing will ever post to
     pub(crate) fn of_the_parent(&self) -> bool {
+        // no stop is entered in a copy, so one it finds itself in is not its own
+        #[cfg(unix)]
+        if crate::forks::a_copy() {
+            return true;
+        }
         self.forks != FORKS.load(Ordering::Relaxed)
     }
 
@@ -213,13 +231,18 @@ pub(crate) fn enter(
         reason,
         StopReason::Caught { file: None, .. } | StopReason::CatchFailed { file: None, .. }
     );
-    registry().held.push(Entry {
-        stop,
-        thread,
-        mailbox: Arc::clone(&mailbox),
-        frameless,
-        aside: None,
-    });
+    {
+        let mut registry = registry();
+        #[cfg(unix)]
+        take_over(&mailbox);
+        registry.held.push(Entry {
+            stop,
+            thread,
+            mailbox: Arc::clone(&mailbox),
+            frameless,
+            aside: None,
+        });
+    }
 
     attach::send(&FromAgent::Stopped {
         stop: Reported {
@@ -234,6 +257,25 @@ pub(crate) fn enter(
         stop,
         mailbox,
         forks: FORKS.load(Ordering::Relaxed),
+    }
+}
+
+/// have a held thread answer what a fork took the answering thread off before
+///
+/// the caller holds the registry — see [`crate::unheld::taken_over`]
+#[cfg(unix)]
+fn take_over(mailbox: &Mailbox) {
+    for request in crate::unheld::taken_over() {
+        mailbox.post(Command::Answer(request));
+    }
+}
+
+/// [`take_over`], for a thread that was held before the fork took the answering thread off
+#[cfg(unix)]
+pub(crate) fn hand_over() {
+    let registry = registry();
+    if let Some(entry) = registry.free() {
+        take_over(&entry.mailbox);
     }
 }
 
@@ -274,6 +316,9 @@ pub(crate) fn leave(stop: u64) {
 pub(crate) fn answer_aside(stop: u64, answer: FromAgent) {
     if let Some(entry) = registry().held.iter_mut().find(|entry| entry.stop == stop) {
         entry.aside = None;
+        // asked while this was busy, with no other thread to ask
+        #[cfg(unix)]
+        take_over(&entry.mailbox);
     }
     attach::send(&FromAgent::Aside {
         stop,
@@ -441,14 +486,7 @@ fn not_held(address: Address, registry: &Registry) -> Refusal {
 fn deliver(address: Address, request: FromEngine) {
     let registry = registry();
     let found = match address {
-        // the lowest-numbered held stop, so which thread answers a
-        // process-wide question is decided rather than raced. one that is
-        // answering something aside would answer this only after it
-        Address::Any => registry
-            .held
-            .iter()
-            .filter(|entry| entry.aside.is_none())
-            .min_by_key(|entry| entry.stop),
+        Address::Any => registry.free(),
         Address::Stop(stop) => registry.held.iter().find(|entry| entry.stop == stop),
         Address::Frame(frame) => registry.held.iter().find(|entry| entry.stop == frame.stop),
     };
@@ -473,9 +511,12 @@ fn deliver(address: Address, request: FromEngine) {
             // no held thread is free and the answer is about the process, so it
             // is answered on a thread of the agent's own while the program goes
             // on running
+            //
+            // with the registry still held, so a thread that is held next finds it
+            // queued
             if matches!(address, Address::Any) {
-                drop(registry);
                 crate::unheld::answer(request);
+                drop(registry);
                 return;
             }
             let reason = not_held(address, &registry);

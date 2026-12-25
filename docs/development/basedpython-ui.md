@@ -325,9 +325,9 @@ third with panics on any report
 
 the thread that writes the stream is a second thread of the agent's, and it goes
 the way the control connection's reader goes — see
-[subprocesses](subprocesses.md): stood down before a fork, so cpython's count of
-the process's threads is the count a bare run has, and put back in the parent
-afterwards, with whatever was queued still queued for it. a forked child starts
+[subprocesses](subprocesses.md): stood down for a fork unless a thread is held, so
+the program is warned about its threads when a bare run would be, and put back in the
+parent afterwards, with whatever was queued still queued for it. a forked child starts
 with the watch **off** and with a queue and a writer of its own, replaced without
 a lock the way every other cell of the session is: a child that inherited its
 parent's watch would forward its own ui's records onto the session that asked

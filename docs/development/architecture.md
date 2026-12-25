@@ -374,7 +374,8 @@ the registry of held threads, their mailboxes and the parking are native, behind
 mutexes and condition variables that do not assume a GIL. the control connection
 is read by a rust thread that never takes one, because every answer has to be
 computed on the python thread the question is about — and that thread is not on
-the process while it forks, because cpython counts the ones that are
+the process while it forks, because cpython counts the ones that are, unless a
+thread is held, which it is what lets go
 
 what a mutex that does not assume a GIL costs is a fork: `fork` keeps only the
 calling thread, so one held by a program thread at that instant is held for ever

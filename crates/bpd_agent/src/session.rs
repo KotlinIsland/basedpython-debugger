@@ -505,6 +505,8 @@ pub(crate) fn stop_taking_off(
     if attach::detached() {
         return Ok(());
     }
+    #[cfg(unix)]
+    let _held = crate::forks::Held::begin();
     // what a data breakpoint's callback left to be told is told before the
     // stop is, so that a write no thread was held for reaches the client in the
     // order the program made it rather than whenever a thread of the agent's

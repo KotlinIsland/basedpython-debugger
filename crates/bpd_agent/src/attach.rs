@@ -32,15 +32,17 @@
 //! `threading.enumerate()` are the same under bpd as without it, and the count
 //! cpython takes is the one place its existence shows
 //!
-//! so it does not exist across a fork. `os.register_at_fork(before=…)` stands
-//! it down and `after_in_parent=…` starts it again, which is
-//! [`crate::forks`]'s doing and [`stand_down`] and [`resume_reading`]'s work.
-//! the count cpython takes is after every `before` handler has run and before
-//! every `after_in_parent` one does — measured on 3.13, 3.14, 3.15 and a
-//! free-threaded 3.14, from both sides: a thread stopped in a `before` handler
+//! so it does not exist across a fork. it stands down inside `fork()` itself, once
+//! there is nothing left that the fork can wait for, and `after_in_parent=…` starts
+//! it again, which is [`crate::forks`]'s doing and [`stand_down_for_a_fork`] and [`resume_reading`]'s work.
+//! the one time it stays is while a thread is held, which it is what lets go: the program
+//! has another thread of its own then, and is warned with or without this one.
+//! the count cpython takes is after every `before` handler has run and, since
+//! python/cpython#137109, before every `after_in_parent` one does — measured on 3.13,
+//! 3.14, 3.15 and a free-threaded 3.14, from both sides: a thread stopped in a `before` handler
 //! is not counted, and one started in an `after_in_parent` handler is not
 //! either. the thread that writes the trace stream — [`crate::stream`] — is
-//! stood down and put back by the same handlers, and waits the same way:
+//! stood down and put back in the same two places, and waits the same way:
 //! [`awaited`] is the one wait both make
 //!
 //! it goes and comes back the same way once more, when the thread the session was
@@ -107,9 +109,9 @@ static HUNG_UP: AtomicBool = AtomicBool::new(false);
 
 /// whether this process has given up the session it inherited
 ///
-/// set in a forked child and nowhere else, so it is false for the whole of an
-/// ordinary session and false everywhere on a platform that has no `fork`. a
-/// fork copies the descriptors of the control connection and **not** the thread
+/// set in a forked child, and in a program bpd attached to once it has been given back,
+/// so it is false for the whole of a session and false everywhere on a platform that has
+/// no `fork`. a fork copies the descriptors of the control connection and **not** the thread
 /// that reads them, so a child that went on being a debuggee would write frames
 /// into a socket another process owns, interleaved with that process's own, and
 /// would wait for answers nothing can send
@@ -142,7 +144,7 @@ static DESCRIPTORS: [AtomicI32; 3] = [AtomicI32::new(-1), AtomicI32::new(-1), At
 struct Reading {
     /// the frames arrive here
     stream: Socket,
-    /// the reading half of the pair [`stand_down`] writes a byte into
+    /// the reading half of the pair [`take_off`] writes a byte into
     ///
     /// non blocking, because it is drained rather than waited on: the wait is
     /// the `poll` over both descriptors
@@ -157,8 +159,8 @@ struct Reading {
 /// thread holding it always makes progress, so a thread waiting for it cannot
 /// be waiting on something that is waiting for the GIL
 struct Reader {
-    /// how many forks are between their `before` handler and their
-    /// `after_in_parent` one
+    /// how many forks are between standing the thread down and their
+    /// `after_in_parent` handler
     ///
     /// a count rather than a flag because two threads can fork at once. the
     /// thread is put back when the **last** of them is through, so a fork that
@@ -174,7 +176,7 @@ struct Reader {
     running: Option<OwnThread<Reading>>,
 }
 
-/// in a [`ForkCell`] for the reason [`WRITER`] is: [`stand_down`] takes this,
+/// in a [`ForkCell`] for the reason [`WRITER`] is: [`stand_down_for_a_fork`] takes this,
 /// and the `forking` count above exists because two threads can fork at once —
 /// so a fork can land while a *concurrent* fork holds it, and the child's copy
 /// would be locked by neither of them
@@ -232,6 +234,8 @@ pub(crate) fn attach(endpoint: &str, token_hex: &str) -> io::Result<()> {
     );
     FINISHED.store(false, Ordering::SeqCst);
     DETACHED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    crate::forks::not_a_copy();
     connect(endpoint, &token)
 }
 
@@ -271,8 +275,11 @@ pub(crate) fn tell(reason: &str) {
 }
 
 /// whether this process has a session open now
+///
+/// a copy that has not given up the one it inherited still has it: a new one is not to
+/// be opened over it
 pub(crate) fn in_session() -> bool {
-    engine().is_some() && !detached()
+    engine().is_some() && !DETACHED.load(Ordering::Acquire)
 }
 
 /// end the session of a program bpd attached to, leaving the program running
@@ -424,11 +431,11 @@ fn start_reading(reader: &mut Reader) -> io::Result<()> {
 
 /// take the reader thread off the process, because it is about to fork
 ///
-/// called from `os.register_at_fork(before=…)`, on the thread that is forking,
-/// with the GIL held. **the GIL is not given back**: everything here is a
-/// socket write and a join, none of it needs the interpreter, and giving it
-/// back would put a wait for the GIL inside `os.fork()` that a bare run does
-/// not have
+/// called inside `fork()`, on the thread that is forking, with every lock cpython
+/// takes for a fork held and, on a free-threaded build, the world stopped. **nothing
+/// here may need the interpreter**, and nothing the reader does may either, or the join
+/// would wait for ever: this is a socket write and a join, and what the reader is asked
+/// for that needs the interpreter is done on a thread of its own
 ///
 /// the thread is joined rather than signalled and left, because what cpython
 /// counts is operating system threads, and a join that waits for the kernel —
@@ -438,16 +445,53 @@ fn start_reading(reader: &mut Reader) -> io::Result<()> {
 /// stays in the kernel's receive buffer for the next reader. a request that
 /// arrives inside the window is therefore delayed and never lost, and the
 /// length-prefixed stream cannot desynchronise: no reader ever holds half a
-/// frame. a thread this session is holding at a breakpoint stays held across
-/// the fork and is resumed by the request that was waiting
+/// frame
+///
+/// not while another thread is held, which this is what lets go — see
+/// [`crate::forks::Held`]. asked under the reader's lock, which a thread takes once it
+/// has said that it is held: so either it is seen here, or it finds the reader gone and
+/// puts it back
 ///
 /// called through [`crate::forks`], which decides once per fork whether there is a
-/// session to stand down for and calls the other half exactly when it called this one,
-/// and by [`crate::last_thread`], which calls the two one after the other
+/// session to stand down for and calls the other half exactly when it called this one
 #[cfg(unix)]
-pub(crate) fn stand_down() {
+pub(crate) fn stand_down_for_a_fork(first: bool) {
     let mut reader = reader();
-    reader.forking += 1;
+    if first {
+        reader.forking += 1;
+    }
+    if !crate::forks::holding_another() {
+        take_off(&mut reader);
+    }
+}
+
+/// have the reader replaced by one that begins now
+///
+/// for [`crate::last_thread`]. it goes and comes back under one hold of the lock, so a
+/// fork is before it or after it, and one that has the reader off leaves it off
+#[cfg(unix)]
+pub(crate) fn replace_the_reader() {
+    let mut reader = reader();
+    if reader.running.is_none() {
+        // the one that comes back after the fork begins then
+        return;
+    }
+    take_off(&mut reader);
+    put_back(&mut reader);
+}
+
+/// put the reader back for a thread that is about to be held, if a fork has it off
+#[cfg(unix)]
+pub(crate) fn read_for_a_held_thread() {
+    let mut reader = reader();
+    if reader.forking > 0 {
+        put_back(&mut reader);
+    }
+}
+
+/// join the reader, if it is on the process, and keep what it was reading
+#[cfg(unix)]
+fn take_off(reader: &mut Reader) {
     let Some(handle) = reader.running.take() else {
         // another fork is already in flight and has taken it off
         return;
@@ -493,7 +537,7 @@ pub(crate) fn resume_reading() {
     let mut reader = reader();
     assert!(
         reader.forking > 0,
-        "every fork's `after_in_parent` handler follows its own `before` one"
+        "the reader is put back only by a fork that stood it down"
     );
     reader.forking -= 1;
     if reader.forking > 0 {
@@ -501,14 +545,21 @@ pub(crate) fn resume_reading() {
         // rid of is this one
         return;
     }
+    put_back(&mut reader);
+}
+
+/// start the reader again, if there is a connection no thread is reading
+#[cfg(unix)]
+fn put_back(reader: &mut Reader) {
     if reader.idle.is_none() {
-        // the session this fork began in was given back while it was under
+        // it was never taken off, for a thread that is held, or was put back for one.
+        // or the session this fork began in was given back while it was under
         // way, and there is no connection to read. one that is being opened
         // now is read from the moment it is there — see `connect`
         return;
     }
 
-    if let Err(error) = start_reading(&mut reader) {
+    if let Err(error) = start_reading(reader) {
         fatal(&format!(
             "the reader of the control connection could not be started again \
              after it stood down: {error}. the session is over — nothing can \
@@ -636,8 +687,13 @@ pub(crate) fn hang_up_at_exit() -> io::Result<()> {
     }
 }
 
-/// whether this process has given up the session it inherited
+/// whether this process has given up the session it inherited, or is a copy that is
+/// about to
 pub(crate) fn detached() -> bool {
+    #[cfg(unix)]
+    if crate::forks::a_copy() {
+        return true;
+    }
     // whoever sees the session over sees everything stored before that, which is how an
     // attach knows a give-back has been claimed
     DETACHED.load(Ordering::Acquire)
@@ -667,14 +723,13 @@ pub(crate) fn detached() -> bool {
 /// the wakeup pair goes the same way and for the same reason: it is two more
 /// descriptors this session opened in a process that is no longer a debuggee
 ///
-/// **no lock is taken, on any build.** the reader thread is not on the process
-/// while it forks — `os.register_at_fork(before=…)` stands it down — so it is
-/// not the thread that could be holding one. what could is a thread of the
-/// **program's**: one inside [`send`] holds the writing end across a socket
-/// write, and one inside [`crate::stops::enter`] holds the stop registry. on a
-/// gil build `os.fork()` holds the GIL and so do those, which keeps them apart;
-/// on a free-threaded build nothing does, and a first-class target does not get
-/// an argument that holds on one build
+/// **no lock is taken, on any build**, because a thread this process does not have can
+/// be holding one. the reader can: it is on the process at the copy while a thread is
+/// held, answering what it reads with the stop registry and the writing end, and never
+/// with the GIL. so can a thread of the **program's**: one inside [`send`] holds the
+/// writing end across a socket write, and one inside [`crate::stops::enter`] holds the
+/// stop registry. `os.fork()` holding the GIL keeps those apart on a gil build, and
+/// nothing does on a free-threaded one
 ///
 /// so the three cells are **replaced** rather than emptied, with an atomic
 /// store each — see [`crate::cells`], which is also where the abandoned cells
@@ -702,6 +757,7 @@ pub(crate) fn detach() -> bool {
     WRITER.abandon();
     READER.abandon();
     stops::abandon();
+    crate::world::abandon();
     crate::stream::abandon();
     crate::unheld::abandon();
     crate::conditions::abandon();

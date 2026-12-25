@@ -69,7 +69,9 @@ RECORDS = int(sys.argv[3])
 # called holding the GIL, so nothing else runs python while it is asked
 GIL = ctypes.PyDLL(None)
 KEEPING = False
+WENT_ON = False
 UNRAISABLE = []
+LOCK = threading.Lock()
 sys.unraisablehook = lambda raised: UNRAISABLE.append(repr(raised.exc_value))
 runtime = rt.Runtime()
 
@@ -105,9 +107,64 @@ def before_fork():
         say("forking")
         while not os.path.exists("let-fork-go"):
             time.sleep(0.002)
+    if asked("fork-directly"):
+        # not one of python's: no fork handler of its runs
+        pid = GIL.fork()
+        if not pid:
+            os._exit(0)
+        os.waitpid(pid, 0)
+    if asked("fork-and-go-on"):
+        pid = os.fork()
+        if pid:
+            os.waitpid(pid, 0)
+        else:
+            # goes on into the fork this is a handler of, which has a child of its own
+            global WENT_ON
+            WENT_ON = True
+            say("attach-in-the-handler")
+            say("handle-in-the-child")
+    if asked("take-the-lock"):
+        say("taking")
+        with LOCK:
+            pass
+    return  # the handler is done
 
 
-os.register_at_fork(before=before_fork)
+def after_fork_in_the_child():
+    if not asked("handle-in-the-child"):
+        return
+    if asked("fork-in-the-handler"):
+        pid = os.fork()
+        if not pid:
+            os._exit(0)
+        os.waitpid(pid, 0)
+    if asked("attach-in-the-handler"):
+        attach("3")
+    parent = os.getppid()
+    say("in-the-child")  # before the agent has given the session up
+    while os.getppid() == parent and not asked("leave-the-child"):
+        time.sleep(0.002)
+
+
+def after_fork():
+    if asked("record-in-the-handler"):
+        runtime.record((4, 0, 0, "root", "one", True))
+    if asked("wait-for-it"):
+        say("waiting")
+        LOCK.acquire()
+        LOCK.release()
+
+
+os.register_at_fork(
+    before=before_fork,
+    after_in_parent=after_fork,
+    after_in_child=after_fork_in_the_child,
+)
+
+
+def locks():
+    with LOCK:
+        return 1  # with the lock
 
 
 def surroundings():
@@ -132,6 +189,8 @@ def fork():
         if not pid:
             os._exit(0)
         os.waitpid(pid, 0)
+    if WENT_ON:
+        os._exit(0)
     say("unraisable", repr(UNRAISABLE))
     say("forked", repr([str(warning.message).split("(")[0] for warning in seen]))
 
@@ -142,6 +201,8 @@ def attach(which):
         bpd_agent.attach_running(f"handoff-{which}")
     except BaseException as error:
         say(f"refused-{which}", str(error))
+        return False
+    return True
 
 
 print("ready", flush=True)
@@ -156,6 +217,13 @@ while True:
         say("recorded")
     if asked("reach"):
         threading.Thread(target=reached, daemon=True).start()
+    if asked("lock"):
+        threading.Thread(target=locks, daemon=True).start()
+    if asked("hold-the-lock"):
+        LOCK.acquire()
+        say("locked")
+    if asked("release-the-lock"):
+        LOCK.release()
     if asked("reach-here"):
         reached()
     if asked("fork"):
@@ -175,6 +243,8 @@ while True:
                 time.sleep(0.002)
                 if asked("attach-3"):
                     attach("3")
+                if asked("fork-in-the-child"):
+                    fork()
                 if asked("load-in-the-child"):
                     import runpy
                     runpy.run_path("other.py")
@@ -198,6 +268,23 @@ while True:
         if fork_too:
             os.waitpid(pid, 0)
             say("forked", "")
+    if asked("copy-myself"):
+        # a fork python is not told of, whose child goes on
+        again = asked("and-again")
+        pid = GIL.fork()
+        if not pid and again:
+            pid = GIL.fork()
+            if pid:
+                os.waitpid(pid, 0)
+                os._exit(0)
+        if not pid:
+            parent = os.getppid()
+            if attach("3"):
+                while os.getppid() == parent and not asked("leave-the-copy"):
+                    time.sleep(0.002)
+            os._exit(0)
+        os.waitpid(pid, 0)
+        say("copied")
     if asked("end-the-main-thread"):
         ctypes.CDLL(None).pthread_exit(None)
     if asked("until-the-tool-id-is-free"):
@@ -407,6 +494,52 @@ impl Session {
             .expect("the agent has not hung up")
     }
 
+    /// a breakpoint on the program's one line that has `line` in it
+    fn breaks_at(&mut self, program: &Program, line: &str) {
+        let line = line_of(program.fixture.source(), line);
+        self.ask(&FromEngine::SetBreakpoints {
+            breakpoints: vec![SourceBreakpoint::at(1, program.fixture.path(), line)],
+        });
+        match self.hears() {
+            FromAgent::BreakpointsResolved { .. } => {}
+            other => panic!("the breakpoint was not answered: {other:?}"),
+        }
+    }
+
+    /// the thread the next stop holds
+    fn stopped(&mut self) -> u64 {
+        self.stopped_at().0
+    }
+
+    /// that thread, and the number of the stop
+    fn stopped_at(&mut self) -> (u64, u64) {
+        loop {
+            match self.hears() {
+                FromAgent::Stopped { stop } => return (stop.thread, stop.stop),
+                FromAgent::Spawned { .. } | FromAgent::Recomposed { .. } => {}
+                other => panic!("no thread was held: {other:?}"),
+            }
+        }
+    }
+
+    fn lets_go(&mut self, thread: u64) {
+        self.ask(&FromEngine::Resume {
+            which: bpd_core::Which::Named {
+                threads: vec![thread],
+            },
+        });
+        loop {
+            match self.hears() {
+                FromAgent::Resumed { threads } => {
+                    assert_eq!(threads, [thread]);
+                    return;
+                }
+                FromAgent::Spawned { .. } => {}
+                other => panic!("let go of, the agent said {other:?}"),
+            }
+        }
+    }
+
     /// ask what only a thread of the agent's own can answer here, because
     /// nothing is held, and require the answer to be the next thing said
     fn answers(&mut self) {
@@ -463,6 +596,31 @@ fn the_next_session_opens_once_the_last_ones_connection_is_down_and_hears_nothin
     let Some(program) = Program::start() else {
         return;
     };
+    let mut first = being_taken_down(&program);
+
+    let listening = program.attaches(2);
+    assert!(
+        listening.joined_within(A_MOMENT).is_none(),
+        "a second session was opened while the first one's connection was still \
+         being taken down"
+    );
+
+    first.read_to_the_end();
+    let mut second = listening
+        .joined_within(PATIENCE)
+        .expect("the second session opens once the first is down")
+        .open();
+    // the next thing said, so none of the records the first session had
+    // queued: this one never asked to watch
+    second.answers();
+    second.ask(&FromEngine::Detach);
+    second.until_it_is_being_given_back();
+    second.until_it_is_given_back();
+}
+
+/// a session being given back, with the tool id free and its connection still up until
+/// what is left on it has been read
+fn being_taken_down(program: &Program) -> Session {
     let mut first = program.attached(1);
     program.hold_a_callback(&mut first);
     first.ask(&FromEngine::WatchRecompositions { on: true });
@@ -530,25 +688,7 @@ fn the_next_session_opens_once_the_last_ones_connection_is_down_and_hears_nothin
     program.lets_the_callback_go(since);
     program.ask("until-the-tool-id-is-free");
     program.said("free");
-
-    let listening = program.attaches(2);
-    assert!(
-        listening.joined_within(A_MOMENT).is_none(),
-        "a second session was opened while the first one's connection was still \
-         being taken down"
-    );
-
-    first.read_to_the_end();
-    let mut second = listening
-        .joined_within(PATIENCE)
-        .expect("the second session opens once the first is down")
-        .open();
-    // the next thing said, so none of the records the first session had
-    // queued: this one never asked to watch
-    second.answers();
-    second.ask(&FromEngine::Detach);
-    second.until_it_is_being_given_back();
-    second.until_it_is_given_back();
+    first
 }
 
 #[test]
@@ -741,6 +881,13 @@ fn a_child_forked_while_a_thread_was_held_can_be_given_back() {
 
     let mut child = program.attached(3);
     child.answers();
+    program.ask("fork-in-the-child");
+    assert_eq!(
+        program.said("forked"),
+        "[]",
+        "the child's own fork had a thread of the agent's on the process, for a thread \
+         that is held in the parent"
+    );
     child.ask(&FromEngine::Detach);
     child.until_it_is_being_given_back();
     child.until_it_is_given_back();
@@ -888,4 +1035,416 @@ fn an_attached_program_ends_with_its_last_thread_while_the_session_is_open() {
     session.read_to_the_end();
     let status = program.target.ended();
     assert!(status.success(), "the program exited with {status}");
+}
+
+#[test]
+fn a_thread_held_in_a_before_handler_of_an_attached_program_is_answered() {
+    a_thread_held_in_a_handler_is_answered("    if asked(\"hold-fork\"):");
+}
+
+#[test]
+fn a_thread_held_in_an_after_handler_of_an_attached_program_is_answered() {
+    a_thread_held_in_a_handler_is_answered("    if asked(\"wait-for-it\"):");
+}
+
+/// hold the forking thread in one of the program's own fork handlers, let it go, and
+/// require the fork to have been the one the program would have had
+///
+/// the program registered its handlers before the agent did. so its `before` one runs
+/// after the agent's, and its `after_in_parent` one runs before
+fn a_thread_held_in_a_handler_is_answered(at: &str) {
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, at);
+    the_fork_is_answered_and_is_as_it_was(&program, session);
+}
+
+#[test]
+fn a_thread_held_after_a_fork_that_is_not_pythons_changes_nothing_of_pythons_own() {
+    // the first copy takes the agent's threads off, and holding the thread puts them back.
+    // so they have to go again at the second, which is the one cpython counts threads for
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "return  # the handler is done");
+    program.ask("fork-directly");
+    the_fork_is_answered_and_is_as_it_was(&program, session);
+}
+
+fn the_fork_is_answered_and_is_as_it_was(program: &Program, mut session: Session) {
+    program.ask("fork");
+    let stop = session.stopped();
+    session.lets_go(stop);
+    assert_eq!(
+        program.said("forked"),
+        "[]",
+        "a thread of the agent's was on the process when it forked"
+    );
+    assert_eq!(program.said("unraisable"), "[]");
+    session.answers();
+}
+
+#[test]
+fn a_thread_held_while_an_after_handler_waits_for_it_is_answered() {
+    // held before the fork, so nothing the agent does as a thread is held comes after the
+    // reader has gone
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "return 1  # with the lock");
+    program.ask("lock");
+    let stop = session.stopped();
+    program.ask("wait-for-it");
+    program.ask("fork");
+    program.said("waiting");
+    session.lets_go(stop);
+    program.said("forked");
+    assert_eq!(program.said("unraisable"), "[]");
+    session.answers();
+}
+
+#[test]
+fn a_thread_with_records_to_stream_is_held_in_an_after_handler() {
+    // it waits for what it recorded to be written before it is held, and a fork takes the
+    // thread that writes it off the process as well
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "    if asked(\"wait-for-it\"):");
+    session.ask(&FromEngine::WatchRecompositions { on: true });
+    match session.hears() {
+        FromAgent::Watching { on } => assert!(on),
+        other => panic!("the watch was not turned on: {other:?}"),
+    }
+    program.ask("record-in-the-handler");
+    program.ask("fork");
+    let stop = session.stopped();
+    session.lets_go(stop);
+    program.said("forked");
+    session.answers();
+}
+
+#[test]
+fn what_was_asked_before_a_thread_was_held_inside_a_fork_is_answered_by_it() {
+    // the thread that answers a running program is off the process for the whole of the
+    // fork. an engine waits for its answer before it asks for anything else, so one that
+    // waited for the fork would wait for a thread nobody could ask to be let go
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "return  # the handler is done");
+    program.ask("hold-fork");
+    program.ask("fork");
+    program.said("forking");
+    session.ask(&FromEngine::Threads { settle_ms: 0 });
+    // long enough for it to have been read. nothing says when it has
+    std::thread::sleep(A_MOMENT);
+    program.ask("let-fork-go");
+    let stop = session.stopped();
+    match session.hears() {
+        FromAgent::Threads { .. } => {}
+        other => panic!("asked for the threads, the agent said {other:?}"),
+    }
+    session.lets_go(stop);
+    program.said("forked");
+    session.answers();
+}
+
+#[test]
+fn what_was_asked_of_a_busy_thread_inside_a_fork_is_answered_once_it_is_done() {
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "return 1  # with the lock");
+    program.ask("lock");
+    let (thread, stop) = session.stopped_at();
+    program.ask("hold-fork");
+    program.ask("fork");
+    program.said("forking");
+    session.ask(&FromEngine::Aside {
+        asked: Box::new(FromEngine::Evaluate {
+            frame: FrameId { stop, depth: 0 },
+            expression: "slow()".to_owned(),
+            detail: Detail::default(),
+            statements: false,
+        }),
+    });
+    program.said("inside");
+    session.ask(&FromEngine::Threads { settle_ms: 0 });
+    std::thread::sleep(A_MOMENT);
+    program.ask("leave");
+    let mut answered = (false, false);
+    while answered != (true, true) {
+        match session.hears() {
+            FromAgent::Aside { .. } => answered.0 = true,
+            FromAgent::Threads { .. } => answered.1 = true,
+            FromAgent::Spawned { .. } => {}
+            other => panic!("asked for two things, the agent said {other:?}"),
+        }
+    }
+    session.lets_go(thread);
+    program.ask("let-fork-go");
+    program.said("forked");
+    session.answers();
+}
+
+#[test]
+fn a_child_in_its_own_fork_handler_is_not_held_on_the_parents_session() {
+    a_child_in_its_own_fork_handler_leaves_the_parents_session_alone(&[]);
+}
+
+#[test]
+fn a_child_that_forks_in_its_own_fork_handler_does_not_read_the_parents_session() {
+    a_child_in_its_own_fork_handler_leaves_the_parents_session_alone(&["fork-in-the-handler"]);
+}
+
+/// the program registered its `after_in_child` handler before the agent did, so it runs in
+/// a child that has not given up its copy of the session
+fn a_child_in_its_own_fork_handler_leaves_the_parents_session_alone(asked: &[&str]) {
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "# before the agent has given the session up");
+    program.ask("handle-in-the-child");
+    for name in asked {
+        program.ask(name);
+    }
+    program.ask("fork");
+    match session.hears() {
+        FromAgent::Spawned { .. } => {}
+        other => panic!("the fork was reported as {other:?}"),
+    }
+    program.said("in-the-child");
+    // more than one, because a child reading as well takes some and not all
+    for _ in 0..20 {
+        session.answers();
+    }
+    program.ask("leave-the-child");
+    program.said("forked");
+    session.answers();
+}
+
+#[test]
+fn what_was_waiting_behind_an_answer_when_a_fork_began_is_answered_by_a_held_thread() {
+    // the thread was held before the fork, so it had no reason to look for anything the
+    // fork left behind. the first question takes the answering thread as long as it
+    // settles, and the fork waits for that one. the second is still in its queue
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.breaks_at(&program, "return 1  # with the lock");
+    session.ask(&FromEngine::Threads { settle_ms: 4000 });
+    session.ask(&FromEngine::Threads { settle_ms: 0 });
+    // read before the thread is held, which would answer the second itself
+    std::thread::sleep(A_MOMENT);
+    program.ask("lock");
+    let thread = match session.hears() {
+        FromAgent::Stopped { stop } => stop.thread,
+        other => panic!(
+            "the thread is held while the first answer settles, or this is about nothing: \
+             {other:?}"
+        ),
+    };
+    program.ask("take-the-lock");
+    program.ask("fork");
+    let mut answered = 0;
+    while answered < 2 {
+        match session.hears() {
+            FromAgent::Threads { .. } => answered += 1,
+            FromAgent::Spawned { .. } => {}
+            other => panic!("asked for the threads twice, the agent said {other:?}"),
+        }
+    }
+    session.lets_go(thread);
+    program.said("forked");
+    session.answers();
+}
+
+#[test]
+fn an_attach_to_a_copy_python_was_not_told_of_is_refused_for_that() {
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    let _listening = Listening::for_the(&program, 3);
+    program.ask("copy-myself");
+    let refused = program.said("refused-3");
+    assert!(
+        refused.contains("this process is a copy that a fork made"),
+        "{refused}"
+    );
+    program.said("copied");
+    session.answers();
+}
+
+#[test]
+fn a_copy_of_a_copy_made_as_the_program_is_given_back_is_refused_too() {
+    // the give-back is not under way in the first copy, and what it had yet to end is as
+    // it was in both
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut first = being_taken_down(&program);
+    let _listening = Listening::for_the(&program, 3);
+    program.ask("and-again");
+    program.ask("copy-myself");
+    let refused = program.said("refused-3");
+    assert!(
+        refused.contains("this process is a copy that a fork made"),
+        "{refused}"
+    );
+    program.said("copied");
+    first.read_to_the_end();
+}
+
+#[test]
+fn a_copy_of_a_program_that_was_given_back_can_be_attached_to() {
+    // the C library calls what the agent left with it, but there was no session for the
+    // copy to inherit
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    session.ask(&FromEngine::Detach);
+    session.until_it_is_being_given_back();
+    session.until_it_is_given_back();
+    let mut copy = attached_to_a_copy(&program);
+    copy.answers();
+    program.ask("leave-the-copy");
+    program.said("copied");
+}
+
+#[test]
+fn a_copy_made_while_a_fork_of_the_last_session_goes_on_is_answered() {
+    // the thread that is inside the fork is not in the copy, so nothing there ends it
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    program.ask("hold-the-lock");
+    program.said("locked");
+    program.ask("take-the-lock");
+    program.ask("fork-on-a-thread");
+    program.said("taking");
+    session.ask(&FromEngine::Detach);
+    session.until_it_is_being_given_back();
+    session.until_it_is_given_back();
+    let mut copy = attached_to_a_copy(&program);
+    copy.answers();
+    program.ask("leave-the-copy");
+    program.said("copied");
+    program.ask("release-the-lock");
+    program.said("forked");
+}
+
+/// a session in a copy that python was not told of, made once the last has been given back
+///
+/// nobody waits for the give-back's last act before the first copy is made. one made ahead
+/// of it is refused, and another is made
+fn attached_to_a_copy(program: &Program) -> Session {
+    let listening = Listening::for_the(program, 3);
+    let deadline = Instant::now() + PATIENCE;
+    program.ask("copy-myself");
+    loop {
+        if let Some(copy) = listening.joined_within(Duration::from_millis(20)) {
+            return copy.open();
+        }
+        if program.file("refused-3").exists() {
+            let refused = program.said("refused-3");
+            program.said("copied");
+            assert!(Instant::now() < deadline, "{refused}");
+            program.ask("copy-myself");
+        }
+        assert!(Instant::now() < deadline, "the copy never attached");
+    }
+}
+
+#[test]
+fn an_attach_before_a_child_has_given_up_its_copy_is_refused_after_a_give_back_too() {
+    // the agent's own handler has yet to run in this child, and it would end the session
+    let Some(program) = Program::start() else {
+        return;
+    };
+    given_back(&program);
+    let _listening = Listening::for_the(&program, 3);
+    program.ask("attach-in-the-handler");
+    program.ask("handle-in-the-child");
+    program.ask("fork");
+    let refused = program.said("refused-3");
+    assert!(
+        refused.contains("if python made the fork, try again"),
+        "{refused}"
+    );
+    program.said("in-the-child");
+    program.ask("leave-the-child");
+    program.said("forked");
+}
+
+/// a session opened and given back, to its end
+fn given_back(program: &Program) {
+    let mut session = program.attached(1);
+    session.ask(&FromEngine::Detach);
+    session.until_it_is_being_given_back();
+    session.until_it_is_given_back();
+    // the hang-up is not the give-back's last act, and an attach waits for that. this one
+    // has no handoff, so waiting is all it does
+    program.ask("attach-2");
+    program.said("attaching-2");
+    let refused = program.said("refused-2");
+    assert!(refused.contains("could not be deleted"), "{refused}");
+}
+
+#[test]
+fn a_child_that_goes_on_into_the_fork_it_was_made_in_has_children_like_any_other() {
+    // made by a `before` handler of the outer fork, which the child then makes as well.
+    // the agent was told of that fork once, in the parent
+    let Some(program) = Program::start() else {
+        return;
+    };
+    given_back(&program);
+    let _listening = Listening::for_the(&program, 3);
+    program.ask("fork-and-go-on");
+    program.ask("fork");
+    let refused = program.said("refused-3");
+    assert!(
+        refused.contains("if python made the fork, try again"),
+        "{refused}"
+    );
+    program.said("in-the-child");
+    program.ask("leave-the-child");
+    program.said("forked");
+}
+
+#[test]
+fn a_program_that_waits_in_a_before_handler_can_be_paused_there() {
+    let Some(program) = Program::start() else {
+        return;
+    };
+    let mut session = program.attached(1);
+    program.ask("hold-fork");
+    program.ask("fork");
+    program.said("forking");
+    match session.hears() {
+        FromAgent::Spawned { .. } => {}
+        other => panic!("the fork was reported as {other:?}"),
+    }
+    session.ask(&FromEngine::Pause);
+    match session.hears() {
+        FromAgent::Pausing { .. } => {}
+        other => panic!("the pause was answered with {other:?}"),
+    }
+    let thread = session.stopped();
+    program.ask("let-fork-go");
+    session.lets_go(thread);
+    program.said("forked");
+    session.answers();
 }

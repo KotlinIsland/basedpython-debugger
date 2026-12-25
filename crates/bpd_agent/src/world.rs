@@ -24,11 +24,13 @@
 //! avoid
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bpd_core::Mode;
 use pyo3::prelude::*;
+
+use crate::cells::ForkCell;
 
 /// whether a thread reaching a line should park
 ///
@@ -48,22 +50,45 @@ struct State {
     native: Vec<u64>,
     /// the threads parked inside a line callback right now
     parked: Vec<u64>,
+    /// notified by a thread as it parks, waited on by the thread stopping the world
+    arrived: Arc<Condvar>,
+    /// notified when the world is released, waited on by every parked thread
+    released: Arc<Condvar>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    requesters: Vec::new(),
-    native: Vec::new(),
-    parked: Vec::new(),
-});
+fn going() -> State {
+    State {
+        requesters: Vec::new(),
+        native: Vec::new(),
+        parked: Vec::new(),
+        arrived: Arc::new(Condvar::new()),
+        released: Arc::new(Condvar::new()),
+    }
+}
 
-/// notified by a thread as it parks, waited on by the thread stopping the world
-static ARRIVED: Condvar = Condvar::new();
+/// in a [`ForkCell`] because a forked child's world is not stopped, whatever its
+/// parent's was: the threads that would let it go are not in it
+static STATE: ForkCell<State> = ForkCell::new(going);
 
-/// notified when the world is released, waited on by every parked thread
-static RELEASED: Condvar = Condvar::new();
+/// have no thread park in a process that has just been copied
+///
+/// one store, because it is asked for before there is an interpreter to speak of. what
+/// is left is [`abandon`]'s
+#[cfg(unix)]
+pub(crate) fn does_not_park() {
+    PARKING.store(false, Ordering::Relaxed);
+}
+
+/// give up the stopped world of the process this one was forked from
+#[cfg(unix)]
+pub(crate) fn abandon() {
+    does_not_park();
+    STATE.abandon();
+}
 
 fn state() -> MutexGuard<'static, State> {
     STATE
+        .get()
         .lock()
         .expect("the world lock is only ever held to add a thread to a list or read one")
 }
@@ -106,9 +131,10 @@ pub(crate) fn park(python: Python<'_>, thread: u64) {
 fn wait_parked(thread: u64) {
     let mut held = state();
     held.parked.push(thread);
-    ARRIVED.notify_all();
+    held.arrived.notify_all();
     while PARKING.load(Ordering::Relaxed) {
-        held = RELEASED
+        let released = Arc::clone(&held.released);
+        held = released
             .wait(held)
             .expect("the world lock is only ever held to add a thread to a list or read one");
     }
@@ -121,8 +147,8 @@ fn let_go() {
     // taken and dropped so that a thread between its check of `PARKING` and
     // its wait cannot miss the notification: it holds the lock for both, and
     // this cannot be sent while it does
-    drop(state());
-    RELEASED.notify_all();
+    let released = Arc::clone(&state().released);
+    released.notify_all();
 }
 
 /// what stopping the world managed to stop
@@ -177,7 +203,8 @@ pub(crate) fn stop(
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return arrived;
             };
-            held = ARRIVED
+            let arrival = Arc::clone(&held.arrived);
+            held = arrival
                 .wait_timeout(held, left)
                 .expect("the world lock is only ever held to add a thread to a list or read one")
                 .0;

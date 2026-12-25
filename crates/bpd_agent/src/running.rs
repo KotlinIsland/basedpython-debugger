@@ -90,6 +90,12 @@ pub(crate) fn abandon() {
     GIVER.abandon();
 }
 
+/// whether a give-back has begun and has not finished — see [`GIVING_BACK`]
+#[cfg(unix)]
+pub(crate) fn giving_back() -> bool {
+    GIVING_BACK.load(Ordering::SeqCst)
+}
+
 /// whether the session is being given back, so a stop must not hold
 pub(crate) fn detaching() -> bool {
     DETACHING.load(Ordering::SeqCst)
@@ -105,6 +111,14 @@ pub(crate) fn arrive(python: Python<'_>, path: &str) -> PyResult<()> {
     crate::verify(python)?;
     match python.detach(the_last_session) {
         Last::Gone => {}
+        Last::Copied => {
+            return Err(PyRuntimeError::new_err(
+                "this process is a copy that a fork made of a program bpd was \
+                 debugging, and what python runs in a child after a fork has not \
+                 finished in it. if python made the fork, try again. if C code did, \
+                 without telling python, bpd cannot attach to this process",
+            ));
+        }
         Last::StillDebugging => {
             return Err(PyRuntimeError::new_err(
                 "the program is already being debugged by bpd. end that session, \
@@ -364,6 +378,8 @@ const GIVEN_BACK_WITHIN: std::time::Duration =
 enum Last {
     /// nothing: there was none, or it has been given back
     Gone,
+    /// it is another process's, and this one has yet to give up its copy
+    Copied,
     /// it is open, and nobody is giving it back
     StillDebugging,
     /// it is being given back, and that waits for this thread to leave a callback
@@ -394,6 +410,9 @@ enum Last {
 /// over is one that has finished. the other way round, the whole of one could begin
 /// between the two looks
 fn the_last_session() -> Last {
+    if crate::forks::a_copy() {
+        return Last::Copied;
+    }
     let deadline = std::time::Instant::now() + GIVEN_BACK_WITHIN;
     loop {
         if attach::in_session() {

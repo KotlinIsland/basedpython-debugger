@@ -42,8 +42,8 @@
 //! program can put the resulting warning in its own data. so [`stand_down`]
 //! joins it before a fork and [`resume_answering`] starts it again in the
 //! parent, and a request that arrives inside the window waits in the queue for
-//! the thread that comes after it — the same lossless delay a request arriving
-//! on the stood-down connection already has
+//! the thread that comes after it, or for a thread that is held before then, which
+//! answers it instead — see `taken_over`
 //!
 //! **a fork that lands while an answer is in flight gives the GIL back to wait
 //! for it.** the thread is inside `Python::attach` then, and the thread that is
@@ -160,9 +160,34 @@ fn answering() -> MutexGuard<'static, Answering> {
 /// answer a request about the process, with nothing held
 ///
 /// called from the connection's reader, which has no interpreter and must not
-/// wait for one
+/// wait for one, and which holds the stop registry — see `taken_over`
 pub(crate) fn answer(request: FromEngine) {
     queue(Job::Answer(request));
+}
+
+/// what the answering thread was still to answer when a fork took it off, for a thread
+/// that is held to answer
+///
+/// it comes back when the fork is over, and the fork can be waiting for the held thread.
+/// the engine waits for an answer before it asks anything else, so with a request left
+/// here it never asks for the thread to be let go
+///
+/// the caller holds the stop registry, and so does [`answer`]'s: a request is either
+/// queued by the time this looks, or finds the thread held
+#[cfg(unix)]
+pub(crate) fn taken_over() -> Vec<FromEngine> {
+    let mut state = answering();
+    if state.forking == 0 {
+        return Vec::new();
+    }
+    let mut requests = Vec::new();
+    for job in std::mem::take(&mut state.queue) {
+        match job {
+            Job::Answer(request) => requests.push(request),
+            Job::Watches => state.queue.push_back(Job::Watches),
+        }
+    }
+    requests
 }
 
 /// have the thread do what the data breakpoints' callback left for it
@@ -233,7 +258,8 @@ fn answer_requests() {
             loop {
                 if state.stopping {
                     // the queue is left exactly as it is: what is in it is
-                    // answered by the thread that comes after the fork
+                    // answered by the thread that comes after the fork, or by
+                    // one that is held before then
                     return;
                 }
                 if let Some(job) = state.queue.pop_front() {
@@ -330,6 +356,9 @@ pub(crate) fn stand_down(python: Python<'_>) {
     } else {
         join(handle);
     }
+    // what it had not come to, when a thread was held before this. one that is held from
+    // here on finds it for itself
+    crate::stops::hand_over();
 }
 
 /// wait for the answering thread to have gone

@@ -7,7 +7,8 @@
 //! [`crate::attach::send`]. on a free-threaded build there is no GIL to
 //! serialise them — a thread can be inside either of those while another calls
 //! `os.fork()` — and free-threaded builds are a first-class target, so the
-//! argument that holds on one build is not the argument
+//! argument that holds on one build is not the argument. and the agent's reader, which
+//! stays on the process across a fork while a thread is held, uses both without the GIL
 //!
 //! leaning on `os.fork()`'s stop-the-world instead would be guessing about
 //! interpreter internals, which is the thing this project refuses in the one
@@ -115,8 +116,9 @@ impl<T: Send + 'static> ForkCell<T> {
 
     /// give up the cell this process was forked holding
     ///
-    /// **takes no lock**, which is the whole point: it runs in
-    /// `os.register_at_fork(after_in_child=…)`, where a lock another thread
+    /// **takes no lock**, which is the whole point: it runs in a child that has just
+    /// been forked, from `os.register_at_fork(after_in_child=…)` or inside `fork()`
+    /// itself, where a lock another thread
     /// held at the instant of the fork would never be released. the next
     /// [`Self::get`] makes a fresh one
     ///

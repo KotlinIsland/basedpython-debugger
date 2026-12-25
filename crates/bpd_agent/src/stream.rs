@@ -33,8 +33,8 @@
 //! for the reason the control connection's reader is not — see
 //! [`crate::attach`]: cpython counts the process's operating system threads at
 //! `os.fork()` and a program can put the resulting warning in its own data. so
-//! [`stand_down`] joins the writer before a fork and [`resume_writing`] starts
-//! it again in the parent, and what has been queued and not written stays in
+//! [`stand_down`] joins the writer on the way into a fork, unless a thread is held, and
+//! [`resume_writing`] starts it again in the parent, and what has been queued and not written stays in
 //! the queue for the next writer. a forked child starts with the watch **off**
 //! and with a queue and a writer of its own, replaced without a lock the way
 //! every other cell of the session is — [`abandon`], from
@@ -220,8 +220,8 @@ struct Writer {
     running: Option<OwnThread<Writing>>,
     /// the handle while no thread holds it
     idle: Option<Writing>,
-    /// how many forks are between their `before` handler and their
-    /// `after_in_parent` one
+    /// how many forks are between standing the thread down and their
+    /// `after_in_parent` handler
     #[cfg(unix)]
     forking: usize,
     /// the writing half of the wakeup pair, or nothing before the first writer
@@ -304,7 +304,7 @@ fn ensure_writer() -> io::Result<()> {
         return Ok(());
     }
     #[cfg(unix)]
-    if writer.forking > 0 {
+    if writer.forking > 0 && !crate::forks::holding() {
         // the fork's `after_in_parent` handler starts it, because a thread
         // started inside the window is one cpython counts
         return Ok(());
@@ -493,13 +493,18 @@ fn stop(writer: &mut Writer, handle: OwnThread<Writing>) {
 
 /// take the writer off the process, because it is about to fork
 ///
-/// called from `os.register_at_fork(before=…)`, after the reader's own
-/// stand-down, on the thread that is forking and with the GIL held — nothing
-/// here needs the interpreter
+/// called inside `fork()`, after the reader's own stand-down and under the same rule:
+/// nothing here may need the interpreter, and nor may anything the writer does
 #[cfg(unix)]
-pub(crate) fn stand_down() {
+pub(crate) fn stand_down(first: bool) {
     let mut writer = writer();
-    writer.forking += 1;
+    if first {
+        writer.forking += 1;
+    }
+    if crate::forks::holding_another() {
+        // a thread on its way to being held waits for the writer — see `flush`
+        return;
+    }
     let Some(handle) = writer.running.take() else {
         // never wanted, or another fork is already in flight and has taken
         // it off
@@ -518,14 +523,32 @@ pub(crate) fn resume_writing() {
     let mut writer = writer();
     assert!(
         writer.forking > 0,
-        "every fork's `after_in_parent` handler follows its own `before` one"
+        "the writer is put back only by a fork that stood it down"
     );
     writer.forking -= 1;
-    if writer.forking > 0 || !writer.wanted {
+    if writer.forking > 0 {
+        return;
+    }
+    put_back(&mut writer);
+}
+
+/// put the writer back for a thread that is about to be held, if a fork has it off
+#[cfg(unix)]
+pub(crate) fn write_for_a_held_thread() {
+    let mut writer = writer();
+    if writer.forking > 0 {
+        put_back(&mut writer);
+    }
+}
+
+/// start the writer again, if one is wanted and there is none
+#[cfg(unix)]
+fn put_back(writer: &mut Writer) {
+    if writer.running.is_some() || !writer.wanted {
         return;
     }
 
-    if let Err(error) = start_writing(&mut writer) {
+    if let Err(error) = start_writing(writer) {
         attach::fatal(&format!(
             "the writer of the trace stream could not be started again after a \
              fork: {error}. records the ui runtime writes would go unsent and \

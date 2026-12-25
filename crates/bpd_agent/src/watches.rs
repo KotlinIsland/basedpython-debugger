@@ -135,8 +135,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, MutexGuard, OnceLock};
 
 use bpd_core::{
     Binding, Change, DataBreakpoint, Detail, Holder, PythonError, Resolved, StopReason, Unbound,
@@ -188,7 +188,15 @@ const DEALLOCATED: c_int = 5;
 /// for a data breakpoint is never registered with: cpython allows eight per
 /// interpreter and keeps some of them for itself, and taking one nobody needs
 /// would be taking it from the program
-static WATCHER: Mutex<Option<c_int>> = Mutex::new(None);
+///
+/// [`NO_WATCHER`] before that. read without a lock, because a forked child reads it
+static WATCHER: AtomicI32 = AtomicI32::new(NO_WATCHER);
+
+/// cpython numbers its watchers from nothing up
+const NO_WATCHER: c_int = -1;
+
+/// taken by the thread that asks cpython for the watcher, so that only one does
+static ASKING: ForkCell<()> = ForkCell::new(|| ());
 
 /// every place minted, every data breakpoint set, and the places that died
 static TABLE: ForkCell<Table> = ForkCell::new(Table::empty);
@@ -446,8 +454,8 @@ pub(crate) fn landing_here() -> bool {
     reason = "the dict watcher api is a C one, and pyo3-ffi does not wrap it"
 )]
 fn watcher(python: Python<'_>) -> Result<c_int, PythonError> {
-    let mut taken = WATCHER.lock().expect(HELD_FOR);
-    if let Some(id) = *taken {
+    let _asking = ASKING.get().lock().expect(HELD_FOR);
+    if let Some(id) = watcher_taken() {
         return Ok(id);
     }
     // SAFETY: called with the interpreter attached, with a callback that lives
@@ -458,8 +466,14 @@ fn watcher(python: Python<'_>) -> Result<c_int, PythonError> {
             PyErr::take(python).expect("PyDict_AddWatcher returns -1 only with an exception set");
         return Err(capture(python, &error));
     }
-    *taken = Some(id);
+    WATCHER.store(id, Ordering::SeqCst);
     Ok(id)
+}
+
+/// the watcher id, if cpython has given one
+fn watcher_taken() -> Option<c_int> {
+    let id = WATCHER.load(Ordering::SeqCst);
+    (id != NO_WATCHER).then_some(id)
 }
 
 /// the dict watcher
@@ -1671,7 +1685,7 @@ pub(crate) fn apply(python: Python<'_>, requests: Vec<DataBreakpoint>) -> PyResu
     }
     drop(existing);
 
-    let id = *WATCHER.lock().expect(HELD_FOR);
+    let id = watcher_taken();
     let (resolved, forgotten, dropped_plans) = {
         let mut table = table();
         let mut resolved = Vec::with_capacity(requests.len());
@@ -1791,7 +1805,7 @@ fn offer_forgotten_instructions(python: Python<'_>) -> PyResult<()> {
 pub(crate) fn abandon() {
     let landings = LANDINGS.with(|landings| std::mem::take(&mut *landings.borrow_mut()));
     drop(landings);
-    let id = *WATCHER.lock().expect(HELD_FOR);
+    let id = watcher_taken();
     if let (Some(id), Ok(mut table)) = (id, TABLE.get().try_lock()) {
         for entry in table.places.values() {
             // SAFETY: as in `apply` — a live place is a live dict
@@ -1801,6 +1815,7 @@ pub(crate) fn abandon() {
         table.places.clear();
         table.armed.clear();
     }
+    ASKING.abandon();
     TABLE.abandon();
     LANDING_CODES.abandon();
     LEFT.abandon();

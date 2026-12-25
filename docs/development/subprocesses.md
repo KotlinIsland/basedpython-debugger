@@ -254,8 +254,9 @@ free-threaded one:
     and still firing
 - the breakpoint table, the code registry and the stop registry, because they
     are memory
-- **every file descriptor this session opened** — the two on the control
-    connection, and the two of the socket pair the reader thread is woken through
+- **every file descriptor this session opened** — the control connection's, which the
+    reader and the writer share, and the two of the socket pair the reader thread is
+    woken through. once the trace stream has been watched, its writer's three as well
 
 and what it does not inherit is the thread that reads that connection. so a
 forked child would be an armed debuggee that can write to the session socket and
@@ -297,8 +298,9 @@ functions the interpreter holds references to
 **not `pthread_atfork`.** a `pthread_atfork` child handler is called by the C
 library from inside `fork()`, before cpython has put its own runtime back
 together — the GIL, the import lock and the per-interpreter locks are in whatever
-state the fork left them, and every call the handler has to make is a call into
-the interpreter. cpython runs `after_in_child` from `PyOS_AfterFork_Child`,
+state the fork left them, and every call this handler has to make is a call into
+the interpreter. taking the reader thread off is no such call, and
+[is done there](#the-window-and-what-arrives-in-it). cpython runs `after_in_child` from `PyOS_AfterFork_Child`,
 *after* reinitialising all of that and *before* `os.fork()` returns, which is the
 one place where both halves of the job are possible. it also has an order
 relative to cpython's own handlers, which `pthread_atfork` does not
@@ -307,7 +309,7 @@ what the handler does, in this order:
 
 1. **gives up the session.** from that instruction on nothing in the agent
     writes a frame: the one place a frame is written checks it first
-1. **closes both inherited descriptors** — see below
+1. **closes the descriptors it inherited** — see below
 1. **replaces the cells the session's state lives in**, so that the child can use
     them again without waiting on a lock a thread the fork did not keep was
     holding — see below
@@ -348,29 +350,28 @@ a breakpoint after the fork and read its own tool id back
 
 ### what cpython counts, and when
 
-the reader thread is joined in the `before` handler so that a fork happens on a
-single-threaded process. that is the whole point of the handler, and cpython
-counted the process's threads **before** running those handlers until
-[python/cpython#137109][counts] — so a program that stopped its threads there
-was warned about threads it no longer had. it is fixed in main and backported to
-3.13 and 3.14
+the reader thread is joined on the way into the fork so that it happens on a
+single-threaded process. until [python/cpython#137109][counts] cpython counted the
+process's threads **after** the `after_in_parent` handlers, so a program that started
+its threads again there was warned about threads that were not on the process when it
+forked. it is fixed in main and backported to 3.13 and 3.14: measured, 3.13.5 counts late and
+3.13.18 and 3.14.10 do not
 
-an interpreter without the fix counts the agent's reader thread and the debuggee
-records a `DeprecationWarning` a bare run does not:
+an interpreter without the fix counts the agent's reader thread, which is back by then,
+and the debuggee records a `DeprecationWarning` a bare run does not:
 
 ```text
 bare       as launched: []
 under bpd  as launched: ['DeprecationWarning']
 ```
 
-there is nothing bpd can do about that from inside the fork: the only thing that
-runs before the count is the audit hook, and killing and respawning the reader
-thread around every fork would be a worse debugger than the warning is a
-problem. `attach::stand_down` **joins** the thread rather than signalling it and
+there is nothing bpd can do about that from inside the fork: nothing of its own runs
+after that count, and a program left without a reader until something did could be
+asked nothing meanwhile. `attach::stand_down_for_a_fork` **joins** the thread rather than signalling it and
 leaving it, and the join waits for the kernel as well as for `pthread_join` —
 [below](#the-parent-is-not-left-multi-threaded-either) — because that is the
 only thing that says the operating system thread has gone, which is what
-cpython counts, when it counts late enough to see it
+cpython counts
 
 a joined thread of the **program's** own has no such wait, and linux counts one
 for a moment after `pthread_join` has returned. that is a second way for the
@@ -401,8 +402,8 @@ coincidence rather than a result
 the agent has one more thread when a client is watching
 [the ui recompose](basedpython-ui.md): the one that writes the trace stream,
 which is put on the process by the first watch and never before. it goes the
-same way in the same handlers — `stream::stand_down` joins it after the reader
-in `before`, and `stream::resume_writing` starts it again in `after_in_parent` —
+same way in the same places — `stream::stand_down` joins it after the reader,
+inside `fork()`, and `stream::resume_writing` starts it again in `after_in_parent` —
 with whatever it had queued still queued for the next writer, so the count
 cpython takes is unchanged by a watch. a forked child starts with the watch off
 and a queue of its own
@@ -414,11 +415,13 @@ and a queue of its own
 a fork keeps only the calling thread, so a lock another thread held at the
 instant of the fork is one the child's copy would wait on for ever — and unlike
 almost everything else in the agent, that is not something the GIL rules out. the
-reader thread is off the process by then, because the `before` handler stood it
-down. what is still on it is the **program's** threads: one inside `send` holds
-the writing end across a socket write, and one registering a stop holds the stop
-registry. on a gil build `os.fork()` holds the GIL and so do both of those, which
-keeps them apart. on a free-threaded build nothing does
+reader thread is still on the process at the copy
+[while a thread is held](#the-window-and-what-arrives-in-it), and it takes the stop
+registry and the writing end to answer what it reads, and never the GIL. and the
+**program's** threads are on it: one inside `send` holds the writing end across a
+socket write, and one registering a stop holds the stop registry. on a gil build
+`os.fork()` holds the GIL and so do both of those, which keeps them apart. on a
+free-threaded build nothing does
 
 measured on 3.14t, and the measurement is the reason this is written down rather
 than assumed either way: with the stop registry deliberately held for twenty
@@ -437,8 +440,8 @@ follows is why it does not have to
 so nothing the handler does takes one:
 
 - the descriptors are closed **by number**. their owning values are unreachable
-    in a forked child anyway — one is on the stack of a thread that did not
-    survive, the other behind the lock in question
+    in a forked child anyway — they are behind the locks in question, or on the stack
+    of a thread that did not survive
 - the code objects to clear come from an **immutable snapshot behind an atomic
     pointer**, republished by the one place `set_local_events` is called whenever
     the set changes. what the child reads is whatever was published at the instant
@@ -458,11 +461,11 @@ the three pieces of state a session keeps are not `static Mutex<T>`. each is a
 store of null, and the next use makes a fresh one — so a child never takes a lock
 to stop using what it inherited
 
-| cell              | what a thread could be holding it for             | what the child gets          |
-| ----------------- | ------------------------------------------------- | ---------------------------- |
-| the writing end   | a frame being written to the session socket       | nothing connected            |
-| the reader        | a concurrent fork standing the reader thread down | no reader, and none to start |
-| the stop registry | a thread registering itself as held               | no thread held               |
+| cell              | what a thread could be holding it for                          | what the child gets          |
+| ----------------- | -------------------------------------------------------------- | ---------------------------- |
+| the writing end   | a frame being written to the session socket                    | nothing connected            |
+| the reader        | a concurrent fork standing the reader thread down              | no reader, and none to start |
+| the stop registry | a thread registering itself as held, or the reader finding one | no thread held               |
 
 **the cell that is given up is not freed.** either reason on its own is enough:
 its mutex can be locked by a thread the fork did not keep, and destroying a
@@ -492,8 +495,9 @@ registry it inherited. a child that inherited a locked one waits there for ever,
 and its parent waits for it in `waitpid`
 
 that test does **not** fail on today's interpreters without the cells, and it is
-worth saying why rather than leaving it looking like coverage: the fork waits, as
-above, so the child never inherits a locked table to hang on. what it does catch
+worth saying why rather than leaving it looking like coverage: the fork waits for the
+program's threads, as above, and the reader has the table for a moment a fork seldom
+lands in. what it does catch
 is the child no longer having a special case — the exit path used to return early
 in a forked child precisely because the registry was not safe to read there, and
 now it reads it like any other process
@@ -552,11 +556,14 @@ counting
 
 **the warning is taken away by taking the thread away.** the count keys on the
 threads alive at the instant of the fork and not on whether the process ever had
-one, so a thread that is not running then does not produce it. the agent
-registers `before` and `after_in_parent` beside the `after_in_child` above: the
-first stands the reader thread down, the second starts it again. where cpython
-takes the count was measured from both sides, on 3.13, 3.14, 3.15 and a
-free-threaded 3.14 — a thread stopped in a `before` handler is not counted, and
+one, so a thread that is not running then does not produce it. the reader thread
+is stood down inside `fork()` itself, by a `pthread_atfork` handler, and started
+again by an `after_in_parent` one beside the `after_in_child` above. a `before`
+handler counts the fork, and takes off the thread that answers a running program,
+which can need the GIL that only python can give back. where cpython
+takes the count, on a release with
+[the fix](#what-cpython-counts-and-when), was measured from both sides, on 3.13, 3.14,
+3.15 and a free-threaded 3.14 — a thread stopped in a `before` handler is not counted, and
 one started in an `after_in_parent` handler is not counted either
 
 the thread is **joined**, not signalled and abandoned, and on linux the join
@@ -577,8 +584,55 @@ rather than by a second one
 
 #### the window, and what arrives in it
 
-between `before` and `after_in_parent` nothing is reading the connection. a
-request that arrives there **waits in the kernel's receive buffer** and is read
+between the reader being stood down and `after_in_parent` nothing is reading the
+connection, so nothing that a fork can wait for may be waiting for the reader.
+the reader was stood down in the `before` handler once, and two things were:
+
+- cpython takes the import lock **after** the `before` handlers. a thread held
+    while it owns that lock, at a breakpoint or by a pause that caught it inside an
+    import, was never let go: the resume was not read, the fork never came back, and
+    bpd going away was not noticed either
+- a program bpd attached to registered its own fork handlers before the agent did,
+    so its `before` ones run after the agent's and its `after_in_parent` ones ahead
+    of it. a breakpoint in one, or a lock one of them wants that a held thread has,
+    ended the same way
+
+so it is stood down at the last moment there is, inside `fork()`, when cpython has
+its locks and every `before` handler has returned. and it is on the process
+**whenever a thread is held**: a fork leaves it there while another thread is
+held, and a thread that is about to be held while a fork has it off puts it back.
+the program records what it would have anyway, because a held thread is another
+thread of its own, and one held inside its own fork's handlers is held before the
+count or after it. `forks::Held` is what keeps that, for the thread that writes the
+trace stream too, and the tests are
+`a_thread_held_with_the_import_lock_is_still_answered_while_a_fork_waits_for_it`
+in `crates/bpd_engine/tests/forks.rs` and the ones on fork handlers in
+`given_back.rs`
+
+the thread that answers a running program is not put back for a held thread. it is
+taken off in the `before` handler because that can need the GIL, and there would be
+no taking it off again at the copy. so what it was still to answer is answered by the
+held thread, which matters because an engine waits for one answer before it asks for
+anything else, the resume included. with nothing held, a question asked of the
+program while a fork waits is answered when the fork is over
+
+a **forked child** has no session from the first instruction it runs, which the same
+`pthread_atfork` says for it. the program's own `after_in_child` handlers can run
+before the agent's, and one that reached a breakpoint used to report it on the
+parent's connection and wait there for a resume that nothing could send it. so a
+breakpoint in one of those does not stop, whether children are debugged or not: the
+child's own session begins in the agent's handler. nor is the child's world stopped
+because its parent's was. the threads that would have let it go are not in it, and a
+child forked out of a native call while the world was stopped used to park at its first
+line for ever
+
+a copy made by C code that tells python nothing, through `ctypes` or an extension, runs
+no handler of python's. it has no session either. when it was made during a session, or
+while one was being given back, nothing there can give up what it inherited, so an attach
+to it is refused and says so. a copy of a program that had been given back has no session
+to give up, and can be attached to
+
+a request that arrives in the window **waits in the kernel's receive buffer** and is read
 afterwards. that is true because of where the reader is allowed to stop: it
 waits with `poll` on the socket *and* on a wakeup, and standing down wins over a
 frame that has begun to arrive — so it only ever stands down **between** frames,
@@ -591,24 +645,24 @@ something to say and the bytes wait
 #### a stop in flight
 
 a thread held at a breakpoint is held with the GIL released, so a fork on another
-thread neither waits for it nor disturbs it. the resume it is waiting for is a
-request like any other: if it arrives in the window it waits in the receive
-buffer and is delivered when the reader starts again, and the thread stays held
-until then rather than being let go early or lost.
+thread neither waits for it nor disturbs it, unless the held thread has the import
+lock. the resume it is waiting for is read at once, because the reader stays on the
+process while a thread is held.
 `a_thread_held_at_a_breakpoint_is_still_answered_while_another_thread_forks` is
 what says so — it holds a worker on a breakpoint, has the main thread fork over
 and over until the test releases it, and walks the stack and evaluates in the
 middle of that
 
-the `before` handler runs on the forking thread **with the GIL held, and does not
-give it back**. everything it does is a socket write and a join, none of which
-needs the interpreter — and releasing it would put a wait for the GIL inside
-`os.fork()` that a bare run does not have, where a C extension holding the GIL
-elsewhere could hold the program's fork up
+the reader is joined on the forking thread **with the GIL held, and it is not
+given back**. all it takes is a socket write and a join, and neither they nor
+anything the reader does needs the interpreter, which is stopped by then on a
+free-threaded build. releasing the GIL would put a wait for it inside `os.fork()`
+that a bare run does not have, where a C extension holding it elsewhere could hold
+the program's fork up
 
 #### two threads forking at once
 
-`before` counts rather than flags, and the reader goes back on when the **last**
+a fork counts rather than flags, and the reader goes back on when the **last**
 fork in flight is through. so a fork that starts while another is still going
 still finds the thread gone, instead of finding it just restarted by the other
 one's `after_in_parent`
@@ -803,13 +857,13 @@ lock, for the reason everything else that handler touches is
 
 ### what the handler does instead of disarming
 
-the same first two steps — give the inherited session up, close the four
+the same first two steps — give the inherited session up, close its
 descriptors, replace the cells — and then, instead of taking the tool off the
 process:
 
 1. **open a connection of its own**, to the endpoint it inherited, presenting
-    the token it inherited. that is a fifth descriptor rather than a second owner
-    of its parent's: the parent's four were closed first, so there is no instant
+    the token it inherited. that is a new descriptor rather than a second owner
+    of its parent's: the inherited ones were closed first, so there is no instant
     at which this process holds a writable handle on a socket it does not own
 1. **record itself as the process that reports children**, so that its own
     subprocesses are its session's to report. the audit hook compares the pid
@@ -825,7 +879,8 @@ process:
     where the restart sent them
 
 the reason is `StopReason::Forked`, carrying the file, the line and the
-**parent's pid**. it is the child's `Entry`: nothing of the child has run. the
+**parent's pid**. it is the child's `Entry`: nothing of the child has run but
+fork handlers registered before the agent's. the
 parent's pid is on it because the two sessions are otherwise unrelated numbers,
 and a client shown two with nothing between them cannot tell which program made
 which
