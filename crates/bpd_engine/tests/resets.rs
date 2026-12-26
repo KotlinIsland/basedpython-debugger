@@ -329,6 +329,35 @@ fn reset_target_called_from(
     }
 }
 
+/// cpython 3.13 has no `sys.abiflags` on windows, and 3.13 is where getting past
+/// a frame that ends in `RETURN_CONST` asks whether the interpreter is a debug
+/// build. every such unwind was refused there with an `AttributeError`
+#[test]
+fn a_frame_is_unwound_to_on_an_interpreter_that_has_no_abiflags() {
+    let program = format!("import sys\n\nvars(sys).pop('abiflags', None)\n{PROGRAM}");
+    let fixture = Fixture::new("reset_without_abiflags", &program);
+    let mut debuggee = launch(&fixture);
+    let inside = line_of(&program, "    bottom = 1");
+    held_at(&mut debuggee, &fixture.path(), inside);
+    let stack = debuggee.the_stack(None).expect("the stack was answered");
+    assert_eq!(stack.frames[2].name(), "outer");
+
+    let restarted = debuggee
+        .restart_frame(stack.frames[2].id, Again::InPlace)
+        .expect("the restart request was answered");
+    assert!(
+        matches!(restarted, Restarted::Unwinding(_)),
+        "expected an unwind to `outer`, got {restarted:?}"
+    );
+    let stop = landed(&mut debuggee);
+    assert!(
+        matches!(&stop.reason, StopReason::FrameReset(reset) if reset.frame.function == "outer"),
+        "expected the reset of `outer` to land, got {:?}",
+        stop.reason
+    );
+    to_exit(&mut debuggee);
+}
+
 #[test]
 fn a_frame_two_deep_is_reset_after_the_frames_above_it_are_forced_out() {
     let fixture = Fixture::new("reset_deep", PROGRAM);

@@ -454,9 +454,12 @@ pub(crate) fn leaves(
 }
 
 /// whether this interpreter was built with its own assertions on
+///
+/// asked by the function a debug build has and a release build does not, which is
+/// how cpython's own tests ask it. `sys.abiflags` says it too, and 3.13 has none
+/// on windows
 fn a_debug_build(python: Python<'_>) -> PyResult<bool> {
-    let flags: String = python.import("sys")?.getattr("abiflags")?.extract()?;
-    Ok(flags.contains('d'))
+    python.import("sys")?.hasattr("gettotalrefcount")
 }
 
 /// whether a forced return of this frame goes to the frame below it, rather than
