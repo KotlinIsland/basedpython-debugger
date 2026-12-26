@@ -34,6 +34,8 @@ exception, and an interpreter `bpd` cannot debug is refused naming why
     the process started
 - **data breakpoints** — stop after a write to a global, an attribute or a dict
     entry, with what it held before and after
+- **attribute breakpoints** — set on the line that declares an attribute, and
+    stop before each read or write of it, on every instance of the class
 - **attach** to a python 3.14 program that is already running, through PEP 768,
     and give it back running — on linux and macos
 - **child processes** — a child the program starts can be debugged as a session

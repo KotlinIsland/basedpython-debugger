@@ -36,17 +36,24 @@ compatibility layer holding it back:
 
 ## status
 
-early, and **nothing is published yet**: [the release path](development/releasing.md)
-is armed rather than run. a `v*` tag builds a wheel per platform, installs each
-one and debugs five interpreters through it, and uploads to pypi once a person
-approves — and until the first tag is pushed there is nothing there to install.
-the design lives under [development](development/architecture.md), and the order
-of work is in `ROADMAP.md`
+early, and published to pypi as
+[`basedpython-debugger`](https://pypi.org/project/basedpython-debugger/):
 
-what exists today is five subcommands — `bpd doctor`, which reports whether an
+```sh
+uv tool install basedpython-debugger
+```
+
+a `v*` tag builds a wheel per platform, installs each one and debugs five
+interpreters through it, and uploads to pypi once a person approves:
+[the release path](development/releasing.md). the design lives under
+[development](development/architecture.md), and the order of work is in
+`ROADMAP.md`
+
+what exists today is six subcommands — `bpd doctor`, which reports whether an
 interpreter can be debugged; `bpd launch`, which runs a program with the agent
-attached and stops it before its first statement; `bpd dap` and `bpd mcp`, the
-two front ends; and `bpd cache`, which shows what the agent staging cache holds:
+attached and stops it before its first statement; `bpd attach`, which says where
+every thread of a running program is; `bpd dap` and `bpd mcp`, the two front
+ends; and `bpd cache`, which shows what the agent staging cache holds:
 
 ```sh
 cargo run --bin bpd -- doctor python3.14
