@@ -1721,7 +1721,6 @@ while not os.path.exists("go"):
 print("done", flush=True)
 "#;
 
-#[cfg(unix)]
 /// an attribute declared, then used in two ways
 const USED: &str = r#"class Config:
     timeout = 30  # declares
@@ -1784,6 +1783,7 @@ fn a_breakpoint_with_an_access_answers_with_the_use_it_stopped_before() {
     assert_eq!(accessed["found"]["value"]["content"]["text"], "5", "{read}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_detach_gives_the_program_back_with_none_of_its_catchpoints_or_data_breakpoints() {
     // a give back puts every setting a session can change back to what a fresh
