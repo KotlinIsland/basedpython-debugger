@@ -394,7 +394,7 @@ fn metadata(distribution: &str, version: &str) -> String {
          Requires-Python: {}\n\
          License: MIT\n\
          Project-URL: repository, {REPOSITORY}\n\
-         Project-URL: documentation, {REPOSITORY}/tree/main/docs/development\n\
+         Project-URL: documentation, https://kotlinisland.github.io/basedpython-debugger/\n\
          Project-URL: releases, {REPOSITORY}/releases\n\
          Project-URL: issues, {REPOSITORY}/issues\n\
          Description-Content-Type: text/markdown\n\

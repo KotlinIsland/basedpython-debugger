@@ -7,10 +7,10 @@ this is the high level view. the per-task breakdown lives in
 
 ## what "finished" means anywhere on this page
 
-a milestone is finished when the standard in the contributing section of
-[README.md](README.md) holds for it: tests that fail without the change, clean
-clippy and hooks, no placeholder of any kind, every new failure mode reporting a
-cause a user can act on, and a docs page wired into the nav
+a milestone is finished when the standard in [CONTRIBUTING.md](CONTRIBUTING.md)
+holds for it: tests that fail without the change, clean clippy and hooks, no
+placeholder of any kind, every new failure mode reporting a cause a user can act
+on, and the feature in the user docs and wired into the nav
 
 a milestone is **not** finished because the happy path works
 

@@ -1,11 +1,14 @@
 """check the docs tree against the zensical.toml nav
 
-two lists are meant to agree: the pages on disk under `docs/`, and the document
-paths in the `zensical.toml` nav. a page missing from the nav is orphaned in the
+two lists are meant to agree: the pages on disk under `docs/user`, which is what
+the site is built from, and the document paths in the `zensical.toml` nav. a page missing from the nav is orphaned in the
 built site, and a nav entry with no page behind it is a dead link
 
 `zensical build --strict` reports neither, so this is the only guard against the
 two drifting apart
+
+the design docs in `docs/development` are not in the site, so nothing builds them:
+their links to each other are checked here instead
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 DOCS = ROOT / "docs"
+USER = DOCS / "user"
+DESIGN = DOCS / "development"
 
 
 def nav_paths(nav: object) -> list[str]:
@@ -58,7 +63,11 @@ def _known_names() -> set[str]:
 def vanished_names() -> list[str]:
     """sentence-shaped names the docs cite that no longer exist in the crates"""
     known = _known_names()
-    pages = list(DOCS.rglob("*.md")) + [ROOT / "README.md", ROOT / "ROADMAP.md"]
+    pages = list(DOCS.rglob("*.md")) + [
+        ROOT / "README.md",
+        ROOT / "CONTRIBUTING.md",
+        ROOT / "ROADMAP.md",
+    ]
     gone: dict[str, set[str]] = {}
     for page in pages:
         if not page.is_file():
@@ -75,33 +84,73 @@ def vanished_names() -> list[str]:
     ]
 
 
-def escaping_links() -> list[str]:
-    """every relative link that leaves `docs/`
+def _links(page: Path) -> list[tuple[int, str]]:
+    """every relative link of a page, with the line it is on"""
+    return [
+        (number, target)
+        for number, line in enumerate(
+            page.read_text(encoding="utf-8").splitlines(), start=1
+        )
+        for target in re.findall(r"\]\(([^)]+)\)", line)
+        if not target.startswith(("http://", "https://", "mailto:"))
+    ]
 
-    a docs page can only link to another docs page: the site is built from this
-    directory, so `../../ROADMAP.md` resolves to nothing and `zensical build
-    --strict` fails on it. that has been written three separate times, always by
-    someone reaching for the roadmap, and each time it was found by a CI job
-    rather than by the hooks — so it is checked here, where it costs nothing
+
+def escaping_links() -> list[str]:
+    """every relative link of a page in the site that leaves `docs/user`
+
+    the site is built from this directory, so `../../ROADMAP.md` resolves to nothing
+    and `zensical build --strict` fails on it. that has been written three separate
+    times, always by someone reaching for the roadmap, and each time it was found by
+    a CI job rather than by the hooks — so it is checked here, where it costs nothing
     """
-    escaping = []
-    for page in sorted(DOCS.rglob("*.md")):
-        for number, line in enumerate(page.read_text().splitlines(), start=1):
-            for target in re.findall(r"\]\(([^)]+)\)", line):
-                if target.startswith(("http://", "https://", "#", "mailto:")):
-                    continue
-                landing = (page.parent / target.split("#", 1)[0]).resolve()
-                if not landing.is_relative_to(DOCS.resolve()):
-                    here = page.relative_to(DOCS)
-                    escaping.append(f"{here}:{number} -> {target}")
-    return escaping
+    return [
+        f"{page.relative_to(DOCS)}:{number} -> {target}"
+        for page in sorted(USER.rglob("*.md"))
+        for number, target in _links(page)
+        if not (page.parent / target.split("#", 1)[0])
+        .resolve()
+        .is_relative_to(USER.resolve())
+    ]
+
+
+def _anchors(page: Path) -> set[str]:
+    """the anchor github gives each heading of a page"""
+    anchors: set[str] = set()
+    fenced = False
+    for line in page.read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        heading = None if fenced else re.match(r"#{1,6} +(.+?) *$", line)
+        if heading is None:
+            continue
+        said = re.sub(r"\[([^]]*)\]\([^)]*\)", r"\1", heading.group(1)).lower()
+        base = re.sub(r"[^\w\- ]", "", said).replace(" ", "-")
+        anchor, count = base, 0
+        while anchor in anchors:
+            count += 1
+            anchor = f"{base}-{count}"
+        anchors.add(anchor)
+    return anchors
+
+
+def broken_design_links() -> list[str]:
+    """every relative link of a design page whose page or heading is not there"""
+    broken = []
+    for page in sorted(DESIGN.rglob("*.md")):
+        for number, target in _links(page):
+            path, _, anchor = target.partition("#")
+            landing = (page.parent / path).resolve() if path else page
+            if not landing.is_file() or (anchor and anchor not in _anchors(landing)):
+                broken.append(f"{page.relative_to(DOCS)}:{number} -> {target}")
+    return broken
 
 
 def main() -> int:
     config = tomllib.loads((ROOT / "zensical.toml").read_text())
     nav = nav_paths(config["project"]["nav"])
 
-    on_disk = sorted(str(p.relative_to(DOCS)) for p in DOCS.rglob("*.md"))
+    on_disk = sorted(p.relative_to(USER).as_posix() for p in USER.rglob("*.md"))
 
     problems: list[str] = []
 
@@ -112,16 +161,20 @@ def main() -> int:
     report("on disk but not in the zensical.toml nav", sorted(set(on_disk) - set(nav)))
     report(
         "in the zensical.toml nav but missing on disk",
-        sorted(p for p in nav if not (DOCS / p).is_file()),
+        sorted(p for p in nav if not (USER / p).is_file()),
     )
     report(
         "duplicated in the zensical.toml nav",
         sorted({p for p in nav if nav.count(p) > 1}),
     )
     report(
-        "linking out of docs/, which the site cannot resolve — quote the file "
+        "linking out of docs/user, which the site cannot resolve — quote the file "
         "or say its name instead of linking to it",
         escaping_links(),
+    )
+    report(
+        "a link in the design docs to a page or a heading that is not there",
+        broken_design_links(),
     )
     report(
         "named as evidence in the docs and gone from the crates — a page that "

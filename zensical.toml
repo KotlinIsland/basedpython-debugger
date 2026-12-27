@@ -3,10 +3,12 @@ site_name = "basedpythondebugger"
 site_description = "a debugger for python and basedpython, built on PEP 669"
 site_author = "KotlinIsland"
 site_url = "https://kotlinisland.github.io/basedpython-debugger/"
-docs_dir = "docs"
+# what people who use bpd read. the design docs are in `docs/development`, are read
+# on github, and are not in the site
+docs_dir = "docs/user"
 repo_url = "https://github.com/KotlinIsland/basedpython-debugger"
 repo_name = "KotlinIsland/basedpython-debugger"
-edit_uri = "edit/main/docs"
+edit_uri = "edit/main/docs/user"
 
 [project.theme]
 features = [
@@ -57,41 +59,29 @@ name = "basedpython-debugger on GitHub"
 basedpythondebugger = "index.md"
 
 [[project.nav]]
-development = [
-    "development/architecture.md",
-    "development/launching.md",
-    "development/attach.md",
-    "development/caches.md",
-    "development/async-stacks.md",
-    "development/breakpoints.md",
-    "development/catchpoints.md",
-    "development/data-breakpoints.md",
-    "development/attribute-breakpoints.md",
-    "development/state.md",
-    "development/stepping.md",
-    "development/jumps.md",
-    "development/restarts.md",
-    "development/hot-code-replacement.md",
-    "development/trail.md",
-    "development/threads.md",
-    "development/sessions.md",
-    "development/dap.md",
-    "development/vscode.md",
-    "development/intellij.md",
-    "development/basedpython-pycharm.md",
-    "development/basedpython-ui.md",
-    "development/agent-interface.md",
-    "development/mcp.md",
-    "development/scripts.md",
-    "development/queries.md",
-    "development/retainers.md",
-    "development/facts.md",
-    "development/releasing.md",
-    "development/testing.md",
-    "development/overhead.md",
-    "development/python-support.md",
-    "development/source-mapping.md",
-    "development/in-place.md",
-    "development/django-templates.md",
-    "development/subprocesses.md",
+"getting started" = [
+    "getting-started.md",
+    "pycharm.md",
+    "vscode.md",
+    "neovim.md",
+    "agents.md",
+]
+
+[[project.nav]]
+features = [
+    "data-flow.md",
+    "attribute-breakpoints.md",
+    "breakpoints.md",
+    "stepping.md",
+    "threads.md",
+    "attach.md",
+    "child-processes.md",
+    "django.md",
+    "basedpython.md",
+]
+
+[[project.nav]]
+reference = [
+    "configuration.md",
+    "command-line.md",
 ]

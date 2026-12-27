@@ -34,7 +34,7 @@ arrives held with nothing able to resume it is a hung program — which is why t
 flag needed the sink before it needed the flag. it also waits for **every**
 session before it returns, because leaving would close the connection to a child
 that is still running and the agent answers a vanished debugger by ending the
-process. [child processes](subprocesses.md#what-bpd-launch-debug-children-does-with-one)
+process. [child processes](subprocesses.md#what-bpd-launch---debug-children-does-with-one)
 has both, and the one difference this makes to when the command returns
 
 the setting is asked for while the program is still held at its entry stop, so

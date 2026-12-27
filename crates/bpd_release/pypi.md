@@ -88,6 +88,6 @@ every platform above, and what is not built says so
 ## links
 
 - [repository](https://github.com/KotlinIsland/basedpython-debugger)
-- [design and feature docs](https://github.com/KotlinIsland/basedpython-debugger/tree/main/docs/development)
+- [docs](https://kotlinisland.github.io/basedpython-debugger/)
 - [releases](https://github.com/KotlinIsland/basedpython-debugger/releases)
 - [issues](https://github.com/KotlinIsland/basedpython-debugger/issues)
