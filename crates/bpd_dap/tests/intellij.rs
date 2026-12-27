@@ -7,14 +7,13 @@
 //! map a `DapLaunchArgumentsProvider` hands the platform — which becomes the
 //! `launch` request [`bpd_dap::Configuration`] reads
 //!
-//! this is the seam where they drift, and it is worse here than in vs code:
-//! `Configuration` deliberately does **not** deny unknown fields, because a DAP
-//! `launch` carries the client's own keys — `type`, `request`, `name`. so a
-//! misspelled attribute is not an error, it is a setting the person fills in,
-//! sees saved, and never gets. that is the placeholder ban in a kotlin map, and
-//! nothing in either language catches it
+//! this is the seam where they drift: `Configuration` deliberately does **not**
+//! deny unknown fields, because a DAP `launch` carries the client's own keys —
+//! `type`, `request`, `name`. so a misspelled attribute is not an error, it is a
+//! setting the person fills in, sees saved, and never gets. that is the
+//! placeholder ban in a kotlin map, and nothing in either language catches it
 //!
-//! **the field lists are asked of serde**, the same way `vscode.rs` asks. what
+//! **the field lists are asked of serde** rather than written down again. what
 //! is read out of the kotlin is the map literal itself, and this test fails
 //! loudly if it cannot find one rather than passing on an empty set
 //!

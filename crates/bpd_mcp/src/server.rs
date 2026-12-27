@@ -3373,8 +3373,8 @@ mod tests {
 
     /// the arguments one tool really parses, asked of serde rather than listed
     ///
-    /// the same trick `crates/bpd_dap/tests/vscode.rs` uses on the vs code
-    /// manifest, for the same seam: a schema and a struct are two descriptions
+    /// the same trick `crates/bpd_dap/tests/intellij.rs` uses on the intellij
+    /// plugin, for the same seam: a schema and a struct are two descriptions
     /// of one thing, and nothing makes them agree
     macro_rules! parsed_by {
         ($($tool:literal => $args:ty),* $(,)?) => {

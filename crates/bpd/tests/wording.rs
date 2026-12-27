@@ -13,8 +13,8 @@
 //! matches on a phrase notices the gap between two of them
 //!
 //! so this reads the source rather than any behaviour, which is unusual here
-//! and is the only thing that can see it — `crates/bpd_dap/tests/vscode.rs`
-//! reads the extension manifest off disk for the same kind of reason
+//! and is the only thing that can see it — `crates/bpd_dap/tests/intellij.rs`
+//! reads the plugin's kotlin off disk for the same kind of reason
 
 use std::path::{Path, PathBuf};
 

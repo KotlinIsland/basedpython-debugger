@@ -348,8 +348,7 @@ class BpdSessionTest : HeavyPlatformTestCase() {
     /**
      * a relative path is refused rather than resolved
      *
-     * this is the rule `editors/vscode/extension.js` carries and the reason it
-     * carries it: an IDE's working directory is not a directory the user chose,
+     * an IDE's working directory is not a directory the user chose,
      * so resolving against it would start whichever `bpd` happened to be there
      */
     fun testARelativeExecutableIsRefused() {

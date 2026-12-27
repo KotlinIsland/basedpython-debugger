@@ -1,7 +1,6 @@
 # the intellij plugin
 
-`editors/intellij/` is a **registration**, the same way
-[the vs code extension](vscode.md) is, and deliberately nothing else
+`editors/intellij/` is a **registration**, and deliberately nothing else
 
 a jetbrains IDE resolves a debug session through a run configuration type and a
 `ProgramRunner`, neither of which can be named from a settings file. so without
@@ -79,8 +78,7 @@ debugpy backend names the same two
 
 ## where `bpd` is found
 
-the rule is [the vs code extension's](vscode.md#where-bpd-is-found), copied
-field for field:
+a hard-coded path would be a lie on someone else's machine, so it is a lookup:
 
 | `bpd executable`           | what happens                                                    |
 | -------------------------- | --------------------------------------------------------------- |
@@ -268,13 +266,11 @@ deadline, and the deadline's message names the thing that never arrived — a
 console assertion that slept instead would pass on a machine that is quick and
 fail on one that is loaded, which is worse than not asserting it
 
-`program.py` is `editors/vscode/test/program.py` with two `print` calls added,
-and that difference is deliberate: a program that writes nothing cannot say
-whether what it writes reaches a console. the vs code suite does not assert on
-its console, so its copy has nothing to gain from them
+`program.py` has two `print` calls, and they are deliberate: a program that
+writes nothing cannot say whether what it writes reaches a console
 
-it runs **headless**. the platform test framework is not an electron app and
-wants no display, so unlike the `vscode` job there is no `xvfb` in CI
+it runs **headless**. the platform test framework wants no display, so there is
+no `xvfb` in CI
 
 ## what it does not do
 
@@ -311,7 +307,7 @@ reaching the IDE console did not happen`
 
 - every attribute the plugin sends in its `launch` request is one
     `bpd_dap::Configuration` reads, with the field names taken from serde rather
-    than from a copy of them. this matters more here than it does for vs code:
+    than from a copy of them. this matters because
     `Configuration` deliberately does **not** deny unknown fields, because a DAP
     `launch` carries the client's own keys — so a misspelled attribute is not an
     error, it is a setting a person fills in and never gets, and nothing else

@@ -582,5 +582,5 @@ give back had begun, and a child of a program with breakpoints set
 - **the program's output.** it goes where it went before bpd arrived: bpd is
     not its parent and holds none of its streams. DAP sends no `output` events for
     it and the MCP answers carry none
-- **an attach configuration in the vscode and intellij plugins.** both speak to
-    `bpd dap`, which takes `processId`; neither offers a picker for one yet
+- **an attach configuration in the intellij plugin.** it speaks to `bpd dap`,
+    which takes `processId`, and offers no picker for one yet

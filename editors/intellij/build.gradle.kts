@@ -68,8 +68,7 @@ intellijPlatform {
 }
 
 tasks.test {
-    // the same two things `editors/vscode/test/run.js` needs, and for the same
-    // reason: a session needs a `bpd` to start and an interpreter to run under,
+    // a session needs a `bpd` to start and an interpreter to run under,
     // and the agent is not abi3 so the interpreter has to be the one the agent
     // was built against
     for (name in listOf("BPD_EXECUTABLE", "BPD_PYTHON")) {

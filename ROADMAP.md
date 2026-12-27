@@ -86,30 +86,17 @@ breakpoint is not already solid
 - [x] a DAP adapter a real client drives end to end — a breakpoint, the stack,
         a variable read and written, a step, a resume. driven by a test and by
         `nvim-dap`, which names the executable in its own configuration
-- [x] the registration stub vs code needs to name the executable at all. it
+- [ ] the registration stub vs code needs to name the executable at all. it
         resolves a configuration's `type` through an extension contributing a
         `debuggers` entry and offers no way to point at a binary, so without one
-        no vs code user can run `bpd` however complete the adapter is.
-        `editors/vscode/` contributes the type, the launch attributes and a
-        `PATH` lookup for the binary, and `crates/bpd_dap/tests/vscode.rs` fails
-        if its schema and `bpd_dap::Configuration` disagree.
-        **what ticked it**: `editors/vscode/test/` downloads a pinned vs code
-        and starts a session through the extension — a breakpoint set with
-        `vscode.debug.addBreakpoints`, a stop observed as the frame vs code
-        focuses, the stack and a local read, and a resume that ends with the
-        program's own exit. the assertions are the editor's debug state, not
-        bpd's output, and CI runs it headless under `xvfb`. driving it also
-        found a bug nothing else could: vs code renders an error thrown out of
-        `createDebugAdapterDescriptor` itself, so the `showErrorMessage` beside
-        the throw was the same sentence in front of the user twice. see
-        [the vs code extension](docs/development/vscode.md)
-- [x] **intellij drives it.** a hard requirement, not a nice-to-have, and a
-        different problem from vs code rather than the same one twice.
+        no vs code user can run `bpd` however complete the adapter is. the
+        extension is not ready, and is not in the tree until it is
+- [x] **intellij drives it.** a hard requirement, not a nice-to-have.
         `editors/intellij/` is a plugin registering
         `platform.dap.debugAdapterSupportProvider` — the platform's own general
         DAP layer, which jetbrains' debugpy backend is a *client* of rather than
         the owner of — with an adapter id of its own, plus a run configuration
-        type and the same `PATH` rule the vs code extension carries.
+        type and a `PATH` lookup for the binary.
         **what ticked it**: `editors/intellij/src/test/` downloads a real
         pycharm and starts a session through the plugin — a breakpoint set with
         the IDE's own `XBreakpointManager` on the python plugin's line
@@ -302,7 +289,7 @@ exception breakpoints. see [the stopped state](docs/development/state.md),
 [stepping](docs/development/stepping.md) and
 [threads](docs/development/threads.md)
 
-### M4 — DAP · the adapter is built, and vs code has driven it
+### M4 — DAP · the adapter is built, and vs code cannot start it yet
 
 `bpd dap` speaks the debug adapter protocol on stdin and stdout. a breakpoint is
 set, hit, the frame's locals read, a local written, and a step taken — proved
@@ -320,16 +307,9 @@ a per-client convention, and bpd refuses one rather than guessing which was
 meant. `supportsSingleThreadExecutionRequests` is on, because a stop holds one
 thread and a client told otherwise would render a stop that never happened
 
-**the registration vs code needs is built, and vs code has driven it.**
-`editors/vscode/` contributes `"type": "bpd"`, the launch attributes, and a
-lookup that finds `bpd` on `PATH` or says which of two things to do about it —
-and nothing else, no panel and no view. its schema cannot drift from
-`bpd_dap::Configuration` without `cargo test` failing, and `editors/vscode/test/`
-starts a real session inside a real vs code, so "it loads, it activates, it
-stops on a breakpoint" is a test rather than a hope;
-[the vs code extension](docs/development/vscode.md) says what that still leaves
-uncovered. `nvim-dap` names the executable in the configuration itself and has
-worked since the adapter was built
+**vs code cannot start it yet.** it needs an extension to name the adapter, and
+that is not ready. `nvim-dap` names the executable in the configuration itself
+and has worked since the adapter was built
 
 the whole of it is [the DAP adapter](docs/development/dap.md)
 

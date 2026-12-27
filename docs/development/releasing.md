@@ -112,7 +112,7 @@ digests, and a file the manifest names and the layout does not hold is named too
 ## the wheel is the same layout, delivered by pip
 
 `pip install` is how python developers find python tooling, and it is where an
-editor looks: the vs code extension resolves `bpd` off `PATH`, which a venv puts
+editor looks: the intellij plugin resolves `bpd` off `PATH`, which a venv puts
 it on. so a layout can also be written out as a wheel
 
 ### it is tagged for a **platform**, not for an interpreter

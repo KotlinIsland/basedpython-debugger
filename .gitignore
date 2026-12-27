@@ -11,13 +11,6 @@
 # committed
 scratch.*
 
-# what running the vs code suite leaves behind. `package-lock.json` is committed
-# beside them, which is what pins the versions these hold
-node_modules/
-# a whole vs code, downloaded by `@vscode/test-electron` — the better part of a
-# gigabyte, and cached between runs
-/editors/vscode/.vscode-test
-
 # what running the intellij build leaves behind. the wrapper's jar and
 # properties are committed beside them, which is what pins the gradle these use.
 # `.intellijPlatform` holds the layout index and the release list the platform

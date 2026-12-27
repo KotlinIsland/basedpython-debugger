@@ -11,8 +11,8 @@ agent rather than being a human interface with a wrapper on it
     debugging concept would have to be smuggled through custom requests, and
     nothing about LSP's document synchronisation would earn its keep
 - **DAP** is the right protocol for editors, and `bpd` speaks it, because that
-    is how it plugs into vs code and neovim — and, through a plugin rather than
-    natively, into pycharm. it is the wrong shape for an agent, for reasons
+    is how it plugs into neovim — and, through a plugin rather than natively,
+    into pycharm. it is the wrong shape for an agent, for reasons
     below
 - **MCP** is what agents already speak, and its tool model matches how an agent
     thinks: call a thing, get the answer, decide what to do
@@ -342,7 +342,7 @@ untrue:
     false` would have refused the call that used it. a schema and a struct are
     two descriptions of one thing and nothing made them agree, so a test now
     compares them for every tool — the field list asked of serde rather than
-    written down, the way the vs code manifest is checked
+    written down, the way the intellij plugin is checked
 - **`pause` claimed a cause that was often false.** an empty `running` was
     reported as "every thread is parked in a C call", and `running` deliberately
     leaves out the threads bpd is itself **holding**. so a pause armed while a

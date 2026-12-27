@@ -4,11 +4,11 @@ DAP is how an editor plugs into a debugger. `bpd dap` is the whole of what
 `bpd` says to one, with `Content-Length` framing on stdin and stdout, or on a
 loopback socket
 
-which editors that reaches is not uniform, and this page used to say "vs code,
-pycharm and neovim all speak it" as though it were. **vs code** and **neovim**
-do, and both have driven `bpd`. **pycharm's own python debugging is pydevd**,
-and DAP arrives there through a plugin rather than natively — which is what
-[the intellij plugin](intellij.md) is, and it drives `bpd` too
+which editors that reaches is not uniform. **neovim** speaks it, and has driven
+`bpd`. **vs code** speaks it, and needs an extension that is not ready yet.
+**pycharm's own python debugging is pydevd**, and DAP arrives there through a
+plugin rather than natively — which is what [the intellij plugin](intellij.md)
+is, and it drives `bpd` too
 
 it is a **translation and nothing else**. a DAP request becomes a
 `bpd_core::Request`, the answer is rendered, and no decision about the program
@@ -291,16 +291,12 @@ and the difference is worth being blunt about:
 
 - **neovim, through `nvim-dap`** — works today. the adapter is named in the
     configuration itself, so nothing else has to be installed
-- **vs code** — needs an extension, because it resolves a configuration's
-    `"type"` through one and offers no way to name an adapter executable from
-    `launch.json` alone. `editors/vscode/` is that extension and it contributes
-    the type, the launch attributes and the lookup for the binary — and nothing
-    else, which is where the MVP's line on editor integration lands. a real vs
-    code drives a real session through it in `editors/vscode/test/`, and
-    [the vs code extension](vscode.md) says what that covers and what it does
-    not
+- **vs code** — not available yet. it resolves a configuration's `"type"`
+    through an extension and offers no way to name an adapter executable from
+    `launch.json` alone, and the extension is not ready
+- **pycharm** — through [the intellij plugin](intellij.md)
 
-`nvim-dap`, which is the one that works:
+for `nvim-dap`:
 
 ```lua
 local dap = require("dap")
@@ -326,24 +322,6 @@ dap.configurations.python = {
 set a breakpoint on a line, start the configuration, and the program stops
 there. the frame's locals are in the scopes pane, writing one writes it, and
 step over / step in / step out are the ordinary `nvim-dap` commands
-
-the same configuration body is what a vs code `launch.json` entry holds:
-
-```json
-{
-  "version": "0.2.0",
-  "configurations": [
-    {
-      "type": "bpd",
-      "request": "launch",
-      "name": "debug this file with bpd",
-      "program": "${file}",
-      "python": "python3.14",
-      "stopOnEntry": false
-    }
-  ]
-}
-```
 
 [adapter]: https://microsoft.github.io/debug-adapter-protocol/overview
 
@@ -1756,10 +1734,3 @@ session ended is cut
     and the answer says when the bound bit
 - **`restart`**, **function breakpoints**, **goto**,
     **step back**, and **`setExpression`**
-
-the vs code extension is **driven in the editor it is for**. its schema is
-pinned to `bpd_dap::Configuration` by a test that fails if either side moves,
-and `editors/vscode/test/` downloads a real vs code and starts a real session
-through it — a breakpoint hit, the stack and a local read, a resume that ends
-with the program's own exit. what that still leaves uncovered is on
-[that page](vscode.md), and it is a shorter list than it was

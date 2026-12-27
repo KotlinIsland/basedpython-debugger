@@ -1,9 +1,8 @@
 //! the field names serde will read for a struct, asked of serde
 //!
-//! shared by the two editor suites, because both ask the same question of the
-//! same struct: `editors/vscode/` declares a json schema and
-//! `editors/intellij/` writes a kotlin map, and each has to name exactly what
-//! [`bpd_dap::Configuration`] reads
+//! what an editor plugin sends has to name exactly what
+//! [`bpd_dap::Configuration`] reads, and `editors/intellij/` writes it as a
+//! kotlin map
 
 use std::collections::BTreeSet;
 

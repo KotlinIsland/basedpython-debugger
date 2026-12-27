@@ -1,10 +1,8 @@
 """the program the session in `BpdSessionTest` debugs
 
-it is `editors/vscode/test/program.py` with two `print` calls added, and nothing
-else. the two suites drive two editors against the same adapter, so a difference
-between them would otherwise be a difference nobody chose — this one is chosen:
-the intellij suite asserts that what the program writes reaches the IDE console,
-and a program that writes nothing cannot say whether it does
+the two `print` calls are there on purpose: the suite asserts that what the
+program writes reaches the IDE console, and a program that writes nothing cannot
+say whether it does
 
 `flush=True` on the first of them is not decoration. bpd hands the interpreter a
 pipe rather than a terminal, and cpython block-buffers a stdout that is a pipe,

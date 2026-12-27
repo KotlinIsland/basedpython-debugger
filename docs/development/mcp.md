@@ -346,7 +346,7 @@ no agent could find and a strict client would have had rejected. a schema and a
 struct are two descriptions of one thing and nothing makes them agree, so
 `every_tools_schema_names_exactly_the_arguments_it_parses` compares them for
 every tool — with the field list **asked of serde** rather than written down,
-the way `crates/bpd_dap/tests/vscode.rs` does it for the vs code manifest
+the way `crates/bpd_dap/tests/intellij.rs` does it for the intellij plugin
 
 ### an answer is json, and it says what it left out
 

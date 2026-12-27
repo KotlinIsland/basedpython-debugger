@@ -9,8 +9,7 @@ import java.nio.file.Path
 /**
  * where `bpd` is, given what a run configuration named
  *
- * this is the intellij half of the rule `editors/vscode/extension.js` carries,
- * and it is the same rule: a bare name is looked up on `PATH`, anything else has
+ * a bare name is looked up on `PATH`, anything else has
  * to be absolute, and a relative path is refused rather than resolved against a
  * directory nobody chose — an IDE's working directory is not one the user picked
  *
