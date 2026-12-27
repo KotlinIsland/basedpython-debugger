@@ -1,4 +1,4 @@
-# basedpythondebugger
+# basedpython-debugger
 
 `bpd` is a fast debugger for python and
 [basedpython](https://github.com/KotlinIsland/basedpython). it works in pycharm,

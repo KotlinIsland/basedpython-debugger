@@ -7,7 +7,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/KotlinIsland/basedpythondebugger.git",
+    "url": "https://github.com/KotlinIsland/basedpython-debugger.git",
     "directory": "editors/vscode"
   },
   "categories": [

@@ -1,10 +1,10 @@
 <idea-plugin>
   <id>com.github.kotlinisland.bpd</id>
   <name>bpd</name>
-  <vendor url="https://github.com/KotlinIsland/basedpythondebugger">KotlinIsland</vendor>
+  <vendor url="https://github.com/KotlinIsland/basedpython-debugger">KotlinIsland</vendor>
 
   <description><![CDATA[
-    Registers <a href="https://github.com/KotlinIsland/basedpythondebugger">bpd</a> as a debug
+    Registers <a href="https://github.com/KotlinIsland/basedpython-debugger">bpd</a> as a debug
     adapter, so a run configuration can name it.
     <p>bpd is a debugger for Python built on PEP 669 monitoring. This plugin contributes the run
     configuration, the launch attributes it carries, and the answer to "where is bpd". Everything a

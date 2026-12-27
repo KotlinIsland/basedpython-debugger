@@ -1,5 +1,5 @@
 [project]
-site_name = "basedpythondebugger"
+site_name = "basedpython-debugger"
 site_description = "a debugger for python and basedpython, built on PEP 669"
 site_author = "KotlinIsland"
 site_url = "https://kotlinisland.github.io/basedpython-debugger/"
@@ -56,7 +56,7 @@ link = "https://github.com/KotlinIsland/basedpython-debugger"
 name = "basedpython-debugger on GitHub"
 
 [[project.nav]]
-basedpythondebugger = "index.md"
+basedpython-debugger = "index.md"
 
 [[project.nav]]
 "getting started" = [
