@@ -3,11 +3,19 @@
 ## install
 
 ```sh
+uv add --dev basedpython-debugger
+```
+
+one install debugs every supported python on your machine, so it does not need to
+be in your project's environment. to install it once, for every project:
+
+```sh
 uv tool install basedpython-debugger
 ```
 
-`pip install basedpython-debugger` works too. one install debugs every supported
-python on your machine, so it does not need to be in your project's environment
+this also puts `bpd` on your `PATH`, where [neovim](neovim.md) and
+[ai agents](agents.md) look for it. if you added it to a project instead, run it
+with `uv run bpd`
 
 check that it can debug your python:
 
