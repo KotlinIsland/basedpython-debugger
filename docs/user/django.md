@@ -23,13 +23,13 @@ can reload. in pycharm on linux and macos, and for an agent that turned on
 
 anywhere else, turn reloading off:
 
-```json
+```lua
 {
-  "type": "bpd",
-  "request": "launch",
-  "name": "runserver",
-  "program": "${workspaceFolder}/manage.py",
-  "args": ["runserver", "--noreload"],
-  "python": "${workspaceFolder}/.venv/bin/python"
+  type = "bpd",
+  request = "launch",
+  name = "runserver",
+  program = "${workspaceFolder}/manage.py",
+  args = { "runserver", "--noreload" },
+  python = "${workspaceFolder}/.venv/bin/python",
 }
 ```

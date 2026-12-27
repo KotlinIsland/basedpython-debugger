@@ -13,8 +13,8 @@ library and installed packages as well, set `justMyCode` to `false` in the
 
 ## choose which call to step into
 
-on a line with several calls, **step into target**, or **smart step into** in pycharm, lists them so that you can pick
-one:
+on a line with several calls, **step into target**, or **smart step into** in
+pycharm, lists them so that you can pick one:
 
 ```python
 save(render(load(path)))

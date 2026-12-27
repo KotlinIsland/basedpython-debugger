@@ -1,8 +1,8 @@
 # basedpython-debugger
 
 `bpd` is a fast debugger for python and
-[basedpython](https://github.com/KotlinIsland/basedpython). it works in pycharm,
-vs code and neovim, and ai agents can drive it too
+[basedpython](https://github.com/KotlinIsland/basedpython). it works in pycharm
+and neovim, and ai agents can drive it too
 
 ```sh
 uv tool install basedpython-debugger

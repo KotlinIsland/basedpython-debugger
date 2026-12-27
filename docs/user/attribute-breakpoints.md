@@ -26,7 +26,6 @@ class Client:
 | where                 | how                                                                      |
 | --------------------- | ------------------------------------------------------------------------ |
 | [pycharm](pycharm.md) | right-click the gutter and choose **add attribute breakpoint**           |
-| [vs code](vscode.md)  | set a breakpoint, then edit it and choose its mode                       |
 | [neovim](neovim.md)   | set a breakpoint, and name it in `attributeBreakpoints`, as below        |
 | [an agent](agents.md) | give the breakpoint an `access` of `"read"`, `"write"` or `"read_write"` |
 

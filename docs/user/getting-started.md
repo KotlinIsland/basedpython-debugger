@@ -25,7 +25,6 @@ bpd doctor python3.14
 ## set up your editor
 
 - [pycharm](pycharm.md)
-- [vs code](vscode.md)
 - [neovim](neovim.md)
 - [an ai agent](agents.md)
 

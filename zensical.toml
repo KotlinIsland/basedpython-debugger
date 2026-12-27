@@ -62,7 +62,6 @@ basedpython-debugger = "index.md"
 "getting started" = [
     "getting-started.md",
     "pycharm.md",
-    "vscode.md",
     "neovim.md",
     "agents.md",
 ]

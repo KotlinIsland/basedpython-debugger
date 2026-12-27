@@ -1,8 +1,11 @@
 # configuration
 
-these are the settings of a debug configuration: an entry in vs code's
-`launch.json`, or in nvim-dap's `dap.configurations.python`. pycharm sets them from
-its own settings
+these are the settings of a debug configuration: an entry in
+nvim-dap's `dap.configurations.python`, or whatever your editor calls its own.
+pycharm sets them from its own settings
+
+the examples are JSON. in neovim's lua, write `"justMyCode": false` as
+`justMyCode = false`, and a list like `["a", "b"]` as `{ "a", "b" }`
 
 ```json
 {
